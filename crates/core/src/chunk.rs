@@ -277,7 +277,14 @@ pub struct Column {
     pub biome: Arc<[u8; CS2]>,
     /// Glowing blocks as packed local positions, used for the first light pass.
     pub glow: Arc<Vec<u32>>,
+    /// Open air beneath a floating isle, as (floor, roof) per (z, x). Daylight
+    /// reaches it from the sides, so it is dim instead of dark. Empty ranges
+    /// have floor >= roof; most columns have none at all.
+    pub shade: Option<Arc<[[i16; 2]; CS2]>>,
 }
+
+/// Skylight level in the open air under a floating isle.
+pub const SHADE: u16 = 11;
 
 /// Pack a column-local position: x, z in 5 bits, height above the floor in 10.
 #[inline(always)]
@@ -301,6 +308,19 @@ impl Column {
                     block::id::AIR
                 }
             }
+        }
+    }
+
+    /// Skylight a cell receives directly, before any spreading.
+    #[inline(always)]
+    pub fn source(&self, x: usize, y: i32, z: usize) -> u16 {
+        let i = z * CS + x;
+        if y >= self.sky[i] as i32 {
+            return 15;
+        }
+        match &self.shade {
+            Some(s) if y >= s[i][0] as i32 && y < s[i][1] as i32 => SHADE,
+            _ => 0,
         }
     }
 

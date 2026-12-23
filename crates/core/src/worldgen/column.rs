@@ -340,6 +340,25 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
         sky[i] = (y + 1) as i16;
     }
 
+    let shade = s.has_isles.then(|| {
+        let mut out: Box<[[i16; 2]; CS2]> = boxed();
+        for z in 0..CS {
+            for x in 0..CS {
+                let (i, k) = (z * CS + x, s.at(x + PAD, z + PAD));
+                let roof = s.isle_bottom[k].floor() as i32;
+                out[i] = [0, 0];
+                if s.isle_top[k] > s.isle_bottom[k] && sky[i] as i32 > roof {
+                    let mut y = roof - 1;
+                    while y > Y_MIN && absorb[raw[layer(y) + i] as usize] == 0 {
+                        y -= 1;
+                    }
+                    out[i] = [(y + 1) as i16, roof as i16];
+                }
+            }
+        }
+        Arc::from(out)
+    });
+
     let mut biome: Box<[u8; CS2]> = boxed();
     for z in 0..CS {
         for x in 0..CS {
@@ -351,9 +370,9 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     sc.dirty = used;
     let air = Arc::new(Blocks::Uniform(id::AIR));
     let blocks = std::array::from_fn(|i| {
-        if i * CS >= used { air.clone() } else { Arc::new(Blocks::from_bytes(&sc.raw[i * CS3..(i + 1) * CS3])) }
+        if i * CS >= used { air.clone() } else { Arc::new(Blocks::from_bytes(&raw[i * CS3..(i + 1) * CS3])) }
     });
-    Column { pos, blocks, sky: Arc::from(sky), biome: Arc::from(biome), glow: Arc::new(glow) }
+    Column { pos, blocks, sky: Arc::from(sky), biome: Arc::from(biome), glow: Arc::new(glow), shade }
 }
 
 /// Borrow bundle for the cave lattices.
@@ -654,7 +673,7 @@ fn seams(g: &Generator, pos: ColPos, raw: &mut [u8], hi: i32, glow: &mut Vec<u32
                 for (dx, dy) in [(0, 0), ((r >> 3 & 1) as i32, 0), (0, (r >> 4 & 1) as i32)] {
                     let xx = (x + dx).min(31);
                     let i = layer(y + dy) + ((z as usize) << 5 | xx as usize);
-                    if is_rock(raw[i] as u16) {
+                    if matches!(raw[i] as u16, id::FELLSTONE | id::DARKFELL | id::BASALT) {
                         raw[i] = b as u8;
                         if b == id::FELLSPAR_SEAM {
                             glow.push(pack_local(xx as usize, y + dy, z as usize));
@@ -682,7 +701,7 @@ fn isles(g: &Generator, s: &Surface, c: &mut ColumnCanvas) {
                     id::TEAL_SWARD
                 } else if d < 4 {
                     id::LOAM
-                } else if y < b + 2 && mix(wx, y, wz, g.seed) & 31 == 0 {
+                } else if y < b + 2 && mix(wx, y, wz, g.seed) & 127 == 0 {
                     id::CRYSTAL_CYAN
                 } else if (y >> 2) & 3 == 0 {
                     id::CHALK

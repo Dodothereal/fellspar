@@ -115,14 +115,33 @@ impl World {
         } else {
             old_sky
         };
+        let mut span = new_sky.min(old_sky)..new_sky.max(old_sky);
         if new_sky != old_sky {
             Arc::make_mut(&mut col.sky)[i] = new_sky as i16;
+        }
+        // The dim air under an isle has a floor that edits can move too.
+        if let Some([lo, hi]) = col.shade.as_ref().map(|s| s[i].map(|v| v as i32)).filter(|r| r[0] < r[1]) {
+            let floor = if now != 0 && (lo..hi).contains(&y) {
+                y + 1
+            } else if now == 0 && y == lo - 1 {
+                let mut f = y;
+                while f > Y_MIN && r.absorb[id_of(col.get(lx, f - 1, lz)) as usize] == 0 {
+                    f -= 1;
+                }
+                f
+            } else {
+                lo
+            };
+            if floor != lo {
+                Arc::make_mut(col.shade.as_mut().unwrap())[i][0] = floor as i16;
+                span = floor.min(lo)..floor.max(lo);
+            }
         }
 
         // Light only needs repair when opacity or emission changed.
         if was != now || r.emitted(old) != r.emitted(s) {
             let mut fix = std::mem::take(&mut self.relight);
-            fix.update(self, x, y, z, old_sky);
+            fix.update(self, x, y, z, span);
             self.relight = fix;
         }
         self.mark(x, y, z);
@@ -201,8 +220,8 @@ impl LightWorld for World {
         }
     }
     #[inline]
-    fn sky(&self, x: i32, z: i32) -> i32 {
-        self.sky_at(x, z)
+    fn source(&self, x: i32, y: i32, z: i32) -> u16 {
+        self.column(x, z).map_or(0, |c| c.col.source((x & 31) as usize, y, (z & 31) as usize))
     }
     #[inline]
     fn loaded(&self, x: i32, z: i32) -> bool {

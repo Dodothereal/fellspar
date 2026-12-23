@@ -333,6 +333,8 @@ blocks! {
     CINDER_LOG => log("Cinderleaf Log", T::CinderBark, T::CinderRing),
     RIME_LOG => log("Rimepine Log", T::RimeBark, T::RimeRing),
     FEN_LOG => log("Fenroot Log", T::FenBark, T::FenRing),
+    DUSK_ROOT => wood("Duskwood Root", T::DuskBark),
+    FEN_ROOT => wood("Fenroot Root", T::FenBark),
     LANTERN_LEAF => leaf("Lanternwood Leaves", T::LanternLeaf),
     DUSK_LEAF => leaf("Duskwood Leaves", T::DuskLeaf),
     CINDER_LEAF => leaf("Cinderleaf Leaves", T::CinderLeaf),

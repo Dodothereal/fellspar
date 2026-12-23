@@ -381,7 +381,16 @@ fn faces(v: &Volume, w: &mut Work, face: usize, leaves: bool) {
         let d = used.trailing_zeros() as usize;
         used &= used - 1;
         let rows = slices[d];
-        merge(v, &mut w.keys, &mut w.out[group], face, d, rows, 0, |b| reg().face_tex(b, face) as u32);
+        let side = face != 2 && face != 3;
+        merge(v, &mut w.keys, &mut w.out[group], face, d, rows, 0, |b, front| {
+            // Where turf steps down one block at a time, let it flow over the
+            // edge instead of showing a stripe of soil on every step.
+            let turf = side && (id::SUN_SWARD..=id::SNOW_SWARD).contains(&b);
+            if turf && (v.far || (id::SUN_SWARD..=id::SNOW_SWARD).contains(&v.blocks[front - P2])) {
+                return reg().tex[b as usize][2] as u32;
+            }
+            reg().face_tex(b, face) as u32
+        });
     }
 }
 
@@ -396,7 +405,7 @@ fn merge(
     d: usize,
     mut rows: [u32; 32],
     sink: i32,
-    tex: impl Fn(u16) -> u32,
+    tex: impl Fn(u16, usize) -> u32,
 ) {
     let (du, dv, dn) = AXES[face];
     // Index of the cell at (u, v) = (0, 0) in this slice.
@@ -411,7 +420,8 @@ fn merge(
             let u = b.trailing_zeros() as usize;
             b &= b - 1;
             let i = base + u * du + vv * dv;
-            keys[vv * CS + u] = shade(v, i, (i as isize + dn) as usize, du, dv, tex(v.blocks[i]));
+            let front = (i as isize + dn) as usize;
+            keys[vv * CS + u] = shade(v, front, du, dv, tex(v.blocks[i], front));
         }
     }
     for vv in 0..CS {
@@ -459,9 +469,9 @@ fn merge(
     }
 }
 
-/// Corner occlusion and smooth light for the face between cell `i` and `f`.
+/// Corner occlusion and smooth light for a face looking into cell `f`.
 #[inline(always)]
-fn shade(v: &Volume, _i: usize, f: usize, du: usize, dv: usize, tex: u32) -> Key {
+fn shade(v: &Volume, f: usize, du: usize, dv: usize, tex: u32) -> Key {
     let flags = &reg().flags;
     let occ = |p: usize| flags[(v.blocks[p] & ID_MASK) as usize] & F_OCCLUDES != 0;
     let opq = |p: usize| flags[(v.blocks[p] & ID_MASK) as usize] & F_OPAQUE != 0;
@@ -729,7 +739,7 @@ fn others(v: &Volume, w: &mut Work) {
             }
             let tex = r.tex[fluid as usize][0] as u32;
             let from = w.out[g].len();
-            merge(v, &mut w.keys, &mut w.out[g], 2, y, rows, sink, |_| tex);
+            merge(v, &mut w.keys, &mut w.out[g], 2, y, rows, sink, |_, _| tex);
             // Shading bits mean "corner drop" on fluids: calm water has none.
             for q in &mut w.out[g][from..] {
                 q.a &= 0x3FFF_FFFF;
@@ -742,7 +752,7 @@ fn others(v: &Volume, w: &mut Work) {
         while used != 0 {
             let d = used.trailing_zeros() as usize;
             used &= used - 1;
-            merge(v, &mut w.keys, &mut w.out[G_BLEND], f, d, glass[f * 32 + d], 0, |b| r.face_tex(b, f) as u32);
+            merge(v, &mut w.keys, &mut w.out[G_BLEND], f, d, glass[f * 32 + d], 0, |b, _| r.face_tex(b, f) as u32);
         }
     }
 }

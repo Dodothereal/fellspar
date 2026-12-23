@@ -121,6 +121,24 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
         }
     }
 
+    // Dim air under floating isles, as (floor, roof) in domain layers.
+    let shady = cols.iter().any(|c| c.shade.is_some());
+    let mut shade = vec![[0i32; 2]; if shady { D * D } else { 0 }];
+    if shady {
+        for z in 0..D {
+            for x in 0..D {
+                let (wx, wz) = (x + 16, z + 16);
+                if let Some(s) = &cols[(wz >> 5) * 3 + (wx >> 5)].shade {
+                    let r = s[(wz & 31) * CS + (wx & 31)];
+                    if r[0] < r[1] {
+                        shade[z * D + x] = [r[0] as i32 - Y_MIN, r[1] as i32 - Y_MIN];
+                    }
+                }
+            }
+        }
+    }
+    let dim_air = |i: usize| shady && ((i >> 12) as i32) >= shade[i & 4095][0] && ((i >> 12) as i32) < shade[i & 4095][1];
+
     // Seed skylight where open cells border shaded ones.
     let sun = &mut sc.sun[..];
     let queue = &mut sc.queue;
@@ -129,23 +147,34 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
         for x in 1..D - 1 {
             let c = z * D + x;
             let h = sky[c];
-            let mut push = |i: usize| {
+            let mut push = |i: usize, from: u8| {
                 let a = f.loss(i);
                 if a >= 15 {
                     return;
                 }
-                let l = 15 - a.max(1);
-                if l > sun[i] && l as i32 > reach(i) {
+                let l = from - a.max(1);
+                if l > sun[i] && l as i32 > reach(i) && !(l <= SHADE as u8 && dim_air(i)) {
                     sun[i] = l;
                     queue.push(i as u32);
                 }
             };
             if h > 0 && h <= top {
-                push((h as usize - 1) << 12 | c);
+                push((h as usize - 1) << 12 | c, 15);
             }
             for n in [c + 1, c - 1, c + D, c - D] {
                 for y in h.max(0)..sky[n].min(top) {
-                    push((y as usize) << 12 | n);
+                    push((y as usize) << 12 | n, 15);
+                }
+            }
+            if shady && shade[c][0] < shade[c][1] {
+                let [lo, hi] = shade[c];
+                if lo > 0 {
+                    push((lo as usize - 1) << 12 | c, SHADE as u8);
+                }
+                for n in [c + 1, c - 1, c + D, c - D] {
+                    for y in lo..hi.min(sky[n]) {
+                        push((y as usize) << 12 | n, SHADE as u8);
+                    }
                 }
             }
         }
@@ -178,7 +207,7 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
                 continue;
             }
             let v = l.saturating_sub(a.max(1));
-            if v > sun[n] && v as i32 > reach(n) {
+            if v > sun[n] && v as i32 > reach(n) && !(v <= SHADE as u8 && dim_air(n)) {
                 sun[n] = v;
                 queue.push(n as u32);
             }
@@ -269,7 +298,7 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
         if !hit && y0 >= hi {
             return bright.clone();
         }
-        if !hit && y1 <= lo {
+        if !hit && !shady && y1 <= lo {
             return dark.clone();
         }
         let cells = &mut sc.cells[..];
@@ -282,6 +311,13 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
                 let row = &mut cells[vi(0, y, z)..vi(0, y, z) + CS];
                 for x in 0..CS {
                     row[x] = if wy >= h[x] { SUN } else { su[x] as u16 } | gl[x];
+                }
+                if shady {
+                    for x in 0..CS {
+                        if (row[x] & 15) < SHADE && dim_air(from + x) {
+                            row[x] = row[x] & !15 | SHADE;
+                        }
+                    }
                 }
             }
         }
@@ -301,7 +337,8 @@ pub trait LightWorld {
     fn state(&self, x: i32, y: i32, z: i32) -> State;
     fn light(&self, x: i32, y: i32, z: i32) -> u16;
     fn set_light(&mut self, x: i32, y: i32, z: i32, v: u16);
-    fn sky(&self, x: i32, z: i32) -> i32;
+    /// Skylight the cell receives directly: 15 in the open, less under isles.
+    fn source(&self, x: i32, y: i32, z: i32) -> u16;
     fn loaded(&self, x: i32, z: i32) -> bool;
 }
 
@@ -316,24 +353,16 @@ const DIR: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0),
 
 impl Relight {
     /// Repair light after the block at (x, y, z) changed. The world must already
-    /// hold the new block and sky height; `old_sky` is the height before.
-    pub fn update(&mut self, w: &mut impl LightWorld, x: i32, y: i32, z: i32, old_sky: i32) {
+    /// hold the new block and sky height. `column` spans the heights whose direct
+    /// skylight changed along with it.
+    pub fn update(&mut self, w: &mut impl LightWorld, x: i32, y: i32, z: i32, column: std::ops::Range<i32>) {
         self.dark.clear();
         self.lit.clear();
-        let sky = w.sky(x, z);
-        // The changed cell forgets its light and is refilled from around it.
+        // Affected cells forget their light and are refilled from around them.
         self.forget(w, x, y, z);
-        // Cells that lost the sky go dark; cells that gained it become sources.
-        for yy in sky.min(old_sky)..sky.max(old_sky) {
-            if yy == y {
-                continue;
-            }
-            if yy < sky {
+        for yy in column {
+            if yy != y {
                 self.forget(w, x, yy, z);
-            } else {
-                let l = w.light(x, yy, z);
-                w.set_light(x, yy, z, l | SUN);
-                self.lit.push((x, yy, z));
             }
         }
         self.settle(w);
@@ -362,12 +391,12 @@ impl Relight {
                 if n == 0 {
                     continue;
                 }
-                let open = ny >= w.sky(nx, nz);
+                let own = w.source(nx, ny, nz);
                 let mut keep = n;
                 let mut lost = 0;
                 for sh in [0, 4, 8, 12] {
                     let (a, b) = (n >> sh & 15, l >> sh & 15);
-                    if a != 0 && a < b && !(sh == 0 && open) {
+                    if a != 0 && a < b && !(sh == 0 && a <= own) {
                         keep &= !(15 << sh);
                         lost |= a << sh;
                     }
@@ -384,10 +413,7 @@ impl Relight {
         // Re-seed sources, then flood outward again.
         for i in 0..self.lit.len() {
             let (x, y, z) = self.lit[i];
-            let mut v = brighter(w.light(x, y, z), r.emitted(w.state(x, y, z)));
-            if y >= w.sky(x, z) {
-                v |= SUN;
-            }
+            let v = brighter(w.light(x, y, z), r.emitted(w.state(x, y, z)) | w.source(x, y, z));
             if v != w.light(x, y, z) {
                 w.set_light(x, y, z, v);
             }
@@ -438,7 +464,7 @@ mod tests {
         let r = reg();
         let get = |x: i32, y: i32, z: i32| {
             let c = &cols[((z + 32) as usize >> 5) * 3 + ((x + 32) as usize >> 5)];
-            (c.get(x as usize & 31, y, z as usize & 31), c.sky[(z as usize & 31) * CS + (x as usize & 31)] as i32)
+            (c.get(x as usize & 31, y, z as usize & 31), c.source(x as usize & 31, y, z as usize & 31))
         };
         let idx = |x: i32, y: i32, z: i32| ((y - Y_MIN) * 96 * 96 + (z + 32) * 96 + x + 32) as usize;
         let mut l = vec![0u16; 96 * 96 * HEIGHT];
@@ -446,8 +472,8 @@ mod tests {
         for y in Y_MIN..Y_MAX {
             for z in -32..64 {
                 for x in -32..64 {
-                    let (s, h) = get(x, y, z);
-                    let v = r.emitted(s) | if y >= h { SUN } else { 0 };
+                    let (s, own) = get(x, y, z);
+                    let v = r.emitted(s) | own;
                     if v != 0 {
                         l[idx(x, y, z)] = v;
                         q.push_back((x, y, z));
@@ -476,9 +502,24 @@ mod tests {
         move |x, y, z| l[idx(x, y, z)]
     }
 
+    /// Somewhere with a floating isle overhead.
+    fn isle_column() -> (u64, i32, i32) {
+        for seed in 0..40 {
+            let g = Generator::new(seed);
+            for i in 0..400 {
+                let (x, z) = (i % 20 * 9 - 90, i / 20 * 9 - 90);
+                let s = crate::worldgen::surface::surface(g.seed, x as f64 * 32.0 + 16.5, z as f64 * 32.0 + 16.5, 1.0, 5);
+                if s.has_isles {
+                    return (seed, x, z);
+                }
+            }
+        }
+        panic!("no isles anywhere");
+    }
+
     #[test]
     fn column_light_matches_brute_force() {
-        for (seed, cx, cz) in [(1, 0, 0), (77, 12, -40)] {
+        for (seed, cx, cz) in [(1, 0, 0), (77, 12, -40), isle_column()] {
             let g = Generator::new(seed);
             let cols: [Column; 9] = std::array::from_fn(|i| generate(&g, ColPos::new(cx + i as i32 % 3 - 1, cz + i as i32 / 3 - 1)));
             let light = light_column(&std::array::from_fn(|i| &cols[i]));
@@ -522,11 +563,16 @@ mod tests {
             let i = self.i(x, y, z);
             self.l[i] = v;
         }
-        fn sky(&self, x: i32, z: i32) -> i32 {
-            (Y_MIN..Y_MAX).rev().find(|&y| reg().absorb[id_of(self.state(x, y, z)) as usize] != 0).map_or(Y_MIN, |y| y + 1)
+        fn source(&self, x: i32, y: i32, z: i32) -> u16 {
+            if y >= self.sky(x, z) { SUN } else { 0 }
         }
         fn loaded(&self, x: i32, z: i32) -> bool {
             (0..self.n).contains(&x) && (0..self.n).contains(&z)
+        }
+    }
+    impl Box3 {
+        fn sky(&self, x: i32, z: i32) -> i32 {
+            (Y_MIN..Y_MAX).rev().find(|&y| reg().absorb[id_of(self.state(x, y, z)) as usize] != 0).map_or(Y_MIN, |y| y + 1)
         }
     }
 
@@ -579,7 +625,8 @@ mod tests {
             let old_sky = w.sky(x, z);
             let i = w.i(x, y, z);
             w.b[i] = kinds[(h >> 4) as usize % kinds.len()];
-            r.update(&mut w, x, y, z, old_sky);
+            let sky = w.sky(x, z);
+            r.update(&mut w, x, y, z, sky.min(old_sky)..sky.max(old_sky));
             if step % 20 == 19 {
                 assert!(w.l == fresh(&w), "light diverged at step {step}");
             }

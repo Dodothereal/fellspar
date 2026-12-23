@@ -380,6 +380,44 @@ pub fn surface(seed: u32, x0: f64, z0: f64, step: f64, n: usize) -> Surface {
     s
 }
 
+/// Search outward from a point for the middle of a biome.
+pub fn find_biome(seed: u32, want: Biome, x: i32, z: i32, reach: i32) -> Option<(i32, i32)> {
+    const STEP: i32 = 64;
+    const N: i32 = 33;
+    let tile = STEP * (N - 1);
+    let rings = reach / tile + 1;
+    let mut best: Option<(i32, (i32, i32))> = None;
+    for r in 0..=rings {
+        for tz in -r..=r {
+            for tx in -r..=r {
+                if tx.abs().max(tz.abs()) != r {
+                    continue;
+                }
+                let (ox, oz) = (x + tx * tile - tile / 2, z + tz * tile - tile / 2);
+                let s = surface(seed, ox as f64, oz as f64, STEP as f64, N as usize);
+                for iz in 2..N as usize - 2 {
+                    for ix in 2..N as usize - 2 {
+                        // Prefer spots well inside: count matching neighbours.
+                        let mut score = 0;
+                        for dz in 0..5 {
+                            for dx in 0..5 {
+                                score += (s.biome[(iz + dz - 2) * N as usize + ix + dx - 2] == want as u8) as i32;
+                            }
+                        }
+                        if s.biome[iz * N as usize + ix] == want as u8 && best.is_none_or(|b| score > b.0) {
+                            best = Some((score, (ox + ix as i32 * STEP, oz + iz as i32 * STEP)));
+                        }
+                    }
+                }
+            }
+        }
+        if best.is_some_and(|b| b.0 >= 18) {
+            break;
+        }
+    }
+    best.map(|b| b.1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

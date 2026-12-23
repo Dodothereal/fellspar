@@ -1,0 +1,919 @@
+//! Draws the world into any colour target, on screen or off.
+
+pub mod gpu;
+pub mod sky;
+pub mod terrain;
+
+use crate::paint::{self, brush};
+use fellspar_core::stream::{SceneEvent, Streamer};
+use fellspar_core::tex::Tex;
+use glam::{DVec3, Mat4, Vec3, Vec4};
+use gpu::{Gpu, view};
+use std::sync::{Arc, Mutex};
+use terrain::{DrawLists, Frustum, PER_DRAW, Run, Terrain, ViewSet};
+use wgpu::TextureFormat as Fmt;
+
+const DEPTH: Fmt = Fmt::Depth32Float;
+const HDR: Fmt = Fmt::Rgba16Float;
+const CASCADES: usize = 4;
+/// Half-width of each shadow cascade in blocks.
+const CASCADE_REACH: [f32; CASCADES] = [26.0, 84.0, 290.0, 1100.0];
+const BLOOM_LEVELS: usize = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FrameData {
+    view_proj: Mat4,
+    inv_view_proj: Mat4,
+    reproject: Mat4,
+    shadow: [Mat4; 4],
+    shadow_texel: Vec4,
+    cam_block: [i32; 4],
+    cam_frac: Vec4,
+    sun_dir: Vec4,
+    light_dir: Vec4,
+    light_color: Vec4,
+    moon_a: Vec4,
+    moon_b: Vec4,
+    zenith: Vec4,
+    horizon: Vec4,
+    glow: Vec4,
+    ambient_up: Vec4,
+    ambient_down: Vec4,
+    fog: Vec4,
+    viewport: Vec4,
+    weather: Vec4,
+    storm: Vec4,
+    frame_index: [u32; 4],
+    jitter: Vec4,
+}
+
+/// Where the camera is and what the air is like.
+#[derive(Clone, Copy, Debug)]
+pub struct Scene {
+    pub eye: DVec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub fov_y: f32,
+    /// Real time in seconds, for animation.
+    pub clock: f32,
+    /// World time in days.
+    pub days: f64,
+    pub wind: f32,
+    pub clouds: f32,
+    pub rain: f32,
+    pub snow: f32,
+    pub flash: f32,
+    /// 0 open air, 1 water, 2 emberflow.
+    pub submerged: u8,
+    pub exposure: f32,
+    pub horizon: f32,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Scene {
+            eye: DVec3::new(0.0, 80.0, 0.0),
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            fov_y: 70f32.to_radians(),
+            clock: 0.0,
+            days: 0.42,
+            wind: 0.6,
+            clouds: 0.42,
+            rain: 0.0,
+            snow: 0.0,
+            flash: 0.0,
+            submerged: 0,
+            exposure: 1.0,
+            horizon: 8192.0,
+        }
+    }
+}
+
+impl Scene {
+    pub fn forward(&self) -> Vec3 {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        Vec3::new(sy * cp, sp, -cy * cp)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Quality {
+    /// Shadow map width; 0 turns shadows off.
+    pub shadow_size: u32,
+    pub cascades: usize,
+    pub taa: bool,
+    pub bloom: bool,
+    /// Internal resolution relative to the output.
+    pub scale: f32,
+}
+
+impl Default for Quality {
+    fn default() -> Self {
+        Quality { shadow_size: 2048, cascades: 4, taa: true, bloom: true, scale: 1.0 }
+    }
+}
+
+struct Targets {
+    size: (u32, u32),
+    hdr: wgpu::Texture,
+    copy: wgpu::Texture,
+    depth: wgpu::TextureView,
+    hdr_view: wgpu::TextureView,
+    history: [wgpu::TextureView; 2],
+    bloom: Vec<wgpu::TextureView>,
+    water_bind: wgpu::BindGroup,
+    taa_bind: [wgpu::BindGroup; 2],
+    down_bind: [Vec<wgpu::BindGroup>; 2],
+    up_bind: Vec<wgpu::BindGroup>,
+    final_bind: [wgpu::BindGroup; 2],
+}
+
+struct Cascade {
+    /// Matrix for positions relative to `eye`.
+    matrix: Mat4,
+    eye: DVec3,
+    buffer: wgpu::Buffer,
+    bind: wgpu::BindGroup,
+    view: wgpu::TextureView,
+    fresh: bool,
+}
+
+/// GPU time per stage in milliseconds.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct GpuTimes {
+    pub expand: f32,
+    pub shadow: f32,
+    pub opaque: f32,
+    pub blend: f32,
+    pub post: f32,
+    pub total: f32,
+}
+
+struct Timing {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: wgpu::Buffer,
+    busy: Arc<Mutex<Option<bool>>>,
+    period: f32,
+}
+const STAGES: u32 = 5;
+
+pub struct Renderer {
+    pub gpu: Gpu,
+    pub terrain: Terrain,
+    pub quality: Quality,
+    pub times: GpuTimes,
+    output: Fmt,
+    frame_buf: wgpu::Buffer,
+    frame_layout: wgpu::BindGroupLayout,
+    frame_bind: wgpu::BindGroup,
+    frame_lite: wgpu::BindGroup,
+    shadow_map: wgpu::Texture,
+    shadow_smp: wgpu::Sampler,
+    noise_view: wgpu::TextureView,
+    noise_smp: wgpu::Sampler,
+    linear: wgpu::Sampler,
+    land_layout: wgpu::BindGroupLayout,
+    land_bind: wgpu::BindGroup,
+    land_generation: u32,
+    materials: wgpu::Buffer,
+    albedo: wgpu::TextureView,
+    surface: wgpu::TextureView,
+    tex_smp: wgpu::Sampler,
+    cascade_layout: wgpu::BindGroupLayout,
+    cascades: Vec<Cascade>,
+    water_layout: wgpu::BindGroupLayout,
+    post_layout: wgpu::BindGroupLayout,
+    opaque: wgpu::RenderPipeline,
+    cutout: wgpu::RenderPipeline,
+    blend: wgpu::RenderPipeline,
+    sky_pipe: wgpu::RenderPipeline,
+    shadow_pipe: wgpu::RenderPipeline,
+    shadow_cut: wgpu::RenderPipeline,
+    taa: wgpu::RenderPipeline,
+    down: wgpu::RenderPipeline,
+    up: wgpu::RenderPipeline,
+    finish: wgpu::RenderPipeline,
+    targets: Targets,
+    timing: Option<Timing>,
+    frame: u32,
+    /// Frames since history was last reset.
+    settled: u32,
+    last: Option<(Mat4, DVec3)>,
+}
+
+fn entry(binding: u32, vis: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility: vis, ty, count: None }
+}
+fn storage() -> wgpu::BindingType {
+    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }
+}
+fn uniform() -> wgpu::BindingType {
+    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }
+}
+fn texture(dim: wgpu::TextureViewDimension, depth: bool) -> wgpu::BindingType {
+    let sample_type = if depth { wgpu::TextureSampleType::Depth } else { wgpu::TextureSampleType::Float { filterable: true } };
+    wgpu::BindingType::Texture { sample_type, view_dimension: dim, multisampled: false }
+}
+
+/// Low sub-pixel sequence for temporal anti-aliasing.
+fn halton(mut i: u32, b: u32) -> f32 {
+    let (mut f, mut r) = (1.0, 0.0);
+    while i > 0 {
+        f /= b as f32;
+        r += f * (i % b) as f32;
+        i /= b;
+    }
+    r
+}
+
+impl Renderer {
+    pub fn new(gpu: Gpu, output: Fmt, width: u32, height: u32, quality: Quality) -> Renderer {
+        use wgpu::ShaderStages as S;
+        use wgpu::TextureViewDimension as D;
+        let dev = &gpu.device;
+        let both = S::VERTEX | S::FRAGMENT;
+        let layout = |label: &str, e: &[wgpu::BindGroupLayoutEntry]| dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: e });
+        let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+
+        let frame_layout = layout(
+            "frame",
+            &[
+                entry(0, both, uniform()),
+                entry(1, S::FRAGMENT, texture(D::D2Array, true)),
+                entry(2, S::FRAGMENT, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
+                entry(3, both, texture(D::D2, false)),
+                entry(4, both, sampler),
+            ],
+        );
+        let lite_layout = layout("frame lite", &[entry(0, both, uniform())]);
+        let land_layout = layout(
+            "land",
+            &[
+                entry(0, S::VERTEX, storage()),
+                entry(1, S::VERTEX, storage()),
+                entry(2, S::VERTEX, storage()),
+                entry(3, S::VERTEX, storage()),
+                entry(4, S::FRAGMENT, texture(D::D2Array, false)),
+                entry(5, S::FRAGMENT, texture(D::D2Array, false)),
+                entry(6, S::FRAGMENT, sampler),
+            ],
+        );
+        let cascade_layout = layout("cascade", &[entry(0, S::VERTEX, uniform())]);
+        let water_layout = layout("water", &[entry(0, S::FRAGMENT, texture(D::D2, false)), entry(1, S::FRAGMENT, texture(D::D2, true)), entry(2, S::FRAGMENT, sampler)]);
+        let post_layout = layout(
+            "post",
+            &[entry(0, S::FRAGMENT, texture(D::D2, false)), entry(1, S::FRAGMENT, sampler), entry(2, S::FRAGMENT, texture(D::D2, false)), entry(3, S::FRAGMENT, texture(D::D2, true))],
+        );
+
+        // Shaders.
+        let common = include_str!("../shaders/common.wgsl");
+        let quad = include_str!("../shaders/quad.wgsl").replace("WATER_LAYER", &(Tex::Water as u32).to_string()).replace("EMBER_LAYER", &(Tex::Emberflow as u32).to_string());
+        let terrain_mod = gpu.shader("terrain", &[common, &quad, include_str!("../shaders/terrain.wgsl")]);
+        let shadow_mod = gpu.shader("shadow", &[common, &quad, include_str!("../shaders/shadow.wgsl")]);
+        let water_mod = gpu.shader("water", &[common, &quad, include_str!("../shaders/water.wgsl")]);
+        let sky_mod = gpu.shader("sky", &[common, include_str!("../shaders/sky.wgsl")]);
+        let post_mod = gpu.shader("post", &[common, include_str!("../shaders/post.wgsl")]);
+
+        struct Pipe<'a> {
+            label: &'a str,
+            module: &'a wgpu::ShaderModule,
+            groups: &'a [Option<&'a wgpu::BindGroupLayout>],
+            vs: &'a str,
+            fs: Option<&'a str>,
+            color: Option<(Fmt, Option<wgpu::BlendState>)>,
+            depth: Option<(wgpu::CompareFunction, bool, wgpu::DepthBiasState)>,
+            cull: Option<wgpu::Face>,
+        }
+        let make = |p: Pipe| {
+            let l = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(p.label), bind_group_layouts: p.groups, immediate_size: 0 });
+            let targets = p.color.map(|(format, blend)| Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL }));
+            dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(p.label),
+                layout: Some(&l),
+                vertex: wgpu::VertexState { module: p.module, entry_point: Some(p.vs), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { cull_mode: p.cull, ..Default::default() },
+                depth_stencil: p.depth.map(|(cmp, write, bias)| wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(write),
+                    depth_compare: Some(cmp),
+                    stencil: Default::default(),
+                    bias,
+                }),
+                multisample: Default::default(),
+                fragment: p.fs.map(|fs| wgpu::FragmentState { module: p.module, entry_point: Some(fs), compilation_options: Default::default(), targets: targets.as_slice() }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        use wgpu::CompareFunction as C;
+        let none = wgpu::DepthBiasState::default();
+        let slope = wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 };
+        let world = [Some(&frame_layout), Some(&land_layout)];
+        let caster = [Some(&lite_layout), Some(&land_layout), Some(&cascade_layout)];
+        let premul = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        let back = Some(wgpu::Face::Back);
+        let opaque = make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
+        let cutout = make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_cutout"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: None });
+        let blend = make(Pipe {
+            label: "blend",
+            module: &water_mod,
+            groups: &[Some(&frame_layout), Some(&land_layout), Some(&water_layout)],
+            vs: "vs_blend",
+            fs: Some("fs_blend"),
+            color: Some((HDR, Some(premul))),
+            depth: Some((C::GreaterEqual, false, none)),
+            cull: None,
+        });
+        let sky_pipe = make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, false, none)), cull: None });
+        let shadow_pipe = make(Pipe { label: "shadow", module: &shadow_mod, groups: &caster, vs: "vs_shadow", fs: None, color: None, depth: Some((C::Less, true, slope)), cull: None });
+        let shadow_cut = make(Pipe { label: "shadow cutout", module: &shadow_mod, groups: &caster, vs: "vs_shadow_cut", fs: Some("fs_shadow_cut"), color: None, depth: Some((C::Less, true, slope)), cull: None });
+        let post_groups = [Some(&frame_layout), Some(&post_layout)];
+        let post = |label, fs, fmt, blend| make(Pipe { label, module: &post_mod, groups: &post_groups, vs: "vs_full", fs: Some(fs), color: Some((fmt, blend)), depth: None, cull: None });
+        let taa = post("taa", "fs_taa", HDR, None);
+        let down = post("bloom down", "fs_down", HDR, None);
+        let additive = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Constant, dst_factor: wgpu::BlendFactor::OneMinusConstant, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent::REPLACE,
+        };
+        let up = post("bloom up", "fs_up", HDR, Some(additive));
+        let finish = post("finish", "fs_final", output, None);
+
+        // Textures.
+        let (albedo, surface) = upload_materials(&gpu);
+        let mats: Vec<paint::Material> = Tex::ALL.iter().map(|&t| paint::material(t)).collect();
+        let materials = gpu.buffer("materials", (mats.len() * 16) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        gpu.queue.write_buffer(&materials, 0, bytemuck::cast_slice(&mats));
+        let tex_smp = dev.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("materials"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+        let linear = dev.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let noise_view = noise_texture(&gpu);
+        let noise_smp = dev.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let shadow_smp = dev.create_sampler(&wgpu::SamplerDescriptor { compare: Some(C::LessEqual), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+
+        let frame_buf = gpu.buffer("frame", size_of::<FrameData>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        let frame_lite = dev.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("frame lite"), layout: &lite_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() }] });
+
+        let terrain = Terrain::new(&gpu);
+        let (shadow_map, cascades) = make_shadows(&gpu, &cascade_layout, quality.shadow_size);
+        let frame_bind = bind_frame(&gpu, &frame_layout, &frame_buf, &shadow_map, &shadow_smp, &noise_view, &noise_smp);
+        let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, &tex_smp);
+        let targets = Targets::new(&gpu, width, height, quality.scale, &water_layout, &post_layout, &linear);
+        let timing = gpu.timestamps.then(|| Timing {
+            set: dev.create_query_set(&wgpu::QuerySetDescriptor { label: Some("stages"), ty: wgpu::QueryType::Timestamp, count: STAGES * 2 }),
+            resolve: gpu.buffer("query resolve", 256, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
+            read: gpu.buffer("query read", 256, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            busy: Arc::new(Mutex::new(None)),
+            period: gpu.queue.get_timestamp_period(),
+        });
+
+        Renderer {
+            terrain,
+            quality,
+            times: GpuTimes::default(),
+            output,
+            frame_buf,
+            frame_layout,
+            frame_bind,
+            frame_lite,
+            shadow_map,
+            shadow_smp,
+            noise_view,
+            noise_smp,
+            linear,
+            land_layout,
+            land_bind,
+            land_generation: 0,
+            materials,
+            albedo,
+            surface,
+            tex_smp,
+            cascade_layout,
+            cascades,
+            water_layout,
+            post_layout,
+            opaque,
+            cutout,
+            blend,
+            sky_pipe,
+            shadow_pipe,
+            shadow_cut,
+            taa,
+            down,
+            up,
+            finish,
+            targets,
+            timing,
+            frame: 0,
+            settled: 0,
+            last: None,
+            gpu,
+        }
+    }
+
+    pub fn output_format(&self) -> Fmt {
+        self.output
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.targets = Targets::new(&self.gpu, width, height, self.quality.scale, &self.water_layout, &self.post_layout, &self.linear);
+        self.settled = 0;
+    }
+
+    pub fn set_quality(&mut self, q: Quality, width: u32, height: u32) {
+        if q.shadow_size != self.quality.shadow_size {
+            (self.shadow_map, self.cascades) = make_shadows(&self.gpu, &self.cascade_layout, q.shadow_size);
+            self.frame_bind = bind_frame(&self.gpu, &self.frame_layout, &self.frame_buf, &self.shadow_map, &self.shadow_smp, &self.noise_view, &self.noise_smp);
+        }
+        self.quality = q;
+        self.resize(width, height);
+    }
+
+    /// Forget temporal history after a cut, such as a teleport.
+    pub fn cut(&mut self) {
+        self.settled = 0;
+        for c in &mut self.cascades {
+            c.fresh = false;
+        }
+    }
+
+    /// Draw one frame.
+    pub fn render(&mut self, scene: &Scene, stream: &Streamer, events: Vec<SceneEvent>, out: &wgpu::TextureView) {
+        self.read_times();
+        self.terrain.apply(&self.gpu, events);
+        if self.land_generation != self.terrain.generation {
+            self.land_generation = self.terrain.generation;
+            self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, &self.tex_smp);
+        }
+
+        // Camera, with the world kept relative to the eye.
+        let (w, h) = self.targets.size;
+        let cam_block = scene.eye.floor().as_ivec3();
+        let cam_frac = (scene.eye - scene.eye.floor()).as_vec3();
+        let fwd = scene.forward();
+        let up = Vec3::Y * scene.roll.cos() + fwd.cross(Vec3::Y).normalize_or_zero() * scene.roll.sin();
+        let look = look_along(fwd, up);
+        let proj = perspective(scene.fov_y, w as f32 / h as f32, 0.06);
+        let steady = proj * look;
+        let jit = if self.quality.taa {
+            let i = self.frame % 16 + 1;
+            Vec3::new((halton(i, 2) - 0.5) * 2.0 / w as f32, (halton(i, 3) - 0.5) * 2.0 / h as f32, 0.0)
+        } else {
+            Vec3::ZERO
+        };
+        let view_proj = Mat4::from_translation(jit) * steady;
+        let (last_vp, last_eye) = self.last.unwrap_or((steady, scene.eye));
+        let reproject = last_vp * Mat4::from_translation((scene.eye - last_eye).as_vec3());
+        self.last = Some((steady, scene.eye));
+
+        // Shadow cascades: near ones every frame, far ones in rotation.
+        let sky = sky::sky(scene.days, scene.rain.max(scene.snow * 0.7));
+        let on = self.quality.shadow_size > 0 && sky.shadow > 0.0 && sky.light.length() > 0.01;
+        let count = if on { self.quality.cascades.min(CASCADES) } else { 0 };
+        let mut redraw: Vec<(usize, Frustum)> = Vec::new();
+        for c in 0..count {
+            let due = [1, 2, 4, 8][c];
+            if self.cascades[c].fresh && self.frame % due != [0, 1, 2, 6][c] % due {
+                continue;
+            }
+            let m = cascade_matrix(scene.eye, fwd, sky.light_dir, CASCADE_REACH[c], self.quality.shadow_size);
+            let k = &mut self.cascades[c];
+            k.matrix = m;
+            k.eye = scene.eye;
+            k.fresh = true;
+            self.gpu.queue.write_buffer(&k.buffer, 0, bytemuck::bytes_of(&m));
+            redraw.push((c, Frustum::new(&m)));
+        }
+
+        let v = |a: Vec3, b: f32| a.extend(b);
+        let size = self.quality.shadow_size.max(1) as f32;
+        let data = FrameData {
+            view_proj,
+            inv_view_proj: view_proj.inverse(),
+            reproject,
+            shadow: std::array::from_fn(|i| self.cascades[i].matrix * Mat4::from_translation((scene.eye - self.cascades[i].eye).as_vec3())),
+            shadow_texel: Vec4::from_array(std::array::from_fn(|i| CASCADE_REACH[i] * 2.0 / size)),
+            cam_block: [cam_block.x, cam_block.y, cam_block.z, 0],
+            cam_frac: v(cam_frac, scene.clock),
+            sun_dir: v(sky.sun, sky.day),
+            light_dir: v(sky.light_dir, if on { sky.shadow } else { 1.0 }),
+            light_color: v(sky.light, 0.0),
+            moon_a: v(sky.moon_a, 0.052),
+            moon_b: v(sky.moon_b, 0.023),
+            zenith: v(sky.zenith, 0.0),
+            horizon: v(sky.horizon, 0.0),
+            glow: v(sky.glow, 0.0),
+            ambient_up: v(sky.up + Vec3::new(1.6, 1.7, 2.2) * scene.flash, 0.0),
+            ambient_down: v(sky.down, 0.0),
+            fog: Vec4::new((2.0 + scene.rain * 6.0 + scene.snow * 9.0) / scene.horizon.max(512.0) * 0.55, scene.horizon, 0.0022, sky.night),
+            viewport: Vec4::new(w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32),
+            weather: Vec4::new(scene.wind, scene.clouds, scene.submerged as f32, scene.exposure),
+            storm: Vec4::new(scene.rain, scene.snow, scene.flash, count as f32),
+            frame_index: [self.frame, self.settled, 0, 0],
+            jitter: Vec4::new(jit.x * 0.5, -jit.y * 0.5, 0.0, 0.0),
+        };
+        self.gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&data));
+
+        let set = ViewSet { cam_block, cam_frac, main: Frustum::new(&steady), shadows: &redraw };
+        let lists = self.terrain.prepare(&self.gpu, stream, &set);
+        self.encode(&lists, &redraw, out);
+        self.frame = self.frame.wrapping_add(1);
+        self.settled += 1;
+    }
+
+    fn encode(&mut self, lists: &DrawLists, redraw: &[(usize, Frustum)], out: &wgpu::TextureView) {
+        let g = &self.gpu;
+        let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let set = self.timing.as_ref().map(|t| &t.set);
+        let rstamp = |first: Option<u32>, last: Option<u32>| {
+            (first.is_some() || last.is_some()).then_some(()).and(set).map(|s| wgpu::RenderPassTimestampWrites { query_set: s, beginning_of_pass_write_index: first, end_of_pass_write_index: last })
+        };
+        {
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("expand"),
+                timestamp_writes: set.map(|s| wgpu::ComputePassTimestampWrites { query_set: s, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) }),
+            });
+            self.terrain.expand(&mut p);
+        }
+        let t = &self.targets;
+        let quads = |p: &mut wgpu::RenderPass, r: Run| {
+            let mut at = 0;
+            while at < r.count {
+                let n = (r.count - at).min(PER_DRAW);
+                p.draw_indexed(0..n * 6, ((r.start + at) * 4) as i32, 0..1);
+                at += n;
+            }
+        };
+        for (i, &(c, _)) in redraw.iter().enumerate() {
+            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.cascades[c].view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: rstamp((i == 0).then_some(2), (i + 1 == redraw.len()).then_some(3)),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_bind_group(0, &self.frame_lite, &[]);
+            p.set_bind_group(1, &self.land_bind, &[]);
+            p.set_bind_group(2, &self.cascades[c].bind, &[]);
+            p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
+            p.set_pipeline(&self.shadow_pipe);
+            quads(&mut p, lists.shadow[c]);
+            // Distant canopies cast as solid shapes.
+            p.set_pipeline(if c < 2 { &self.shadow_cut } else { &self.shadow_pipe });
+            quads(&mut p, lists.shadow_cut[c]);
+        }
+        let color = |view, load| {
+            Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })
+        };
+        {
+            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("opaque"),
+                color_attachments: &[color(&t.hdr_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK))],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &t.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: rstamp(Some(4), Some(5)),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_bind_group(0, &self.frame_bind, &[]);
+            p.set_bind_group(1, &self.land_bind, &[]);
+            p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
+            p.set_pipeline(&self.opaque);
+            quads(&mut p, lists.opaque);
+            p.set_pipeline(&self.cutout);
+            quads(&mut p, lists.cutout);
+            p.set_pipeline(&self.sky_pipe);
+            p.draw(0..3, 0..1);
+        }
+        if lists.blend.count > 0 {
+            enc.copy_texture_to_texture(t.hdr.as_image_copy(), t.copy.as_image_copy(), t.hdr.size());
+            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("blend"),
+                color_attachments: &[color(&t.hdr_view, wgpu::LoadOp::Load)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &t.depth, depth_ops: None, stencil_ops: None }),
+                timestamp_writes: rstamp(Some(6), Some(7)),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_bind_group(0, &self.frame_bind, &[]);
+            p.set_bind_group(1, &self.land_bind, &[]);
+            p.set_bind_group(2, &t.water_bind, &[]);
+            p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
+            p.set_pipeline(&self.blend);
+            quads(&mut p, lists.blend);
+        }
+        let full = |enc: &mut wgpu::CommandEncoder, label, target, load, pipe: &wgpu::RenderPipeline, bind: &wgpu::BindGroup, stamp| {
+            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[color(target, load)],
+                depth_stencil_attachment: None,
+                timestamp_writes: stamp,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            p.set_pipeline(pipe);
+            p.set_bind_group(0, &self.frame_bind, &[]);
+            p.set_bind_group(1, bind, &[]);
+            p.set_blend_constant(wgpu::Color { r: 0.62, g: 0.62, b: 0.62, a: 1.0 });
+            p.draw(0..3, 0..1);
+        };
+        let cur = (self.frame & 1) as usize;
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        full(&mut enc, "taa", &t.history[cur], clear, &self.taa, &t.taa_bind[cur], rstamp(Some(8), None));
+        if self.quality.bloom {
+            for i in 0..t.bloom.len() {
+                full(&mut enc, "bloom down", &t.bloom[i], clear, &self.down, &t.down_bind[cur][i], None);
+            }
+            for i in (0..t.bloom.len() - 1).rev() {
+                full(&mut enc, "bloom up", &t.bloom[i], wgpu::LoadOp::Load, &self.up, &t.up_bind[i], None);
+            }
+        }
+        full(&mut enc, "finish", out, clear, &self.finish, &t.final_bind[cur], rstamp(None, Some(9)));
+
+        // Read stage times back without ever waiting on them.
+        let mut map = false;
+        if let Some(tm) = &self.timing {
+            let mut b = tm.busy.lock().unwrap();
+            if b.is_none() {
+                enc.resolve_query_set(&tm.set, 0..STAGES * 2, &tm.resolve, 0);
+                enc.copy_buffer_to_buffer(&tm.resolve, 0, &tm.read, 0, (STAGES * 16) as u64);
+                *b = Some(false);
+                map = true;
+            }
+        }
+        g.queue.submit([enc.finish()]);
+        if map {
+            let tm = self.timing.as_ref().unwrap();
+            let flag = tm.busy.clone();
+            tm.read.slice(..(STAGES * 16) as u64).map_async(wgpu::MapMode::Read, move |r| {
+                *flag.lock().unwrap() = if r.is_ok() { Some(true) } else { None };
+            });
+        }
+    }
+
+    fn read_times(&mut self) {
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        let Some(tm) = &self.timing else { return };
+        let mut b = tm.busy.lock().unwrap();
+        if *b != Some(true) {
+            return;
+        }
+        if let Ok(range) = tm.read.slice(..(STAGES * 16) as u64).get_mapped_range() {
+            let v: Vec<u64> = range.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            let ms = |a: usize| v[a + 1].saturating_sub(v[a]) as f32 * tm.period * 1e-6;
+            // Skipped stages keep old timestamps, so ignore impossible spans.
+            let ok = |x: f32| if x < 200.0 { x } else { 0.0 };
+            let n = GpuTimes { expand: ok(ms(0)), shadow: ok(ms(2)), opaque: ok(ms(4)), blend: ok(ms(6)), post: ok(ms(8)), total: 0.0 };
+            let total = n.expand + n.shadow + n.opaque + n.blend + n.post;
+            let e = |a: f32, b: f32| a + (b - a) * 0.1;
+            let o = self.times;
+            self.times = GpuTimes {
+                expand: e(o.expand, n.expand),
+                shadow: e(o.shadow, n.shadow),
+                opaque: e(o.opaque, n.opaque),
+                blend: e(o.blend, n.blend),
+                post: e(o.post, n.post),
+                total: e(o.total, total),
+            };
+        }
+        tm.read.unmap();
+        *b = None;
+    }
+}
+
+/// View rotation for a camera at the origin, right-handed, -Z forward.
+pub fn look_along(fwd: Vec3, up: Vec3) -> Mat4 {
+    let f = fwd.normalize();
+    let r = f.cross(up).normalize_or(Vec3::X);
+    let u = r.cross(f);
+    Mat4::from_cols(Vec4::new(r.x, u.x, -f.x, 0.0), Vec4::new(r.y, u.y, -f.y, 0.0), Vec4::new(r.z, u.z, -f.z, 0.0), Vec4::W)
+}
+
+/// Perspective with reversed depth and no far plane: 1 at `near`, 0 at infinity.
+pub fn perspective(fov_y: f32, aspect: f32, near: f32) -> Mat4 {
+    let f = 1.0 / (fov_y * 0.5).tan();
+    Mat4::from_cols(Vec4::new(f / aspect, 0.0, 0.0, 0.0), Vec4::new(0.0, f, 0.0, 0.0), Vec4::new(0.0, 0.0, 0.0, -1.0), Vec4::new(0.0, 0.0, near, 0.0))
+}
+
+/// World-locked light matrix, snapped to whole texels so edges stay still.
+fn cascade_matrix(eye: DVec3, fwd: Vec3, light: Vec3, reach: f32, size: u32) -> Mat4 {
+    let right = Vec3::Y.cross(light).normalize_or(Vec3::X);
+    let up = light.cross(right);
+    let flat = Vec3::new(fwd.x, fwd.y * 0.5, fwd.z).normalize_or_zero();
+    let centre = eye + (flat * reach * 0.62).as_dvec3();
+    let texel = (reach * 2.0 / size as f32) as f64;
+    let snap = |axis: Vec3| {
+        let d = centre.dot(axis.as_dvec3());
+        ((d / texel).round() * texel - eye.dot(axis.as_dvec3())) as f32
+    };
+    let (cx, cy) = (snap(right), snap(up));
+    let cz = (centre - eye).dot(light.as_dvec3()) as f32;
+    let depth = reach * 1.6 + 90.0;
+    Mat4::from_cols(
+        Vec4::new(right.x / reach, up.x / reach, -light.x / (2.0 * depth), 0.0),
+        Vec4::new(right.y / reach, up.y / reach, -light.y / (2.0 * depth), 0.0),
+        Vec4::new(right.z / reach, up.z / reach, -light.z / (2.0 * depth), 0.0),
+        Vec4::new(-cx / reach, -cy / reach, 0.5 + cz / (2.0 * depth), 1.0),
+    )
+}
+
+fn make_shadows(gpu: &Gpu, layout: &wgpu::BindGroupLayout, size: u32) -> (wgpu::Texture, Vec<Cascade>) {
+    let s = size.max(16);
+    let map = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shadow map"),
+        size: wgpu::Extent3d { width: s, height: s, depth_or_array_layers: CASCADES as u32 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+            texture_binding_view_dimension: None,
+    });
+    let list = (0..CASCADES as u32)
+        .map(|i| {
+            let buffer = gpu.buffer("cascade", 64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+            let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("cascade"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }] });
+            let view = map.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1), ..Default::default() });
+            Cascade { matrix: Mat4::IDENTITY, eye: DVec3::ZERO, buffer, bind, view, fresh: false }
+        })
+        .collect();
+    (map, list)
+}
+
+fn bind_frame(gpu: &Gpu, layout: &wgpu::BindGroupLayout, buf: &wgpu::Buffer, map: &wgpu::Texture, cmp: &wgpu::Sampler, noise: &wgpu::TextureView, smp: &wgpu::Sampler) -> wgpu::BindGroup {
+    let all = map.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("frame"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&all) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(cmp) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(noise) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(smp) },
+        ],
+    })
+}
+
+fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu::Buffer, albedo: &wgpu::TextureView, surface: &wgpu::TextureView, smp: &wgpu::Sampler) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("land"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: t.quads.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: t.sections.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: t.visible.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: mats.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(albedo) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(surface) },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(smp) },
+        ],
+    })
+}
+
+/// Paint and upload both texture arrays.
+fn upload_materials(gpu: &Gpu) -> (wgpu::TextureView, wgpu::TextureView) {
+    let layers = paint::paint_all();
+    let make = |label, format| {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: brush::SIZE as u32, height: brush::SIZE as u32, depth_or_array_layers: layers.len() as u32 },
+            mip_level_count: paint::mip_count(),
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    let (a, s) = (make("albedo", Fmt::Rgba8UnormSrgb), make("surface", Fmt::Rgba8Unorm));
+    for (i, l) in layers.iter().enumerate() {
+        for (tex, mips) in [(&a, &l.color), (&s, &l.surface)] {
+            for (m, data) in mips.iter().enumerate() {
+                let size = (brush::SIZE >> m) as u32;
+                gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo { texture: tex, mip_level: m as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: i as u32 }, aspect: wgpu::TextureAspect::All },
+                    data,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: Some(size) },
+                    wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                );
+            }
+        }
+    }
+    let arr = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+    (arr(&a), arr(&s))
+}
+
+/// Tiling fractal noise shared by clouds, water, stars and ground tint.
+fn noise_texture(gpu: &Gpu) -> wgpu::TextureView {
+    use rayon::prelude::*;
+    const N: usize = 512;
+    let px: Vec<u8> = (0..N * N)
+        .into_par_iter()
+        .flat_map_iter(|i| {
+            let (u, v) = ((i % N) as f32 / N as f32, (i / N) as f32 / N as f32);
+            let a = brush::fbm(u, v, 4, 6, 900) * 0.62 + 0.5;
+            let b = brush::fbm(u, v, 9, 5, 901) * 0.62 + 0.5;
+            [a, b, 0.0, 1.0].map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8)
+        })
+        .collect();
+    let t = gpu.target("noise", N as u32, N as u32, Fmt::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    gpu.queue.write_texture(t.as_image_copy(), &px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N as u32 * 4), rows_per_image: None }, t.size());
+    view(&t)
+}
+
+impl Targets {
+    fn new(gpu: &Gpu, width: u32, height: u32, scale: f32, water: &wgpu::BindGroupLayout, post: &wgpu::BindGroupLayout, smp: &wgpu::Sampler) -> Targets {
+        use wgpu::TextureUsages as U;
+        let w = ((width as f32 * scale) as u32).max(16);
+        let h = ((height as f32 * scale) as u32).max(16);
+        let hdr = gpu.target("hdr", w, h, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC);
+        let copy = gpu.target("hdr copy", w, h, HDR, U::TEXTURE_BINDING | U::COPY_DST);
+        let depth = view(&gpu.target("depth", w, h, DEPTH, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
+        let history = [0, 1].map(|_| view(&gpu.target("history", w, h, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)));
+        let bloom: Vec<_> = (1..=BLOOM_LEVELS as u32)
+            .filter(|i| (h >> i) >= 8)
+            .map(|i| view(&gpu.target("bloom", w >> i, h >> i, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)))
+            .collect();
+        let hdr_view = view(&hdr);
+        let bind = |src: &wgpu::TextureView, aux: &wgpu::TextureView| {
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("post"),
+                layout: post,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(aux) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&depth) },
+                ],
+            })
+        };
+        let water_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water"),
+            layout: water,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view(&copy)) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(smp) },
+            ],
+        });
+        let taa_bind = [bind(&hdr_view, &history[1]), bind(&hdr_view, &history[0])];
+        let spare = view(&copy);
+        let down_bind = [0, 1].map(|c| (0..bloom.len()).map(|i| bind(if i == 0 { &history[c] } else { &bloom[i - 1] }, &spare)).collect());
+        let up_bind = (0..bloom.len().saturating_sub(1)).map(|i| bind(&bloom[i + 1], &spare)).collect();
+        let final_bind = [0, 1].map(|c| bind(&history[c], &bloom[0]));
+        Targets { size: (w, h), hdr, copy, depth, hdr_view, history, bloom, water_bind, taa_bind, down_bind, up_bind, final_bind }
+    }
+}
+
+/// Read an RGBA8 target back to memory.
+pub fn read_pixels(gpu: &Gpu, t: &wgpu::Texture) -> Vec<u8> {
+    let (w, h) = (t.width(), t.height());
+    let row = (w * 4).next_multiple_of(256);
+    let buf = gpu.buffer("read back", (row * h) as u64, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        t.as_image_copy(),
+        wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+        t.size(),
+    );
+    gpu.queue.submit([enc.finish()]);
+    buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    let data = buf.slice(..).get_mapped_range().expect("mapped");
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let a = (y * row) as usize;
+        out.extend_from_slice(&data[a..a + (w * 4) as usize]);
+    }
+    out
+}

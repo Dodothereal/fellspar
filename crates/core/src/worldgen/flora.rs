@@ -173,7 +173,7 @@ pub fn grow(c: &mut impl Canvas, t: Tree, x: i32, y: i32, z: i32, hash: u32) {
             }
             for (dx, dz) in [(-1, 0), (2, 1), (0, 2), (1, -1), (-1, 1), (2, 0)] {
                 for i in -1..1 + r.below(3) {
-                    c.put(x + dx, y + i, z + dz, id::DUSK_LOG, false);
+                    c.put(x + dx, y + i, z + dz, id::DUSK_ROOT, false);
                 }
             }
             let n = 6 + r.below(3);
@@ -183,7 +183,7 @@ pub fn grow(c: &mut impl Canvas, t: Tree, x: i32, y: i32, z: i32, hash: u32) {
                 let off = 3.6 * (1.0 - k * 0.7);
                 let py = y as f32 + h as f32 * (0.5 + 0.5 * k);
                 for s in 1..=(off as i32) {
-                    c.put(x + (a.cos() * s as f32).round() as i32, py as i32 - 1 + s / 2, z + (a.sin() * s as f32).round() as i32, id::DUSK_LOG, false);
+                    c.put(x + (a.cos() * s as f32).round() as i32, py as i32 - 1 + s / 2, z + (a.sin() * s as f32).round() as i32, id::DUSK_ROOT, false);
                 }
                 blob(c, &mut r, [fx + 0.5 + a.cos() * off, py + 0.8, fz + 0.5 + a.sin() * off], [3.3, 1.9, 3.3], id::DUSK_LEAF);
             }
@@ -223,14 +223,20 @@ pub fn grow(c: &mut impl Canvas, t: Tree, x: i32, y: i32, z: i32, hash: u32) {
         }
         Tree::Fen => {
             // Stilt roots, a crooked bole and a drooping crown.
-            for (dx, dz) in [(1, 1), (-1, 1), (1, -1), (-1, -1)] {
-                for i in -3..2 {
-                    c.put(x + dx * 2, y + i, z + dz * 2, id::FEN_LOG, false);
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let (a, b) = (r.below(2), r.below(2));
+                for i in -3..a {
+                    c.put(x + dx * 3, y + i, z + dz * 3, id::FEN_ROOT, false);
                 }
-                c.put(x + dx, y + 2, z + dz, id::FEN_LOG, false);
+                for i in a - 1..2 + b {
+                    c.put(x + dx * 2, y + i, z + dz * 2, id::FEN_ROOT, false);
+                }
+                for i in 1 + b..4 {
+                    c.put(x + dx, y + i, z + dz, id::FEN_ROOT, false);
+                }
             }
             let h = 7 + r.below(4);
-            for i in 2..h {
+            for i in 1..h {
                 c.put(x, y + i, z, id::FEN_LOG, false);
             }
             blob(c, &mut r, [fx, (y + h) as f32, fz], [4.7, 1.7, 4.7], id::FEN_LEAF);

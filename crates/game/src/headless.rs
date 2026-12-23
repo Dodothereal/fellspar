@@ -1,0 +1,66 @@
+//! Rendering without a window: screenshots and benchmarks.
+
+use crate::render::gpu::Gpu;
+use crate::render::{Quality, Renderer, Scene, read_pixels};
+use fellspar_core::stream::{StreamConfig, Streamer};
+use fellspar_core::world::World;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub struct Studio {
+    pub world: World,
+    pub stream: Streamer,
+    pub renderer: Renderer,
+    pub target: wgpu::Texture,
+    pub size: (u32, u32),
+}
+
+impl Studio {
+    pub fn new(seed: u64, w: u32, h: u32, config: StreamConfig, quality: Quality) -> Studio {
+        let (gpu, _) = Gpu::new(None).expect("GPU");
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let renderer = Renderer::new(gpu, fmt, w, h, quality);
+        let target = renderer.gpu.target("shot", w, h, fmt, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let world = World::new(seed);
+        let stream = Streamer::new(config, world.generator.clone(), Arc::new(|_| 0));
+        Studio { world, stream, renderer, target, size: (w, h) }
+    }
+
+    /// Stream until everything around the eye is on the GPU.
+    pub fn settle(&mut self, scene: &Scene) -> Duration {
+        let t = Instant::now();
+        loop {
+            self.stream.update(&mut self.world, scene.eye.x, scene.eye.z);
+            if self.stream.settled() {
+                self.stream.update(&mut self.world, scene.eye.x, scene.eye.z);
+                return t.elapsed();
+            }
+            assert!(t.elapsed() < Duration::from_secs(120), "world never finished loading");
+            std::thread::sleep(Duration::from_micros(300));
+        }
+    }
+
+    pub fn frame(&mut self, scene: &Scene) {
+        self.stream.update(&mut self.world, scene.eye.x, scene.eye.z);
+        let events = std::mem::take(&mut self.stream.events);
+        let v = self.target.create_view(&Default::default());
+        self.renderer.render(scene, &self.stream, events, &v);
+    }
+
+    pub fn wait(&self) {
+        let _ = self.renderer.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    /// Render enough frames for temporal smoothing to converge, then save.
+    pub fn shoot(&mut self, scene: &Scene, path: &str) {
+        self.settle(scene);
+        self.renderer.cut();
+        let mut s = *scene;
+        for i in 0..40 {
+            s.clock = scene.clock + i as f32 / 240.0;
+            self.frame(&s);
+        }
+        let px = read_pixels(&self.renderer.gpu, &self.target);
+        crate::save_png(path, self.size.0, self.size.1, &px);
+    }
+}

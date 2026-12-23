@@ -185,8 +185,8 @@ impl Fractal {
         let ridged = self.kind == Kind::Ridged;
         debug_assert!(!ridged || n <= 4096);
         for o in 0..self.octaves {
-            // Drop octaves the grid cannot represent, but keep the first.
-            if o > 0 && 1.0 / freq < g.step * 2.0 {
+            // Drop octaves the grid would alias, but keep the first.
+            if o > 0 && 1.0 / freq < g.step * 3.5 {
                 break;
             }
             let seed = world_seed ^ self.seed.wrapping_add(o.wrapping_mul(0x6C07_8965));
