@@ -11,7 +11,7 @@ use crate::player::Player;
 use crate::resonance::Pos;
 use crate::sim::{Machine, Sim, Weather};
 use crate::world::World;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -49,6 +49,8 @@ pub struct Vault {
     /// Block ids as stored on disk, mapped to today's ids.
     from_disk: Vec<u16>,
     regions: Mutex<FxHashMap<(i32, i32), Region>>,
+    /// Regions changed in memory but not yet written.
+    stale: Mutex<FxHashSet<(i32, i32)>>,
 }
 
 fn region_of(p: ColPos) -> (i32, i32) {
@@ -132,7 +134,7 @@ impl Vault {
             }
             Err(_) => (0..reg().defs.len() as u16).collect(),
         };
-        Ok(Vault { dir: dir.to_path_buf(), from_disk, regions: Mutex::new(FxHashMap::default()) })
+        Ok(Vault { dir: dir.to_path_buf(), from_disk, regions: Mutex::new(FxHashMap::default()), stale: Mutex::default() })
     }
 
     fn path(&self, r: (i32, i32)) -> PathBuf {
@@ -210,6 +212,7 @@ impl Vault {
         let r = region_of(col.pos);
         let mut m = self.regions.lock().unwrap();
         m.entry(r).or_insert_with(|| self.read_region(r)).insert((col.pos.x, col.pos.z), packed);
+        self.stale.lock().unwrap().insert(r);
     }
 
     /// Write the given regions.
@@ -240,17 +243,20 @@ impl Vault {
         if self.from_disk.iter().enumerate().any(|(i, &d)| i as u16 != d) || self.from_disk.len() != reg().defs.len() || !self.dir.join("blocks.json").exists() {
             self.migrate()?;
         }
-        let mut regions = Vec::new();
-        for (p, l) in sim.world.columns.iter_mut() {
+        for l in sim.world.columns.values_mut() {
             if l.unsaved {
                 self.store(&l.col, l.edited);
                 l.unsaved = false;
-                regions.push(region_of(*p));
             }
         }
-        regions.sort_unstable();
-        regions.dedup();
-        self.flush(regions.into_iter())?;
+        let stale: Vec<_> = self.stale.lock().unwrap().iter().copied().collect();
+        self.flush(stale.iter().copied())?;
+        // Only forget them once they are safely on disk.
+        let mut left = self.stale.lock().unwrap();
+        for r in &stale {
+            left.remove(r);
+        }
+        drop(left);
         let mut used: Vec<u16> = Vec::new();
         let mut note = |s: &Stack| {
             if !s.is_empty() && !used.contains(&s.id) {
@@ -449,6 +455,22 @@ mod tests {
             assert_eq!(fresh.blocks[8].get(i), col.blocks[8].get(i));
         }
         assert!(fresh.glow.len() > generate(&back.world.generator, pos).glow.len());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn land_edited_and_then_left_behind_is_still_saved() {
+        let dir = temp("left");
+        let v = Vault::open(&dir).unwrap();
+        let mut sim = Sim::new(World::new(5), Player::new(DVec3::ZERO, Mode::Shape));
+        let mut col = generate(&sim.world.generator, ColPos::new(40, 2));
+        Arc::make_mut(&mut col.blocks[9]).set(77, id::MARBLE);
+        // The column has already unloaded, so only the vault knows about it.
+        v.store(&col, 1 << 9);
+        v.save("Test", 5, &mut sim).unwrap();
+        let mut fresh = generate(&sim.world.generator, ColPos::new(40, 2));
+        assert_eq!(Vault::open(&dir).unwrap().apply(&mut fresh), 1 << 9);
+        assert_eq!(fresh.blocks[9].get(77), id::MARBLE);
         let _ = fs::remove_dir_all(dir);
     }
 

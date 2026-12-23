@@ -458,6 +458,12 @@ impl Renderer {
         self.resize(width, height);
     }
 
+    /// Release every mesh, for when another world takes over.
+    pub fn forget(&mut self) {
+        self.terrain.clear();
+        self.cut();
+    }
+
     /// Forget temporal history after a cut, such as a teleport.
     pub fn cut(&mut self) {
         self.settled = 0;

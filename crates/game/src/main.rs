@@ -2,7 +2,10 @@ mod audio;
 mod headless;
 mod models;
 mod paint;
+mod play;
+mod playtest;
 mod render;
+mod window;
 
 use glam::DVec3;
 
@@ -104,6 +107,21 @@ fn main() {
         Some("shot") => shot(&args),
         Some("parade") => parade(&args),
         Some("sounds") => audio::export(std::path::Path::new(&args[2])).expect("write sounds"),
-        _ => eprintln!("usage: fellspar shot <file.png> [--x --z --up --yaw --pitch --time --seed]"),
+        Some("playtest") => std::process::exit(playtest::run(args.get(2).map(Into::into)) as i32),
+        Some("help" | "--help" | "-h") => println!(
+            "fellspar                      play\n\
+             fellspar shot <file.png>      render one view, or --tour a list of regions\n\
+             fellspar parade <file.png>    render every creature\n\
+             fellspar sheet <file.png>     render every texture\n\
+             fellspar sounds <folder>      write every sound effect and some music as WAV\n\
+             fellspar playtest [folder]    play through the game automatically and check it"
+        ),
+        _ => {
+            let limit = opt(&args, "--for", 0.0f32);
+            if let Err(e) = window::run((limit > 0.0).then_some(limit)) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
     }
 }

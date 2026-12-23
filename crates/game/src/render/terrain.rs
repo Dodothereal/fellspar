@@ -236,6 +236,15 @@ impl Terrain {
         }
     }
 
+    /// Drop everything, for switching worlds.
+    pub fn clear(&mut self) {
+        for n in std::mem::take(&mut self.nodes).into_values() {
+            self.release(n);
+        }
+        self.items.clear();
+        self.stale = true;
+    }
+
     pub fn apply(&mut self, gpu: &Gpu, events: Vec<SceneEvent>) {
         if !events.is_empty() {
             self.stale = true;
