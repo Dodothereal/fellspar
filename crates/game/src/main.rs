@@ -1,3 +1,4 @@
+mod audio;
 mod headless;
 mod models;
 mod paint;
@@ -102,6 +103,7 @@ fn main() {
         }
         Some("shot") => shot(&args),
         Some("parade") => parade(&args),
+        Some("sounds") => audio::export(std::path::Path::new(&args[2])).expect("write sounds"),
         _ => eprintln!("usage: fellspar shot <file.png> [--x --z --up --yaw --pitch --time --seed]"),
     }
 }

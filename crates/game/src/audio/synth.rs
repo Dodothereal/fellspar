@@ -1,0 +1,569 @@
+//! Sound effects, built from noise, resonators and envelopes. No samples.
+
+use fellspar_core::block::Sound;
+use fellspar_core::creature::Kind;
+use std::f32::consts::TAU;
+
+/// A sound the game can ask for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Cue {
+    Break(Sound),
+    Place(Sound),
+    Dig(Sound),
+    Step(Sound),
+    Land,
+    Hurt,
+    Fall,
+    Eat,
+    Drink,
+    Pick,
+    Snap,
+    Voice(Kind),
+    Wound(Kind),
+    Slain(Kind),
+    Fade,
+    Slam,
+    Chime(u8),
+    Click,
+    Hinge,
+    Splash,
+    Swing,
+    Shot,
+    Quench,
+    Thunder,
+    Warp,
+    Tap,
+    Craft,
+}
+
+pub const SOUNDS: [Sound; 12] = [
+    Sound::Stone,
+    Sound::Soil,
+    Sound::Sward,
+    Sound::Sand,
+    Sound::Wood,
+    Sound::Leaf,
+    Sound::Glass,
+    Sound::Metal,
+    Sound::Snow,
+    Sound::Cloth,
+    Sound::Crystal,
+    Sound::Fluid,
+];
+
+/// Timbres for chimes, chosen by the block underneath.
+pub const CHIME_VOICES: u8 = 6;
+
+pub fn every_cue() -> Vec<Cue> {
+    let mut v: Vec<Cue> = SOUNDS.iter().flat_map(|&s| [Cue::Break(s), Cue::Place(s), Cue::Dig(s), Cue::Step(s)]).collect();
+    v.extend(Kind::LIVING.iter().flat_map(|&k| [Cue::Voice(k), Cue::Wound(k), Cue::Slain(k)]));
+    v.extend((0..CHIME_VOICES).map(Cue::Chime));
+    v.extend([
+        Cue::Land, Cue::Hurt, Cue::Fall, Cue::Eat, Cue::Drink, Cue::Pick, Cue::Snap, Cue::Fade, Cue::Slam, Cue::Click, Cue::Hinge, Cue::Splash, Cue::Swing, Cue::Shot, Cue::Quench,
+        Cue::Thunder, Cue::Warp, Cue::Tap, Cue::Craft,
+    ]);
+    v
+}
+
+/// Takes of each cue, so repeats do not sound mechanical.
+pub fn takes(c: Cue) -> u32 {
+    match c {
+        Cue::Step(_) | Cue::Dig(_) => 5,
+        Cue::Break(_) | Cue::Place(_) | Cue::Voice(_) => 3,
+        Cue::Chime(_) | Cue::Warp => 1,
+        _ => 2,
+    }
+}
+
+struct Rng(u32);
+impl Rng {
+    fn f(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 >> 8) as f32 / 16_777_216.0
+    }
+    fn n(&mut self) -> f32 {
+        self.f() * 2.0 - 1.0
+    }
+    fn range(&mut self, a: f32, b: f32) -> f32 {
+        a + (b - a) * self.f()
+    }
+}
+
+/// State-variable filter: low, band and high outputs.
+#[derive(Default, Clone, Copy)]
+struct Svf {
+    a: f32,
+    b: f32,
+}
+impl Svf {
+    fn run(&mut self, x: f32, hz: f32, q: f32, sr: f32) -> (f32, f32, f32) {
+        let g = (std::f32::consts::PI * (hz / sr).min(0.45)).tan();
+        let k = 1.0 / q;
+        let h = 1.0 / (1.0 + g * (g + k));
+        let v1 = h * (self.a + g * (x - self.b));
+        let v2 = self.b + g * v1;
+        self.a = 2.0 * v1 - self.a;
+        self.b = 2.0 * v2 - self.b;
+        (v2, v1, x - k * v1 - v2)
+    }
+}
+
+struct Take {
+    out: Vec<f32>,
+    sr: f32,
+    r: Rng,
+}
+
+impl Take {
+    fn new(secs: f32, sr: f32, seed: u32) -> Take {
+        Take { out: vec![0.0; (secs * sr) as usize], sr, r: Rng(seed | 1) }
+    }
+
+    fn add(&mut self, at: f32, len: f32, mut f: impl FnMut(f32, &mut Rng) -> f32) {
+        let (a, n) = ((at * self.sr) as usize, (len * self.sr) as usize);
+        for i in 0..n {
+            let Some(o) = self.out.get_mut(a + i) else { break };
+            *o += f(i as f32 / self.sr, &mut self.r);
+        }
+    }
+
+    /// Filtered noise with a quick attack and exponential tail.
+    fn puff(&mut self, at: f32, gain: f32, attack: f32, decay: f32, hz: f32, q: f32, band: u8) {
+        let sr = self.sr;
+        let mut f = Svf::default();
+        self.add(at, attack + decay * 6.0, |t, r| {
+            let e = (t / attack).min(1.0) * (-(t - attack).max(0.0) / decay).exp();
+            let (l, b, h) = f.run(r.n(), hz, q, sr);
+            gain * e * [l, b, h][band as usize]
+        });
+    }
+
+    /// A struck body: decaying partials.
+    fn strike(&mut self, at: f32, gain: f32, base: f32, partials: &[(f32, f32, f32)]) {
+        for &(ratio, g, decay) in partials {
+            let det = 1.0 + self.r.n() * 0.012;
+            let ph = self.r.f() * TAU;
+            let w = TAU * base * ratio * det;
+            self.add(at, decay * 7.0, |t, _| gain * g * (-t / decay).exp() * (t * 900.0).min(1.0) * (w * t + ph).sin());
+        }
+    }
+
+    /// A tone sliding between two pitches.
+    #[allow(clippy::too_many_arguments)]
+    fn slide(&mut self, at: f32, len: f32, gain: f32, from: f32, to: f32, wobble: f32, rate: f32, shape: impl Fn(f32) -> f32) {
+        let sr = self.sr;
+        let mut ph = 0.0;
+        self.add(at, len, |t, _| {
+            let k = t / len;
+            let hz = (from + (to - from) * k) * (1.0 + wobble * (TAU * rate * t).sin());
+            ph += hz / sr;
+            let e = (std::f32::consts::PI * k).sin().powf(0.6);
+            gain * e * shape(ph.fract())
+        });
+    }
+
+    fn done(mut self, peak: f32) -> Vec<f32> {
+        // Remove offset, even out loudness and fade the end.
+        let n = self.out.len().max(1);
+        let mean = self.out.iter().sum::<f32>() / n as f32;
+        let top = self.out.iter().fold(1e-6f32, |m, v| m.max((v - mean).abs()));
+        let fade = (self.sr * 0.012) as usize;
+        for (i, v) in self.out.iter_mut().enumerate() {
+            let e = ((n - i) as f32 / fade as f32).min(1.0) * (i as f32 / (self.sr * 0.0008)).min(1.0);
+            *v = (*v - mean) / top * peak * e;
+        }
+        self.out
+    }
+}
+
+fn sine(p: f32) -> f32 {
+    (p * TAU).sin()
+}
+fn saw(p: f32) -> f32 {
+    2.0 * p - 1.0
+}
+fn soft_saw(p: f32) -> f32 {
+    // A few harmonics only, so low growls stay dark.
+    (1..6).map(|k| (p * TAU * k as f32).sin() / k as f32).sum::<f32>() * 0.6
+}
+
+/// One contact with a material. `force` 0..1.
+fn contact(t: &mut Take, at: f32, s: Sound, force: f32) {
+    let f = force;
+    let j = t.r.range(0.9, 1.12);
+    match s {
+        Sound::Stone => {
+            t.puff(at, 0.9 * f, 0.001, 0.016 + 0.014 * f, 1900.0 * j, 1.4, 1);
+            t.puff(at + 0.004, 0.5 * f, 0.002, 0.045, 640.0 * j, 0.9, 1);
+            t.strike(at, 0.7 * f, 118.0 * j, &[(1.0, 1.0, 0.028), (2.7, 0.4, 0.014)]);
+        }
+        Sound::Soil => {
+            t.puff(at, 1.2 * f, 0.003, 0.040, 620.0 * j, 0.8, 0);
+            t.puff(at + 0.012, 0.35 * f, 0.004, 0.030, 2100.0 * j, 0.7, 1);
+            t.strike(at, 0.6 * f, 82.0 * j, &[(1.0, 1.0, 0.034)]);
+        }
+        Sound::Sward => {
+            for k in 0..3 {
+                let d = at + k as f32 * t.r.range(0.010, 0.024);
+                let hz = t.r.range(2600.0, 4600.0);
+                t.puff(d, 0.42 * f, 0.005, 0.022, hz, 0.9, 1);
+            }
+            t.puff(at, 0.8 * f, 0.003, 0.036, 480.0 * j, 0.8, 0);
+        }
+        Sound::Sand => {
+            t.puff(at, 0.8 * f, 0.014, 0.050, 3400.0 * j, 0.6, 1);
+            t.puff(at, 0.5 * f, 0.008, 0.036, 900.0 * j, 0.7, 0);
+        }
+        Sound::Wood => {
+            t.strike(at, 0.9 * f, 205.0 * j, &[(1.0, 1.0, 0.040), (2.14, 0.7, 0.026), (3.61, 0.45, 0.016), (5.9, 0.25, 0.009)]);
+            t.puff(at, 0.45 * f, 0.001, 0.010, 2300.0 * j, 1.0, 1);
+        }
+        Sound::Leaf => {
+            for _ in 0..5 {
+                let d = at + t.r.f() * 0.07;
+                let hz = t.r.range(3200.0, 7000.0);
+                t.puff(d, 0.40 * f, 0.003, 0.014, hz, 1.1, 1);
+            }
+        }
+        Sound::Glass => {
+            t.strike(at, 0.6 * f, 1980.0 * j, &[(1.0, 1.0, 0.070), (1.83, 0.7, 0.050), (2.71, 0.5, 0.036), (4.05, 0.3, 0.020)]);
+            t.puff(at, 0.4 * f, 0.001, 0.008, 6000.0, 0.8, 2);
+        }
+        Sound::Metal => {
+            t.strike(at, 0.6 * f, 386.0 * j, &[(1.0, 0.8, 0.16), (2.76, 0.7, 0.11), (4.52, 0.5, 0.07), (7.13, 0.3, 0.04)]);
+            t.puff(at, 0.35 * f, 0.001, 0.008, 3800.0, 1.0, 1);
+        }
+        Sound::Snow => {
+            for k in 0..7 {
+                let d = at + k as f32 * 0.011 + t.r.f() * 0.006;
+                let hz = t.r.range(900.0, 2100.0);
+                t.puff(d, 0.55 * f, 0.002, 0.007, hz, 1.6, 1);
+            }
+            t.puff(at, 0.5 * f, 0.012, 0.040, 420.0, 0.8, 0);
+        }
+        Sound::Cloth => t.puff(at, 0.9 * f, 0.008, 0.040, 760.0 * j, 0.6, 0),
+        Sound::Crystal => {
+            let base = [1046.5, 1174.7, 1318.5, 1568.0][(t.r.f() * 4.0) as usize % 4];
+            t.strike(at, 0.5 * f, base, &[(1.0, 1.0, 0.30), (2.01, 0.45, 0.20), (3.03, 0.30, 0.13), (5.4, 0.18, 0.06)]);
+            t.puff(at, 0.25 * f, 0.001, 0.007, 5200.0, 0.9, 2);
+        }
+        Sound::Fluid => {
+            for _ in 0..4 {
+                let (d, a) = (at + t.r.f() * 0.10, t.r.range(280.0, 620.0));
+                t.slide(d, 0.045, 0.4 * f, a, a * 2.3, 0.0, 0.0, sine);
+            }
+            t.puff(at, 0.5 * f, 0.010, 0.060, 1100.0, 0.7, 1);
+        }
+    }
+}
+
+/// Render one take of a cue at a sample rate.
+pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
+    let seed = {
+        let s = format!("{c:?}/{take}");
+        s.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
+    };
+    match c {
+        Cue::Break(s) => {
+            let mut t = Take::new(0.75, sr, seed);
+            contact(&mut t, 0.0, s, 1.0);
+            // Pieces settling
+            let mut at = 0.03;
+            for k in 0..6 {
+                at += t.r.range(0.012, 0.045);
+                contact(&mut t, at, s, 0.55 * 0.78f32.powi(k));
+            }
+            t.done(0.80)
+        }
+        Cue::Place(s) => {
+            let mut t = Take::new(0.45, sr, seed);
+            contact(&mut t, 0.0, s, 1.0);
+            let d = t.r.range(0.018, 0.030);
+            contact(&mut t, d, s, 0.35);
+            t.done(0.62)
+        }
+        Cue::Dig(s) => {
+            let mut t = Take::new(0.35, sr, seed);
+            contact(&mut t, 0.0, s, 0.8);
+            t.done(0.40)
+        }
+        Cue::Step(s) => {
+            let mut t = Take::new(0.32, sr, seed);
+            contact(&mut t, 0.0, s, 0.5);
+            let d = t.r.range(0.050, 0.075);
+            contact(&mut t, d, s, 0.32);
+            t.done(0.24)
+        }
+        Cue::Land => {
+            let mut t = Take::new(0.4, sr, seed);
+            t.strike(0.0, 1.0, 62.0, &[(1.0, 1.0, 0.060)]);
+            t.puff(0.0, 0.9, 0.002, 0.050, 520.0, 0.8, 0);
+            t.done(0.65)
+        }
+        Cue::Hurt => {
+            let mut t = Take::new(0.42, sr, seed);
+            t.slide(0.0, 0.24, 0.8, 300.0, 170.0, 0.02, 24.0, soft_saw);
+            t.puff(0.0, 0.5, 0.004, 0.050, 900.0, 0.9, 1);
+            t.done(0.55)
+        }
+        Cue::Fall => {
+            let mut t = Take::new(2.4, sr, seed);
+            for (i, hz) in [220.0, 164.8, 130.8, 98.0].iter().enumerate() {
+                t.strike(i as f32 * 0.24, 0.7, *hz, &[(1.0, 1.0, 0.42), (2.0, 0.3, 0.24), (3.0, 0.15, 0.12)]);
+            }
+            t.done(0.6)
+        }
+        Cue::Eat => {
+            let mut t = Take::new(0.62, sr, seed);
+            for k in 0..4 {
+                let d = k as f32 * 0.13 + t.r.f() * 0.02;
+                let hz = t.r.range(900.0, 1500.0);
+                t.puff(d, 1.0, 0.004, 0.020, hz, 1.3, 1);
+                t.puff(d + 0.02, 0.7, 0.003, 0.016, 420.0, 1.0, 0);
+            }
+            t.done(0.42)
+        }
+        Cue::Drink => {
+            let mut t = Take::new(0.8, sr, seed);
+            for k in 0..4 {
+                t.slide(k as f32 * 0.17, 0.11, 0.8, 250.0, 520.0 + k as f32 * 40.0, 0.05, 30.0, sine);
+            }
+            t.done(0.42)
+        }
+        Cue::Pick => {
+            let mut t = Take::new(0.16, sr, seed);
+            let up = t.r.range(0.95, 1.1);
+            t.slide(0.0, 0.07, 0.8, 640.0 * up, 1180.0 * up, 0.0, 0.0, sine);
+            t.done(0.26)
+        }
+        Cue::Snap => {
+            let mut t = Take::new(0.5, sr, seed);
+            contact(&mut t, 0.0, Sound::Wood, 1.0);
+            contact(&mut t, 0.03, Sound::Metal, 0.7);
+            contact(&mut t, 0.09, Sound::Metal, 0.4);
+            t.done(0.65)
+        }
+        Cue::Voice(k) => voice(k, 1.0, seed, sr, 0.5),
+        Cue::Wound(k) => voice(k, 1.35, seed, sr, 0.55),
+        Cue::Slain(k) => voice(k, 0.72, seed, sr, 0.6),
+        Cue::Fade => {
+            let mut t = Take::new(1.4, sr, seed);
+            let mut f = Svf::default();
+            t.add(0.0, 1.4, |x, r| {
+                let e = (x / 0.15).min(1.0) * (-x / 0.42).exp();
+                f.run(r.n(), 500.0 + 2600.0 * x, 3.0, sr).1 * e
+            });
+            t.done(0.4)
+        }
+        Cue::Slam => {
+            let mut t = Take::new(1.6, sr, seed);
+            t.slide(0.0, 0.7, 1.0, 74.0, 30.0, 0.0, 0.0, sine);
+            t.puff(0.0, 1.1, 0.003, 0.17, 240.0, 0.7, 0);
+            for k in 0..9 {
+                let d = 0.05 + k as f32 * 0.06 + t.r.f() * 0.05;
+                contact(&mut t, d, Sound::Stone, 0.5 * 0.86f32.powi(k));
+            }
+            t.done(0.95)
+        }
+        Cue::Chime(v) => {
+            // Rendered at A3; the mixer repitches.
+            let mut t = Take::new(1.8, sr, seed);
+            let p: &[(f32, f32, f32)] = match v {
+                0 => &[(1.0, 1.0, 0.42), (2.0, 0.35, 0.22), (3.0, 0.12, 0.10)],
+                1 => &[(1.0, 1.0, 0.15), (3.93, 0.45, 0.06), (9.2, 0.15, 0.02)],
+                2 => &[(1.0, 0.8, 0.70), (2.76, 0.5, 0.42), (5.40, 0.30, 0.25), (8.93, 0.15, 0.12)],
+                3 => &[(1.0, 1.0, 0.50), (2.0, 0.6, 0.36), (4.0, 0.35, 0.24), (6.0, 0.18, 0.14)],
+                4 => &[(0.5, 1.0, 0.32), (1.0, 0.55, 0.20), (1.5, 0.22, 0.12)],
+                _ => &[(1.0, 0.7, 0.34), (1.006, 0.7, 0.34), (2.01, 0.4, 0.26), (3.02, 0.3, 0.18)],
+            };
+            t.r = Rng(7);
+            for &(ratio, g, d) in p {
+                let w = TAU * 220.0 * ratio;
+                t.add(0.0, 1.8, |x, _| g * (-x / d).exp() * (x * 500.0).min(1.0) * (w * x).sin());
+            }
+            t.done(0.6)
+        }
+        Cue::Click => {
+            let mut t = Take::new(0.12, sr, seed);
+            t.strike(0.0, 0.8, 940.0, &[(1.0, 1.0, 0.008), (2.3, 0.5, 0.005)]);
+            t.puff(0.0, 0.5, 0.0008, 0.005, 3000.0, 1.0, 1);
+            t.done(0.32)
+        }
+        Cue::Hinge => {
+            let mut t = Take::new(0.55, sr, seed);
+            let a = t.r.range(210.0, 260.0);
+            t.slide(0.0, 0.26, 0.5, a, a * 1.45, 0.05, 37.0, soft_saw);
+            contact(&mut t, 0.27, Sound::Wood, 0.9);
+            t.done(0.42)
+        }
+        Cue::Splash => {
+            let mut t = Take::new(0.9, sr, seed);
+            t.puff(0.0, 1.0, 0.006, 0.11, 1500.0, 0.6, 1);
+            for _ in 0..9 {
+                let (d, a) = (t.r.f() * 0.45, t.r.range(320.0, 900.0));
+                t.slide(d, 0.05, 0.3, a, a * 2.0, 0.0, 0.0, sine);
+            }
+            t.done(0.5)
+        }
+        Cue::Swing => {
+            let mut t = Take::new(0.24, sr, seed);
+            let mut f = Svf::default();
+            t.add(0.0, 0.2, |x, r| {
+                let k = x / 0.2;
+                f.run(r.n(), 700.0 + 1700.0 * (k * 3.14).sin(), 2.2, sr).1 * (k * 3.14).sin().powi(2)
+            });
+            t.done(0.20)
+        }
+        Cue::Shot => {
+            let mut t = Take::new(0.4, sr, seed);
+            t.slide(0.0, 0.16, 0.8, 190.0, 118.0, 0.08, 60.0, soft_saw);
+            t.puff(0.01, 0.5, 0.004, 0.050, 2600.0, 1.0, 1);
+            t.done(0.45)
+        }
+        Cue::Quench => {
+            let mut t = Take::new(1.2, sr, seed);
+            t.puff(0.0, 1.0, 0.01, 0.26, 5200.0, 0.6, 1);
+            contact(&mut t, 0.02, Sound::Stone, 0.6);
+            t.done(0.45)
+        }
+        Cue::Thunder => {
+            let mut t = Take::new(5.0, sr, seed);
+            let mut f = Svf::default();
+            let rolls: Vec<(f32, f32)> = (0..9).map(|k| (k as f32 * 0.42 + t.r.f() * 0.3, 0.35 + t.r.f() * 0.65)).collect();
+            t.add(0.0, 5.0, |x, r| {
+                let e: f32 = rolls.iter().map(|&(a, g)| if x > a { g * (-(x - a) / 0.55).exp() } else { 0.0 }).sum();
+                f.run(r.n(), 130.0 + 90.0 * (x * 1.7).sin(), 0.8, sr).0 * e
+            });
+            t.puff(0.0, 0.5, 0.001, 0.05, 1800.0, 0.6, 1);
+            t.done(0.95)
+        }
+        Cue::Warp => {
+            let mut t = Take::new(2.2, sr, seed);
+            for (i, r) in [1.0, 1.25, 1.5, 1.875, 2.25, 3.0].iter().enumerate() {
+                let (d, hz) = (i as f32 * 0.09, 293.7 * r);
+                t.slide(d, 1.7, 0.3, hz * 0.99, hz * 1.01, 0.006, 5.0, sine);
+            }
+            t.done(0.5)
+        }
+        Cue::Tap => {
+            let mut t = Take::new(0.09, sr, seed);
+            t.strike(0.0, 0.7, 720.0, &[(1.0, 1.0, 0.010), (2.0, 0.3, 0.006)]);
+            t.done(0.20)
+        }
+        Cue::Craft => {
+            let mut t = Take::new(0.7, sr, seed);
+            contact(&mut t, 0.0, Sound::Wood, 0.8);
+            contact(&mut t, 0.12, Sound::Metal, 0.5);
+            t.strike(0.20, 0.35, 880.0, &[(1.0, 1.0, 0.12), (1.5, 0.6, 0.10)]);
+            t.done(0.42)
+        }
+    }
+}
+
+/// Creature calls. `lift` raises pitch and urgency.
+fn voice(k: Kind, lift: f32, seed: u32, sr: f32, peak: f32) -> Vec<f32> {
+    let mut t = Take::new(1.7, sr, seed);
+    let j = t.r.range(0.92, 1.1) * lift;
+    match k {
+        Kind::Mossback => {
+            t.slide(0.0, 0.85, 0.8, 92.0 * j, 66.0 * j, 0.03, 5.5, soft_saw);
+            t.slide(0.02, 0.80, 0.3, 184.0 * j, 140.0 * j, 0.03, 5.5, sine);
+        }
+        Kind::Tuftling => {
+            let mut at = 0.0;
+            for i in 0..3 {
+                let a = (980.0 + 190.0 * i as f32) * j;
+                t.slide(at, 0.075, 0.6, a, a * 1.32, 0.05, 46.0, sine);
+                at += t.r.range(0.085, 0.12);
+            }
+        }
+        Kind::Stiltstrider => {
+            t.slide(0.0, 0.30, 0.6, 356.0 * j, 338.0 * j, 0.012, 7.0, sine);
+            t.slide(0.34, 0.52, 0.6, 452.0 * j, 398.0 * j, 0.012, 7.0, sine);
+            t.slide(0.34, 0.52, 0.15, 904.0 * j, 796.0 * j, 0.012, 7.0, sine);
+        }
+        Kind::Glimmerfin => {
+            for i in 0..3 {
+                t.slide(i as f32 * 0.07, 0.05, 0.5, 420.0 * j, 980.0 * j, 0.0, 0.0, sine);
+            }
+        }
+        Kind::Lanternmoth => {
+            for i in 0..14 {
+                let hz = t.r.range(2300.0, 3600.0) * j;
+                t.strike(i as f32 * 0.045, 0.3, hz, &[(1.0, 1.0, 0.018)]);
+            }
+        }
+        Kind::Gloam => {
+            let mut f = Svf::default();
+            let ph = t.r.f() * 6.0;
+            t.add(0.0, 1.5, |x, r| {
+                let e = (x * 2.1).sin().max(0.0).powf(1.4);
+                f.run(r.n(), (620.0 + 420.0 * (x * 5.0 + ph).sin()) * j, 7.0, sr).1 * e * 0.9
+            });
+            for d in [0.0, 4.3, -3.1] {
+                t.slide(0.0, 1.45, 0.16, (311.0 + d) * j, (262.0 + d) * j, 0.01, 3.0, sine);
+            }
+        }
+        Kind::Shardback => {
+            let mut at = 0.0;
+            for _ in 0..11 {
+                let hz = t.r.range(1500.0, 2900.0) * j;
+                t.strike(at, 0.5, hz, &[(1.0, 1.0, 0.012), (2.4, 0.5, 0.007)]);
+                at += t.r.range(0.022, 0.065);
+            }
+        }
+        Kind::Thornling => {
+            let mut p = 0.0f32;
+            let mut hz = 74.0 * j;
+            let mut f = Svf::default();
+            t.add(0.0, 0.75, |x, r| {
+                hz = (hz + r.n() * 0.9).clamp(48.0, 118.0);
+                p = (p + hz / sr).fract();
+                let click = if p < 0.12 { 1.0 - p / 0.12 } else { 0.0 };
+                f.run(click, (760.0 + 500.0 * x) * j, 5.0, sr).1 * (3.14 * x / 0.75).sin()
+            });
+        }
+        Kind::Cinderhound => {
+            let mut p = 0.0f32;
+            let mut f = Svf::default();
+            t.add(0.0, 0.9, |x, r| {
+                let hz = (66.0 + 26.0 * (x * 3.4).sin()) * j;
+                p = (p + hz / sr).fract();
+                let am = 0.55 + 0.45 * (TAU * 27.0 * x).sin();
+                let e = (3.14 * x / 0.9).sin().powf(0.5);
+                (f.run(saw(p) + r.n() * 0.5, 520.0 * j, 1.8, sr).0) * am * e
+            });
+        }
+        _ => {
+            t.slide(0.0, 1.4, 0.9, 46.0 * j, 33.0 * j, 0.05, 4.0, soft_saw);
+            for i in 0..8 {
+                let d = i as f32 * 0.14;
+                contact(&mut t, d, Sound::Stone, 0.35);
+            }
+        }
+    }
+    // Trim silence so voices free up early.
+    let last = t.out.iter().rposition(|v| v.abs() > 1e-4).unwrap_or(0);
+    t.out.truncate((last + (sr * 0.02) as usize).min(t.out.len()));
+    t.done(peak)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_sound_is_audible_and_never_clips() {
+        for c in every_cue() {
+            for k in 0..takes(c) {
+                let v = render(c, k, 44_100.0);
+                let peak = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                assert!(v.iter().all(|x| x.is_finite()), "{c:?} has invalid samples");
+                assert!((0.1..=1.0).contains(&peak), "{c:?} peaks at {peak}");
+                assert!(v[0].abs() < 0.05 && v[v.len() - 1].abs() < 0.05, "{c:?} would click");
+            }
+        }
+    }
+}
