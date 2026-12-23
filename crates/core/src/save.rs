@@ -402,12 +402,20 @@ mod tests {
     #[test]
     fn sections_survive_packing() {
         let mut b = Blocks::Uniform(id::FELLSTONE);
+        let known = reg().defs.len() - 1;
         for i in 0..900 {
-            b.set(i * 37 % CS3, with_meta((1 + i % 199) as u16, (i % 13) as u16));
+            b.set(i * 37 % CS3, with_meta((1 + i % known) as u16, (i % 13) as u16));
         }
         let ids: Vec<u16> = (0..reg().defs.len() as u16).collect();
         let back = unpack(&pack(&b), &ids).unwrap();
-        assert!((0..CS3).all(|i| b.get(i) == back.get(i)));
+        for i in 0..CS3 {
+            let (a, c) = (b.get(i), back.get(i));
+            assert_eq!(a, c, "cell {i}: id {} meta {} came back as id {} meta {}; {} blocks registered", id_of(a), meta_of(a), id_of(c), meta_of(c), reg().defs.len());
+        }
+        // A block this version does not know loads as air, not as something else.
+        let mut odd = Blocks::Uniform(id::FELLSTONE);
+        odd.set(3, 1000);
+        assert_eq!(unpack(&pack(&odd), &ids).unwrap().get(3), id::AIR);
         // Damage must be reported, never trusted.
         let good = pack(&b);
         for cut in [0, 3, 10, good.len() / 2] {
