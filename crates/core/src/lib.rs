@@ -1,9 +1,19 @@
 //! World, simulation and meshing for Fellspar.
 pub mod block;
 pub mod chunk;
+pub mod creature;
+pub mod fluid;
+pub mod inventory;
+pub mod item;
 pub mod light;
 pub mod mesh;
 pub mod noise;
+pub mod physics;
+pub mod player;
+pub mod recipe;
+pub mod resonance;
+pub mod save;
+pub mod sim;
 pub mod stream;
 pub mod tex;
 pub mod world;

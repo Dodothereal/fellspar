@@ -8,7 +8,7 @@ description = "World, simulation and meshing for Fellspar. No graphics dependenc
 
 [dependencies]
 bytemuck.workspace = true
-glam.workspace = true
+glam = { workspace = true, features = ["serde"] }
 rayon.workspace = true
 rustc-hash.workspace = true
 lz4_flex.workspace = true

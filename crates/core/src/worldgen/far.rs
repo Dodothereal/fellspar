@@ -4,10 +4,10 @@
 
 use super::flora::{self, Canvas, Tree};
 use super::surface::{Biome, surface};
-use super::{Generator, skin};
+use super::{Generator, blotch, cliff_at, skin};
 use crate::block::id;
 use crate::chunk::*;
-use crate::noise::{mix, unit};
+use crate::noise::mix;
 
 /// Coarsest supported level: 128-block voxels, 4096-block columns.
 pub const MAX_LEVEL: u32 = 7;
@@ -136,8 +136,8 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32) -> FarColumn {
             let rise = dx.abs().max(dz.abs()) / fstep;
             let (px, pz) = ((s.x0 + kx as f64 * s.step).floor() as i32, (s.z0 + kz as f64 * s.step).floor() as i32);
             let h = mix(px, 5, pz, g.seed);
-            let steep = rise > if b.arid() || b == Biome::Beach { 3.2 } else { 2.5 };
-            let (mut cap, fill, _) = skin(g, b, s.h[k], steep, h);
+            let steep = rise > cliff_at(b) - 0.2;
+            let (mut cap, fill, _) = skin(g, b, s.h[k], steep, blotch(s.patch[k], h));
             if t < SEA && (id::SUN_SWARD..=id::SNOW_SWARD).contains(&cap) {
                 cap = fill;
             }
@@ -221,7 +221,6 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32) -> FarColumn {
             }
         });
     }
-    let _ = unit;
     FarColumn { level, sy0, sections, blocks }
 }
 

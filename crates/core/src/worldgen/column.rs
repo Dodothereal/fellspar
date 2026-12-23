@@ -2,7 +2,7 @@
 
 use super::flora::{self, Canvas, Tree};
 use super::surface::{Biome, Surface, surface};
-use super::{Generator, is_rock, ruins, skin};
+use super::{Generator, blotch, cliff_at, is_rock, ruins, skin};
 use crate::block::{id, reg};
 use crate::chunk::*;
 use crate::noise::{Grid3, grid3, mix, smooth, unit};
@@ -263,8 +263,8 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
             let rise = (s.h[k + 1] - s.h[k - 1]).abs().max((s.h[k + N] - s.h[k - N]).abs());
             let h = mix(wx0 + x as i32, 5, wz0 + z as i32, g.seed);
             let b = Biome::from_u8(s.biome[k]);
-            let steep = rise > if b.arid() || b == Biome::Beach { 3.4 } else { 2.7 } || s.rough[k] > 7.0 && rise > 1.6;
-            let (cap, fill, depth) = skin(g, b, t as f32, steep, h);
+            let steep = rise > cliff_at(b) || s.rough[k] > 7.0 && rise > 1.6;
+            let (cap, fill, depth) = skin(g, b, t as f32, steep, blotch(s.patch[k], h));
             let mut j = layer(t - 1) + i;
             if raw[j] == 0 {
                 continue;

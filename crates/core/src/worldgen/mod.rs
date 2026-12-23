@@ -42,10 +42,27 @@ impl Generator {
     }
 }
 
+/// Byte that varies in soft-edged patches rather than per block.
+#[inline(always)]
+pub fn blotch(patch: f32, hash: u32) -> u32 {
+    ((patch * 0.9 + 0.5) * 255.0 + (hash & 63) as f32 - 32.0).clamp(0.0, 255.0) as u32
+}
+
+/// How sharply the ground must rise, in blocks over two, to shed its cover.
+#[inline(always)]
+pub fn cliff_at(b: Biome) -> f32 {
+    match b {
+        Biome::Whitecrown => 4.4,
+        Biome::Frostfell => 3.4,
+        _ if b.arid() || b == Biome::Beach => 3.4,
+        _ => 2.7,
+    }
+}
+
 /// Surface materials: top block, what lies under it and how deep that goes.
+/// `j` comes from [`blotch`].
 #[inline]
-pub fn skin(g: &Generator, b: Biome, h: f32, steep: bool, jitter: u32) -> (u16, u16, i32) {
-    let j = jitter & 0xFF;
+pub fn skin(g: &Generator, b: Biome, h: f32, steep: bool, j: u32) -> (u16, u16, i32) {
     match b {
         Biome::Abyss => (if j < 90 { id::BASALT } else { id::SCREE }, id::SCREE, 2),
         Biome::Shelf => (
@@ -91,8 +108,8 @@ pub fn skin(g: &Generator, b: Biome, h: f32, steep: bool, jitter: u32) -> (u16, 
             let rock = match b {
                 Biome::Emberfall => id::OCHRESTONE,
                 Biome::Sunmead if h < 40.0 => id::CHALK,
-                Biome::Whitecrown if j < 60 => id::DEEP_ICE,
-                Biome::Crags if j < 20 => id::SCREE,
+                Biome::Whitecrown if j < 74 => id::DEEP_ICE,
+                Biome::Crags if j < 40 => id::SCREE,
                 _ => id::FELLSTONE,
             };
             (rock, rock, 0)
@@ -103,7 +120,7 @@ pub fn skin(g: &Generator, b: Biome, h: f32, steep: bool, jitter: u32) -> (u16, 
         Biome::Mirefen => (if h < 0.9 || j < 50 { id::MUD } else { id::MIRE_SWARD }, id::MUD, 4),
         Biome::Highlands => (id::TEAL_SWARD, id::LOAM, 3),
         Biome::Frostfell => (id::SNOW_SWARD, id::LOAM, 3),
-        Biome::Crags => (if j < 70 { id::SCREE } else { id::TEAL_SWARD }, id::FELLSTONE, 1),
+        Biome::Crags => (if j < 105 { id::SCREE } else { id::TEAL_SWARD }, id::FELLSTONE, 1),
         Biome::Whitecrown => (id::SNOW, id::SNOW, 3),
     }
 }

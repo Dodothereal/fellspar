@@ -126,6 +126,8 @@ pub struct Surface {
     pub rough: Vec<f32>,
     /// Vegetation density, roughly -0.5..0.5.
     pub grove: Vec<f32>,
+    /// Small-scale blotches, for grouping surface materials.
+    pub patch: Vec<f32>,
     /// Positive where caves may break the surface.
     pub mouth: Vec<f32>,
     /// Floating isle extents. `isle_top <= isle_bottom` means none.
@@ -252,6 +254,7 @@ pub fn surface(seed: u32, x0: f64, z0: f64, step: f64, n: usize) -> Surface {
         biome: vec![0; m],
         rough: buf(),
         grove,
+        patch: Vec::new(),
         mouth,
         isle_top: Vec::new(),
         isle_bottom: Vec::new(),
@@ -353,6 +356,8 @@ pub fn surface(seed: u32, x0: f64, z0: f64, step: f64, n: usize) -> Surface {
         s.rough[i] = if rough > 0.8 { rough } else { 0.0 };
         s.max_rough = s.max_rough.max(s.rough[i]);
     }
+
+    s.patch = patch;
 
     // Floating isles drift over a few regions.
     let mut region = buf();
