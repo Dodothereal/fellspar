@@ -635,8 +635,7 @@ pub fn paint_skin(s: Skin) -> Art {
         }),
         Skin::Sleeve => Art::fill(0.5, |u, v| {
             let knit = ((u * 16.0 * PI).sin() * (v * 16.0 * PI + (u * 16.0).floor()).sin()) * 0.5 + 0.5;
-            let cuff = step(0.86, 0.88, v);
-            Px::new(blend(tone(hex(0x2E6F78), 0.75 + knit * 0.35), hex(0xD9A860), cuff), knit * 0.5).gloss(0.05)
+            Px::new(tone(hex(0x2E6F78), 0.75 + knit * 0.35), knit * 0.5).gloss(0.05)
         }),
         Skin::Spark => Art::fill(0.0, |u, v| {
             let r = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt() * 2.0;

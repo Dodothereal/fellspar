@@ -642,7 +642,7 @@ impl Session {
         s.at = Mat4::from_translation(rel);
         let plain = skin_layer(Skin::Plain);
         let far = (rel + (lo + hi) * 0.5).length();
-        let t = 0.006 + far * 0.0016;
+        let t = 0.003 + far * 0.0011;
         let (a, z) = (lo - 0.003, hi + 0.003);
         for (axis, u, v) in [(0, 1, 2), (1, 0, 2), (2, 0, 1)] {
             for k in 0..4 {

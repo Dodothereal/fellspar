@@ -397,7 +397,9 @@ pub fn machine(ui: &mut Ui, gpu: &Gpu, s: &mut Session, bag: &mut Bag, at: Pos) 
             let (ix, ox) = (cx - 170.0, cx + 110.0);
             let y = r.y + 72.0;
             for (k, lx, ly, label) in [(KILN_IN, ix, y, "Raw"), (KILN_FUEL, ix, y + SLOT + 22.0, "Fuel"), (KILN_OUT, ox, y + 40.0, "Finished")] {
-                ui.text(gpu, Face::Body, 16.0, vec2(lx - 74.0, ly + 22.0), ink::MUTED, label);
+                // Inputs are named on their left, the result on its right.
+                let tx = if k == KILN_OUT { lx + SLOT + 14.0 } else { lx - 14.0 - ui.width(Face::Body, 16.0, label) };
+                ui.text(gpu, Face::Body, 16.0, vec2(tx, ly + 22.0), ink::MUTED, label);
                 let b = Rect::new(lx, ly, SLOT, SLOT);
                 if ui.slot(gpu, b, &slots.slots[k], false) {
                     if ui.mouse.pressed && ui.mouse.shift {
@@ -514,11 +516,8 @@ pub enum Pick {
 pub fn title_screen(ui: &mut Ui, gpu: &Gpu, last: Option<&str>, time: f32) -> Pick {
     let h = ui.size.y;
     let x = 130.0;
-    // Darken the side the words sit on.
-    for i in 0..12 {
-        let k = i as f32 / 12.0;
-        ui.rect(Rect::new(k * 760.0, 0.0, 760.0 / 12.0 + 1.0, h), ink::NIGHT.a(0.62 * (1.0 - k).powf(1.3)));
-    }
+    // Darken the side the words sit on, fading out smoothly.
+    ui.shadow(Rect::new(-700.0, -700.0, 1060.0, h + 1400.0), 0.0, 420.0, ink::NIGHT.a(0.72));
     let y = h * 0.20;
     let word = "FELLSPAR";
     let mut cx = x;

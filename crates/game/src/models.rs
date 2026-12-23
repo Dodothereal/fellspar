@@ -479,14 +479,18 @@ pub fn hand(s: &mut Stage, held: u16, any: bool, p: &HandPose) {
     use fellspar_core::item::{FIRST_ITEM, Use, item};
     let arc = (p.swing * std::f32::consts::PI).sin();
     let whip = (p.swing.sqrt() * std::f32::consts::PI).sin();
-    let base = vec3(0.52 + p.bob.x * 0.5 + p.sway.x - whip * 0.22, -0.50 + p.bob.y * 0.6 + p.sway.y - (1.0 - p.raise) * 0.7 + arc * 0.10, -0.86 - arc * 0.22);
+    let base = vec3(0.50 + p.bob.x * 0.5 + p.sway.x - whip * 0.20, -0.46 + p.bob.y * 0.6 + p.sway.y - (1.0 - p.raise) * 0.7 + arc * 0.10, -0.92 - arc * 0.20);
     let turn = ry(0.10 + whip * 0.5) * rx(-whip * 0.95);
-    if !any {
-        // Bare forearm reaching in from the corner
-        s.joint(base + vec3(0.08, -0.12, 0.16), turn * rx(1.02) * ry(-0.22) * rz(0.12), |s| {
-            s.cube(vec3(0.0, -0.10, 0.0), vec3(0.17, 0.56, 0.17), sk(Skin::Sleeve), !0);
-            s.cube(vec3(0.0, 0.24, 0.0), vec3(0.14, 0.18, 0.13), sk(Skin::Plain), rgb(0xC9916A));
+    // A forearm reaching in from the lower corner, hand furthest away
+    let arm = |s: &mut Stage, at: Vec3| {
+        s.joint(at, turn * rx(-0.95) * rz(0.42) * ry(0.35), |s| {
+            s.cube(vec3(0.0, -0.36, 0.0), vec3(0.15, 0.66, 0.15), sk(Skin::Sleeve), !0);
+            s.cube(vec3(0.0, -0.03, 0.0), vec3(0.17, 0.07, 0.17), sk(Skin::Plain), rgb(0xD9A860));
+            s.cube(vec3(0.0, 0.07, 0.0), vec3(0.12, 0.15, 0.11), sk(Skin::Plain), rgb(0xC9916A));
         });
+    };
+    if !any {
+        arm(s, base + vec3(0.02, 0.02, 0.0));
         return;
     }
     let flat = held >= FIRST_ITEM || matches!(fellspar_core::block::reg().def(held).shape, fellspar_core::block::Shape::Cross | fellspar_core::block::Shape::Pad);
@@ -501,15 +505,12 @@ pub fn hand(s: &mut Stage, held: u16, any: bool, p: &HandPose) {
             }
             return;
         }
-        let size = if tool { 0.78 } else { 0.42 };
-        let lift = if tool { vec3(-0.02, 0.16, 0.0) } else { vec3(-0.02, 0.04, 0.0) };
+        let size = if tool { 0.60 } else { 0.36 };
+        let lift = if tool { vec3(0.0, 0.16, 0.0) } else { vec3(-0.02, 0.06, 0.0) };
         // Turned edge-on so the thickness shows
         let hold = if tool { ry(-1.15) * rz(0.12) } else { ry(-0.55) };
         s.joint(base + lift, turn * hold, |s| s.slab_card(size, if held >= FIRST_ITEM { crate::paint::item_layer(held) } else { fellspar_core::block::reg().tex[held as usize][0] as u32 }));
-        s.joint(base + vec3(0.10, -0.22, 0.12), turn * rx(1.02) * ry(-0.22) * rz(0.12), |s| {
-            s.cube(vec3(0.0, -0.10, 0.0), vec3(0.15, 0.50, 0.15), sk(Skin::Sleeve), !0);
-            s.cube(vec3(0.0, 0.20, 0.0), vec3(0.13, 0.14, 0.12), sk(Skin::Plain), rgb(0xC9916A));
-        });
+        arm(s, base + vec3(0.07, -0.10, 0.06));
     } else {
         s.joint(base + vec3(-0.02, 0.02, 0.0), turn * ry(0.72) * rx(0.06), |s| s.thing(held, 0.36));
     }

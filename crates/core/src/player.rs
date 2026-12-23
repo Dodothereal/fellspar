@@ -130,7 +130,7 @@ impl Player {
 
     /// Share of damage that gear turns aside.
     pub fn guard(&self) -> f32 {
-        self.gear.iter().filter(|s| !s.is_empty()).map(|s| if let Use::Wear { guard, .. } = s.def().does { guard } else { 0.0 }).sum::<f32>().min(0.8)
+        self.gear.iter().filter(|s| !s.is_empty()).map(|s| if let Use::Wear { guard, .. } = s.def().does { guard } else { 0.0 }).fold(0.0, |a, g| a + g).min(0.8)
     }
 
     /// Lose health. Returns `true` if the blow landed.
