@@ -1,0 +1,115 @@
+//! Deterministic terrain generation.
+
+pub mod column;
+pub mod far;
+pub mod flora;
+pub mod ruins;
+pub mod surface;
+
+use crate::block::id;
+use crate::noise::mix;
+use surface::Biome;
+
+/// Immutable generator state, shared by every worker.
+#[derive(Clone, Debug)]
+pub struct Generator {
+    pub seed: u32,
+    /// Coloured rock layers of the Stairlands, indexed by height.
+    pub bands: [u16; 64],
+}
+
+impl Generator {
+    pub fn new(seed: u64) -> Generator {
+        let seed = (seed ^ (seed >> 32)) as u32 ^ 0x5EED_F311;
+        let mut bands = [id::OCHRESTONE; 64];
+        let mut y = 0;
+        while y < 64 {
+            let h = mix(y as i32, 3, 9, seed);
+            let run = 1 + (h & 3) as usize;
+            let b = match h >> 8 & 15 {
+                0..=2 => id::CHALK,
+                3 | 4 => id::CLAY,
+                5 => id::BASALT,
+                6 => id::MARBLE,
+                _ => id::OCHRESTONE,
+            };
+            for v in bands.iter_mut().skip(y).take(run) {
+                *v = b;
+            }
+            y += run;
+        }
+        Generator { seed, bands }
+    }
+}
+
+/// Surface materials: top block, what lies under it and how deep that goes.
+#[inline]
+pub fn skin(g: &Generator, b: Biome, h: f32, steep: bool, jitter: u32) -> (u16, u16, i32) {
+    let j = jitter & 0xFF;
+    match b {
+        Biome::Abyss => (if j < 90 { id::BASALT } else { id::SCREE }, id::SCREE, 2),
+        Biome::Shelf => (
+            match j {
+                0..=60 => id::SCREE,
+                61..=85 => id::CLAY,
+                _ => id::SAND,
+            },
+            id::SAND,
+            3,
+        ),
+        Biome::Shoals => (id::SAND, id::SAND, 4),
+        Biome::River => (
+            match j {
+                0..=70 => id::SCREE,
+                71..=110 => id::CLAY,
+                _ => id::SAND,
+            },
+            id::SAND,
+            3,
+        ),
+        Biome::Beach => {
+            if steep && h > 6.0 {
+                (id::CHALK, id::CHALK, 20)
+            } else {
+                (id::SAND, id::SAND, 4)
+            }
+        }
+        Biome::OchreDunes => (id::OCHRE_SAND, id::OCHRE_SAND, 6),
+        Biome::Saltpans => (id::SALT, id::SALT, 3),
+        Biome::Stairlands => {
+            let y = h as i32;
+            if steep {
+                let band = g.bands[(y & 63) as usize];
+                (band, band, 0)
+            } else if h > 60.0 && j > 40 {
+                (id::EMBER_SWARD, id::LOAM, 2)
+            } else {
+                (id::OCHRE_SAND, id::OCHRESTONE, 1)
+            }
+        }
+        _ if steep => {
+            let rock = match b {
+                Biome::Emberfall => id::OCHRESTONE,
+                Biome::Sunmead if h < 40.0 => id::CHALK,
+                Biome::Whitecrown if j < 60 => id::DEEP_ICE,
+                Biome::Crags if j < 20 => id::SCREE,
+                _ => id::FELLSTONE,
+            };
+            (rock, rock, 0)
+        }
+        Biome::Sunmead => (id::SUN_SWARD, id::LOAM, 4),
+        Biome::Duskwood => (id::DUSK_SWARD, id::LOAM, 4),
+        Biome::Emberfall => (id::EMBER_SWARD, id::LOAM, 4),
+        Biome::Mirefen => (if h < 0.9 || j < 50 { id::MUD } else { id::MIRE_SWARD }, id::MUD, 4),
+        Biome::Highlands => (id::TEAL_SWARD, id::LOAM, 3),
+        Biome::Frostfell => (id::SNOW_SWARD, id::LOAM, 3),
+        Biome::Crags => (if j < 70 { id::SCREE } else { id::TEAL_SWARD }, id::FELLSTONE, 1),
+        Biome::Whitecrown => (id::SNOW, id::SNOW, 3),
+    }
+}
+
+/// Rock that later features may replace.
+#[inline(always)]
+pub fn is_rock(b: u16) -> bool {
+    (id::FELLSTONE..=id::MARBLE).contains(&b)
+}

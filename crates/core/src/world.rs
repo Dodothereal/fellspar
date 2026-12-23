@@ -1,0 +1,289 @@
+//! Loaded columns and block edits.
+
+use crate::block::{self, State, id, id_of, reg};
+use crate::chunk::*;
+use crate::light::{LightWorld, Relight, SUN};
+use crate::worldgen::Generator;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::Arc;
+
+pub type LightStack = [Arc<Light>; SY];
+
+/// One column the simulation can touch.
+pub struct Loaded {
+    pub col: Arc<Column>,
+    /// Missing until the first light pass finishes.
+    pub light: Option<Arc<LightStack>>,
+    /// Bumped by every edit so stale worker results can be spotted.
+    pub rev: u32,
+    /// Sections that differ from generated terrain, one bit each.
+    pub edited: u32,
+    /// Edited since it was last written to disk.
+    pub unsaved: bool,
+}
+
+pub struct World {
+    pub generator: Arc<Generator>,
+    pub columns: FxHashMap<ColPos, Loaded>,
+    /// Sections whose mesh is out of date.
+    pub dirty: FxHashSet<(ColPos, u8)>,
+    /// Block positions changed since the simulation last looked.
+    pub changed: Vec<(i32, i32, i32)>,
+    relight: Relight,
+}
+
+impl World {
+    pub fn new(seed: u64) -> World {
+        World {
+            generator: Arc::new(Generator::new(seed)),
+            columns: FxHashMap::default(),
+            dirty: FxHashSet::default(),
+            changed: Vec::new(),
+            relight: Relight::default(),
+        }
+    }
+
+    #[inline]
+    pub fn column(&self, x: i32, z: i32) -> Option<&Loaded> {
+        self.columns.get(&ColPos::of_block(x, z))
+    }
+
+    /// Whether blocks here can be read and edited.
+    #[inline]
+    pub fn ready(&self, x: i32, z: i32) -> bool {
+        self.column(x, z).is_some_and(|c| c.light.is_some())
+    }
+
+    /// Block at a position. Unloaded land reads as solid so nothing falls into it.
+    #[inline]
+    pub fn get(&self, x: i32, y: i32, z: i32) -> State {
+        if y >= Y_MAX {
+            return id::AIR;
+        }
+        match self.column(x, z) {
+            Some(c) => c.col.get((x & 31) as usize, y, (z & 31) as usize),
+            None => id::UNDERBONE,
+        }
+    }
+
+    #[inline]
+    pub fn light_at(&self, x: i32, y: i32, z: i32) -> u16 {
+        let Some(s) = section_of(y) else {
+            return if y >= Y_MAX { SUN } else { 0 };
+        };
+        match self.column(x, z).and_then(|c| c.light.as_ref()) {
+            Some(l) => l[s].get(vi((x & 31) as usize, (y & 31) as usize, (z & 31) as usize)),
+            None => SUN,
+        }
+    }
+
+    pub fn sky_at(&self, x: i32, z: i32) -> i32 {
+        self.column(x, z).map_or(Y_MIN, |c| c.col.sky[((z & 31) as usize) << 5 | (x & 31) as usize] as i32)
+    }
+
+    pub fn biome_at(&self, x: i32, z: i32) -> crate::worldgen::surface::Biome {
+        let b = self.column(x, z).map_or(5, |c| c.col.biome[((z & 31) as usize) << 5 | (x & 31) as usize]);
+        crate::worldgen::surface::Biome::from_u8(b)
+    }
+
+    /// Change one block, repairing sky height, light and mesh state.
+    /// Returns the previous block, or `None` if the column is not ready.
+    pub fn set(&mut self, x: i32, y: i32, z: i32, s: State) -> Option<State> {
+        let sec = section_of(y)?;
+        let pos = ColPos::of_block(x, z);
+        let (lx, ly, lz) = ((x & 31) as usize, (y & 31) as usize, (z & 31) as usize);
+        let loaded = self.columns.get_mut(&pos)?;
+        loaded.light.as_ref()?;
+        let old = loaded.col.blocks[sec].get(vi(lx, ly, lz));
+        if old == s {
+            return Some(old);
+        }
+        let r = reg();
+        let col = Arc::make_mut(&mut loaded.col);
+        Arc::make_mut(&mut col.blocks[sec]).set(vi(lx, ly, lz), s);
+        loaded.rev = loaded.rev.wrapping_add(1);
+        loaded.edited |= 1 << sec;
+        loaded.unsaved = true;
+
+        let i = lz << 5 | lx;
+        let old_sky = col.sky[i] as i32;
+        let (was, now) = (r.absorb[id_of(old) as usize], r.absorb[id_of(s) as usize]);
+        let new_sky = if now != 0 && y >= old_sky {
+            y + 1
+        } else if now == 0 && y == old_sky - 1 {
+            col.scan_sky(lx, lz) as i32
+        } else {
+            old_sky
+        };
+        if new_sky != old_sky {
+            Arc::make_mut(&mut col.sky)[i] = new_sky as i16;
+        }
+
+        // Light only needs repair when opacity or emission changed.
+        if was != now || r.emitted(old) != r.emitted(s) {
+            let mut fix = std::mem::take(&mut self.relight);
+            fix.update(self, x, y, z, old_sky);
+            self.relight = fix;
+        }
+        self.mark(x, y, z);
+        self.changed.push((x, y, z));
+        Some(old)
+    }
+
+    /// Flag every section whose mesh samples this cell.
+    fn mark(&mut self, x: i32, y: i32, z: i32) {
+        let edge = |v: i32| match v & 31 {
+            0 => -1,
+            31 => 1,
+            _ => 0,
+        };
+        let (ex, ey, ez) = (edge(x), edge(y), edge(z));
+        let pos = ColPos::of_block(x, z);
+        let s = (y >> 5) - SY_MIN;
+        for dx in [0, ex] {
+            for dz in [0, ez] {
+                for dy in [0, ey] {
+                    let sy = s + dy;
+                    if (0..SY as i32).contains(&sy) {
+                        self.dirty.insert((pos.offset(dx, dz), sy as u8));
+                    }
+                    if ey == 0 {
+                        break;
+                    }
+                }
+                if ez == 0 {
+                    break;
+                }
+            }
+            if ex == 0 {
+                break;
+            }
+        }
+    }
+
+    /// First solid ground at or below the sky, for spawning things.
+    pub fn ground(&self, x: i32, z: i32) -> Option<i32> {
+        let mut y = self.sky_at(x, z).min(Y_MAX - 1);
+        self.column(x, z)?;
+        while y > Y_MIN {
+            let below = self.get(x, y - 1, z);
+            if reg().solid(below) && reg().flags(below) & block::F_LEAVES == 0 {
+                return Some(y);
+            }
+            y -= 1;
+        }
+        None
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.columns
+            .values()
+            .map(|c| c.col.heap_bytes() + c.light.as_ref().map_or(0, |l| l.iter().map(|s| s.heap_bytes()).sum()))
+            .sum()
+    }
+}
+
+impl LightWorld for World {
+    #[inline]
+    fn state(&self, x: i32, y: i32, z: i32) -> State {
+        self.get(x, y, z)
+    }
+    #[inline]
+    fn light(&self, x: i32, y: i32, z: i32) -> u16 {
+        self.light_at(x, y, z)
+    }
+    fn set_light(&mut self, x: i32, y: i32, z: i32, v: u16) {
+        let Some(s) = section_of(y) else { return };
+        if let Some(l) = self.columns.get_mut(&ColPos::of_block(x, z)).and_then(|c| c.light.as_mut()) {
+            let l = Arc::make_mut(l);
+            Arc::make_mut(&mut l[s]).set(vi((x & 31) as usize, (y & 31) as usize, (z & 31) as usize), v);
+            self.mark(x, y, z);
+        }
+    }
+    #[inline]
+    fn sky(&self, x: i32, z: i32) -> i32 {
+        self.sky_at(x, z)
+    }
+    #[inline]
+    fn loaded(&self, x: i32, z: i32) -> bool {
+        self.ready(x, z)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::light::light_column;
+    use crate::worldgen::column::generate;
+
+    /// A 5×5 column world with the inner 3×3 lit.
+    pub fn patch(seed: u64) -> World {
+        let mut w = World::new(seed);
+        for z in -2..=2 {
+            for x in -2..=2 {
+                let p = ColPos::new(x, z);
+                w.columns.insert(p, Loaded { col: Arc::new(generate(&w.generator, p)), light: None, rev: 0, edited: 0, unsaved: false });
+            }
+        }
+        for z in -1..=1 {
+            for x in -1..=1 {
+                let l = {
+                    let c: [&Column; 9] = std::array::from_fn(|i| &*w.columns[&ColPos::new(x + i as i32 % 3 - 1, z + i as i32 / 3 - 1)].col);
+                    light_column(&c)
+                };
+                w.columns.get_mut(&ColPos::new(x, z)).unwrap().light = Some(Arc::new(l));
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn editing_real_terrain_keeps_light_consistent() {
+        let mut w = patch(31);
+        let mut h = 77u32;
+        for _ in 0..300 {
+            h = h.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (x, z) = ((h >> 8) as i32 % 32, (h >> 14) as i32 % 32);
+            let y = w.sky_at(x, z) + (h >> 21) as i32 % 9 - 6;
+            let b = [id::AIR, id::AIR, id::FELLSTONE, id::LANTERN_WARM, id::GLASS][(h >> 27) as usize % 5];
+            w.set(x, y, z, b);
+        }
+        // The centre column must agree with a from-scratch pass.
+        let fresh = {
+            let mut cols: Vec<Column> = (0..9).map(|i| (*w.columns[&ColPos::new(i % 3 - 1, i / 3 - 1)].col).clone()).collect();
+            for c in &mut cols {
+                // Edits add lights that the generator's list does not know.
+                let mut glow = (*c.glow).clone();
+                for s in 0..SY {
+                    for i in 0..CS3 {
+                        if reg().emitted(c.blocks[s].get(i)) != 0 {
+                            glow.push(i as u32 & 1023 | ((s as u32 * 32 + (i as u32 >> 10)) << 10));
+                        }
+                    }
+                }
+                c.glow = Arc::new(glow);
+            }
+            light_column(&std::array::from_fn(|i| &cols[i]))
+        };
+        let c = &w.columns[&ColPos::new(0, 0)];
+        for s in 0..SY {
+            for i in 0..CS3 {
+                if !reg().opaque(c.col.blocks[s].get(i)) && id_of(c.col.blocks[s].get(i)) != id::EMBERFLOW {
+                    assert_eq!(c.light.as_ref().unwrap()[s].get(i), fresh[s].get(i), "section {s} cell {i}");
+                }
+            }
+        }
+        assert!(!w.dirty.is_empty());
+    }
+
+    #[test]
+    fn edits_on_a_corner_touch_all_eight_sections() {
+        let mut w = patch(5);
+        w.dirty.clear();
+        w.mark(0, 0, 0);
+        assert_eq!(w.dirty.len(), 8);
+        w.dirty.clear();
+        w.mark(5, 5, 5);
+        assert_eq!(w.dirty.len(), 1);
+    }
+}

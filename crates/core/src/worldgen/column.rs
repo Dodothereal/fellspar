@@ -1,0 +1,786 @@
+//! Full-detail column generation: 32×32 blocks, bedrock to sky.
+
+use super::flora::{self, Canvas, Tree};
+use super::surface::{Biome, Surface, surface};
+use super::{Generator, is_rock, ruins, skin};
+use crate::block::{id, reg};
+use crate::chunk::*;
+use crate::noise::{Grid3, grid3, mix, smooth, unit};
+use std::cell::RefCell;
+use std::sync::Arc;
+
+/// Extra surface samples around the column, enough for overhanging trees.
+pub const PAD: usize = flora::REACH as usize;
+const N: usize = CS + 2 * PAD + 1;
+/// Caves below this level are filled with emberflow.
+const EMBER_LEVEL: i32 = -178;
+/// Water level inside drowned cave regions.
+const AQUIFER: i32 = -58;
+
+struct Scratch {
+    /// One byte per voxel for the whole column, y slowest.
+    raw: Vec<u8>,
+    /// Layers of `raw` that may be non-zero from the previous job.
+    dirty: usize,
+    tunnel_a: Vec<f32>,
+    tunnel_b: Vec<f32>,
+    cavern: Vec<f32>,
+    rock: Vec<f32>,
+    coarse: Vec<f32>,
+    /// Lattice cells that were carved, for cave decoration.
+    carved: Vec<u32>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch {
+        raw: vec![0; HEIGHT * CS2],
+        dirty: 0,
+        tunnel_a: Vec::new(),
+        tunnel_b: Vec::new(),
+        cavern: Vec::new(),
+        rock: Vec::new(),
+        coarse: Vec::new(),
+        carved: Vec::new(),
+    });
+}
+
+#[inline(always)]
+fn layer(y: i32) -> usize {
+    ((y - Y_MIN) as usize) * CS2
+}
+
+/// Writes features into the column, clipping everything outside it.
+struct ColumnCanvas<'a> {
+    raw: &'a mut [u8],
+    glow: &'a mut Vec<u32>,
+    x0: i32,
+    z0: i32,
+    top: i32,
+}
+
+impl Canvas for ColumnCanvas<'_> {
+    #[inline]
+    fn put(&mut self, x: i32, y: i32, z: i32, block: u16, soft: bool) {
+        let (lx, lz) = (x - self.x0, z - self.z0);
+        if (lx | lz) & !31 != 0 || y <= Y_MIN + 4 || y >= Y_MAX - 1 {
+            return;
+        }
+        let i = layer(y) + ((lz as usize) << 5 | lx as usize);
+        let old = self.raw[i] as u16;
+        if soft && old != id::AIR && !(id::SUN_GRASS..=id::SNOW_COVER).contains(&old) {
+            return;
+        }
+        self.raw[i] = block as u8;
+        self.top = self.top.max(y + 1);
+        if reg().emit[block as usize] != 0 {
+            self.glow.push(pack_local(lx as usize, y, lz as usize));
+        }
+    }
+}
+
+/// Trilinear interpolation of one 4³ lattice cell. Corner bits: x=1, z=2, y=4.
+#[inline(always)]
+fn tri(c: &[f32; 8]) -> [f32; 64] {
+    let mut out = [0.0f32; 64];
+    for y in 0..4 {
+        let fy = y as f32 * 0.25;
+        let a0 = c[0] + (c[4] - c[0]) * fy;
+        let a1 = c[1] + (c[5] - c[1]) * fy;
+        let a2 = c[2] + (c[6] - c[2]) * fy;
+        let a3 = c[3] + (c[7] - c[3]) * fy;
+        for z in 0..4 {
+            let fz = z as f32 * 0.25;
+            let b0 = a0 + (a2 - a0) * fz;
+            let b1 = a1 + (a3 - a1) * fz;
+            for x in 0..4 {
+                out[y * 16 + z * 4 + x] = b0 + (b1 - b0) * (x as f32 * 0.25);
+            }
+        }
+    }
+    out
+}
+
+const LN: usize = 9;
+const PLANE: usize = LN * LN;
+
+#[inline(always)]
+fn corners(f: &[f32], i: usize) -> [f32; 8] {
+    let a = &f[i..i + PLANE + LN + 2];
+    [a[0], a[1], a[LN], a[LN + 1], a[PLANE], a[PLANE + 1], a[PLANE + LN], a[PLANE + LN + 1]]
+}
+
+/// Smallest absolute value a trilinear cell can take.
+#[inline(always)]
+fn min_abs(c: &[f32; 8]) -> f32 {
+    let (lo, hi) = bounds(c);
+    if lo > 0.0 {
+        lo
+    } else if hi < 0.0 {
+        -hi
+    } else {
+        0.0
+    }
+}
+
+#[inline(always)]
+fn bounds(c: &[f32; 8]) -> (f32, f32) {
+    c.iter().fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)))
+}
+
+/// Evaluate noise on an 8-block lattice and refine it to the 4-block one.
+fn smooth_field(seed: u32, pos: ColPos, wl: [f64; 3], ny: usize, coarse: &mut Vec<f32>, out: &mut Vec<f32>) {
+    const M: usize = 5;
+    let cny = ny.div_ceil(2) + 1;
+    coarse.resize(M * M * cny, 0.0);
+    let g = Grid3 { origin: [(pos.x * 32) as f64, Y_MIN as f64, (pos.z * 32) as f64], step: [8.0; 3], n: [M, cny, M] };
+    grid3(seed, &g, wl, 2, 0.5, coarse);
+    out.resize(PLANE * ny, 0.0);
+    for iy in 0..ny {
+        let (y0, ty) = (iy / 2, (iy & 1) as f32 * 0.5);
+        let (a, b) = (&coarse[y0 * M * M..], &coarse[(y0 + 1) * M * M..]);
+        let mut p = [0.0f32; M * M];
+        for i in 0..M * M {
+            p[i] = a[i] + (b[i] - a[i]) * ty;
+        }
+        for iz in 0..LN {
+            let (z0, tz) = (iz / 2, (iz & 1) as f32 * 0.5);
+            let z1 = (z0 + 1).min(M - 1);
+            for ix in 0..LN {
+                let (x0, tx) = (ix / 2, (ix & 1) as f32 * 0.5);
+                let x1 = (x0 + 1).min(M - 1);
+                let l = p[z0 * M + x0] + (p[z0 * M + x1] - p[z0 * M + x0]) * tx;
+                let h = p[z1 * M + x0] + (p[z1 * M + x1] - p[z1 * M + x0]) * tx;
+                out[iy * PLANE + iz * LN + ix] = l + (h - l) * tz;
+            }
+        }
+    }
+}
+
+pub fn generate(g: &Generator, pos: ColPos) -> Column {
+    SCRATCH.with(|s| generate_in(g, pos, &mut s.borrow_mut()))
+}
+
+fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
+    let (wx0, wz0) = (pos.x * 32, pos.z * 32);
+    let s = surface(g.seed, (wx0 - PAD as i32) as f64 + 0.5, (wz0 - PAD as i32) as f64 + 0.5, 1.0, N);
+    let raw = &mut sc.raw[..];
+    raw[..sc.dirty * CS2].fill(0);
+    let mut glow: Vec<u32> = Vec::new();
+
+    // Ground heights for our own 32×32 footprint.
+    let mut ih = [0i16; CS2];
+    let (mut lo, mut hi) = (i16::MAX, i16::MIN);
+    for z in 0..CS {
+        for x in 0..CS {
+            let v = s.h[s.at(x + PAD, z + PAD)].floor() as i16;
+            ih[z * CS + x] = v;
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    let (lo, hi) = (lo as i32, hi as i32);
+
+    // Solid rock up to the lowest point is two memsets.
+    raw[..layer(lo.min(-116).max(Y_MIN))].fill(id::DARKFELL as u8);
+    if lo > -116 {
+        let mut edge = [0i16; CS2];
+        for z in 0..CS {
+            for x in 0..CS {
+                edge[z * CS + x] = (-102.0 + s.grove[s.at(x + PAD, z + PAD)] * 26.0).clamp(-116.0, -88.0) as i16;
+            }
+        }
+        for y in -116..(-88).min(lo) {
+            let row = &mut raw[layer(y)..layer(y + 1)];
+            for i in 0..CS2 {
+                row[i] = if (y as i16) < edge[i] { id::DARKFELL as u8 } else { id::FELLSTONE as u8 };
+            }
+        }
+        if lo > -88 {
+            raw[layer(-88)..layer(lo)].fill(id::FELLSTONE as u8);
+        }
+    }
+    for y in lo.max(Y_MIN)..hi {
+        let yy = y as i16;
+        let row = &mut raw[layer(y)..layer(y + 1)];
+        let rock = if y < -102 { id::DARKFELL } else { id::FELLSTONE } as u8;
+        for i in 0..CS2 {
+            if yy < ih[i] {
+                row[i] = rock;
+            }
+        }
+    }
+
+    if s.max_rough > 0.0 {
+        overhangs(g, pos, &s, raw, &mut ih, lo, hi);
+    }
+    let hi = ih.iter().copied().max().unwrap() as i32;
+    let mut top = hi.max(SEA);
+
+    let lattice = Fields {
+        a: &mut sc.tunnel_a,
+        b: &mut sc.tunnel_b,
+        cavern: &mut sc.cavern,
+        rock: &mut sc.rock,
+        coarse: &mut sc.coarse,
+        carved: &mut sc.carved,
+    };
+    carve(g, pos, &s, lattice, raw, &ih, hi, &mut glow);
+
+    // Arid regions sit on warm layered stone.
+    for z in 0..CS {
+        for x in 0..CS {
+            let i = z * CS + x;
+            let b = Biome::from_u8(s.biome[s.at(x + PAD, z + PAD)]);
+            if !b.arid() && b != Biome::Emberfall {
+                continue;
+            }
+            let t = ih[i] as i32;
+            let depth = if b == Biome::Stairlands { 70 } else { 34 };
+            for y in (t - depth).max(Y_MIN + 6)..t {
+                let j = layer(y) + i;
+                if is_rock(raw[j] as u16) {
+                    raw[j] = if b == Biome::Stairlands {
+                        g.bands[(y + (s.grove[s.at(x + PAD, z + PAD)] * 9.0) as i32) as usize & 63]
+                    } else {
+                        id::OCHRESTONE
+                    } as u8;
+                }
+            }
+        }
+    }
+
+    seams(g, pos, raw, hi, &mut glow);
+
+    // Soil, sand, snow.
+    for z in 0..CS {
+        for x in 0..CS {
+            let i = z * CS + x;
+            let k = s.at(x + PAD, z + PAD);
+            let t = ih[i] as i32;
+            if t <= Y_MIN + 5 {
+                continue;
+            }
+            let rise = (s.h[k + 1] - s.h[k - 1]).abs().max((s.h[k + N] - s.h[k - N]).abs());
+            let h = mix(wx0 + x as i32, 5, wz0 + z as i32, g.seed);
+            let b = Biome::from_u8(s.biome[k]);
+            let steep = rise > if b.arid() || b == Biome::Beach { 3.4 } else { 2.7 } || s.rough[k] > 7.0 && rise > 1.6;
+            let (cap, fill, depth) = skin(g, b, t as f32, steep, h);
+            let mut j = layer(t - 1) + i;
+            if raw[j] == 0 {
+                continue;
+            }
+            // A sheet of water smothers sward.
+            raw[j] = if t < SEA && (id::SUN_SWARD..=id::SNOW_SWARD).contains(&cap) { fill as u8 } else { cap as u8 };
+            let depth = depth + (h >> 28 & 1) as i32;
+            for _ in 0..depth.min(t - 6 - Y_MIN) {
+                j -= CS2;
+                if raw[j] == 0 {
+                    break;
+                }
+                raw[j] = fill as u8;
+            }
+        }
+    }
+
+    // Sea, lakes and rivers.
+    for y in lo.max(Y_MIN)..SEA {
+        let yy = y as i16;
+        let row = &mut raw[layer(y)..layer(y + 1)];
+        for i in 0..CS2 {
+            if yy >= ih[i] && row[i] == 0 {
+                row[i] = id::WATER as u8;
+            }
+        }
+    }
+    if lo < SEA {
+        for z in 0..CS {
+            for x in 0..CS {
+                let i = z * CS + x;
+                if (ih[i] as i32) < SEA && s.heat[s.at(x + PAD, z + PAD)] < -0.215 {
+                    raw[layer(SEA - 1) + i] = id::ICE as u8;
+                }
+            }
+        }
+    }
+
+    // Uneven floor of the world.
+    for y in 0..5 {
+        for i in 0..CS2 {
+            if y == 0 || mix(wx0 + (i & 31) as i32, y, wz0 + (i >> 5) as i32, g.seed) & 7 > y as u32 * 2 {
+                raw[layer(Y_MIN + y) + i] = id::UNDERBONE as u8;
+            }
+        }
+    }
+
+    // Isles, trees, structures and ground cover.
+    let mut c = ColumnCanvas { raw, glow: &mut glow, x0: wx0, z0: wz0, top };
+    if s.has_isles {
+        isles(g, &s, &mut c);
+    }
+    flora::origins(g.seed, &s, |x, z, i, t, h| {
+        if s.has_isles && s.isle_top[i] > s.isle_bottom[i] && h & 1 == 0 {
+            let t = if h & 2 == 0 { Tree::Lantern } else { Tree::Dusk };
+            flora::grow(&mut c, t, x, s.isle_top[i].floor() as i32, z, h);
+        } else {
+            flora::grow(&mut c, t, x, s.h[i].floor() as i32, z, h);
+        }
+    });
+    ruins::stamp(g, &s, &mut c);
+    ground_cover(g, &s, &ih, &mut c);
+    top = c.top;
+
+    // Highest light-blocking cell per (x, z).
+    let mut sky: Box<[i16; CS2]> = boxed();
+    let absorb = &reg().absorb;
+    for i in 0..CS2 {
+        let mut y = top.min(Y_MAX - 1);
+        while y >= Y_MIN && absorb[raw[layer(y) + i] as usize] == 0 {
+            y -= 1;
+        }
+        sky[i] = (y + 1) as i16;
+    }
+
+    let mut biome: Box<[u8; CS2]> = boxed();
+    for z in 0..CS {
+        for x in 0..CS {
+            biome[z * CS + x] = s.biome[s.at(x + PAD, z + PAD)];
+        }
+    }
+
+    let used = ((top - Y_MIN) as usize + 1).min(HEIGHT);
+    sc.dirty = used;
+    let air = Arc::new(Blocks::Uniform(id::AIR));
+    let blocks = std::array::from_fn(|i| {
+        if i * CS >= used { air.clone() } else { Arc::new(Blocks::from_bytes(&sc.raw[i * CS3..(i + 1) * CS3])) }
+    });
+    Column { pos, blocks, sky: Arc::from(sky), biome: Arc::from(biome), glow: Arc::new(glow) }
+}
+
+/// Borrow bundle for the cave lattices.
+struct Fields<'a> {
+    a: &'a mut Vec<f32>,
+    b: &'a mut Vec<f32>,
+    cavern: &'a mut Vec<f32>,
+    rock: &'a mut Vec<f32>,
+    coarse: &'a mut Vec<f32>,
+    carved: &'a mut Vec<u32>,
+}
+/// Push the surface in and out with 3D noise so cliffs lean and arch.
+fn overhangs(g: &Generator, pos: ColPos, s: &Surface, raw: &mut [u8], ih: &mut [i16; CS2], lo: i32, hi: i32) {
+    let r = s.max_rough.ceil() as i32;
+    let y0 = ((lo - r - Y_MIN).max(8) / 4) * 4 + Y_MIN;
+    let y1 = (hi + r + 4).min(Y_MAX - 8);
+    let cells = ((y1 - y0) as usize).div_ceil(4);
+    let ny = cells + 1;
+    let mut f = vec![0.0f32; PLANE * ny];
+    let gr = Grid3 { origin: [(pos.x * 32) as f64, y0 as f64, (pos.z * 32) as f64], step: [4.0; 3], n: [LN, ny, LN] };
+    grid3(g.seed ^ 0x0C1F, &gr, [44.0, 30.0, 44.0], 2, 0.5, &mut f);
+    for cz in 0..8 {
+        for cx in 0..8 {
+            // Skip tiles that are smooth, and heights noise cannot reach.
+            let (mut tlo, mut thi, mut tr) = (f32::MAX, f32::MIN, 0.0f32);
+            for z in 0..4 {
+                for x in 0..4 {
+                    let k = s.at(cx * 4 + x + PAD, cz * 4 + z + PAD);
+                    tlo = tlo.min(s.h[k] - s.rough[k]);
+                    thi = thi.max(s.h[k] + s.rough[k]);
+                    tr = tr.max(s.rough[k]);
+                }
+            }
+            if tr == 0.0 {
+                continue;
+            }
+            for cy in 0..cells {
+                let by = y0 + cy as i32 * 4;
+                if ((by + 4) as f32) < tlo || by as f32 > thi {
+                    continue;
+                }
+                let v = tri(&corners(&f, cy * PLANE + cz * LN + cx));
+                for y in 0..4 {
+                    let base = layer(by + y as i32);
+                    for z in 0..4 {
+                        for x in 0..4 {
+                            let (lx, lz) = (cx * 4 + x, cz * 4 + z);
+                            let k = s.at(lx + PAD, lz + PAD);
+                            if s.rough[k] == 0.0 {
+                                continue;
+                            }
+                            let d = s.h[k] - (by + y as i32) as f32 - 0.5 + v[y * 16 + z * 4 + x] * 1.7 * s.rough[k];
+                            raw[base + lz * CS + lx] = if d > 0.0 { id::FELLSTONE as u8 } else { 0 };
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for z in 0..CS {
+        for x in 0..CS {
+            if s.rough[s.at(x + PAD, z + PAD)] == 0.0 {
+                continue;
+            }
+            let i = z * CS + x;
+            let mut y = (hi + r + 3).min(Y_MAX - 8);
+            while y > Y_MIN + 8 && raw[layer(y) + i] == 0 {
+                y -= 1;
+            }
+            ih[i] = (y + 1) as i16;
+        }
+    }
+}
+
+/// Tunnels, caverns, drowned galleries and the ember sea, plus rock intrusions.
+#[allow(clippy::too_many_arguments)]
+fn carve(g: &Generator, pos: ColPos, s: &Surface, f: Fields, raw: &mut [u8], ih: &[i16; CS2], hi: i32, glow: &mut Vec<u32>) {
+    let cells = ((hi - Y_MIN) as usize).div_ceil(4).min(HEIGHT / 4 - 1);
+    let ny = cells + 1;
+    let gr = Grid3 { origin: [(pos.x * 32) as f64, Y_MIN as f64, (pos.z * 32) as f64], step: [4.0; 3], n: [LN, ny, LN] };
+    f.a.resize(PLANE * ny, 0.0);
+    f.b.resize(PLANE * ny, 0.0);
+    grid3(g.seed ^ 0xCA7E_0001, &gr, [78.0, 47.0, 78.0], 1, 0.5, f.a);
+    grid3(g.seed ^ 0xCA7E_0002, &gr, [78.0, 47.0, 78.0], 1, 0.5, f.b);
+    smooth_field(g.seed ^ 0xCA7E_0003, pos, [128.0, 58.0, 128.0], ny, f.coarse, f.cavern);
+    smooth_field(g.seed ^ 0xCA7E_0004, pos, [150.0, 84.0, 150.0], ny, f.coarse, f.rock);
+    f.carved.clear();
+
+    const BORE: f32 = 0.092;
+    const SEAM: f32 = 0.30;
+    for cz in 0..8 {
+        for cx in 0..8 {
+            let mut tile_hi = i32::MIN;
+            let mut tile_lo = i32::MAX;
+            let mut wettest = f32::MAX;
+            for z in 0..4 {
+                for x in 0..4 {
+                    let h = ih[(cz * 4 + z) * CS + cx * 4 + x] as i32;
+                    tile_hi = tile_hi.max(h);
+                    tile_lo = tile_lo.min(h);
+                    wettest = wettest.min(s.mouth[s.at(cx * 4 + x + PAD, cz * 4 + z + PAD)]);
+                }
+            }
+            let top = ((tile_hi - Y_MIN) as usize).div_ceil(4).min(cells);
+            for cy in 1..top {
+                let li = cy * PLANE + cz * LN + cx;
+                let by = Y_MIN + cy as i32 * 4;
+
+                // Basalt, chalk and marble bodies inside the fellstone.
+                let rc = corners(f.rock, li);
+                let (rlo, rhi) = bounds(&rc);
+                if rhi > SEAM || rlo < -SEAM {
+                    let kind = |v: f32| -> u8 {
+                        if v > SEAM {
+                            id::BASALT as u8
+                        } else if v < -SEAM {
+                            if by > -60 { id::CHALK as u8 } else { id::MARBLE as u8 }
+                        } else {
+                            0
+                        }
+                    };
+                    let whole = if rlo > SEAM || rhi < -SEAM { kind(rlo) } else { 0 };
+                    let v = if whole == 0 { tri(&rc) } else { [0.0; 64] };
+                    for y in 0..4 {
+                        let base = layer(by + y as i32) + cz * 4 * CS + cx * 4;
+                        for z in 0..4 {
+                            let row = &mut raw[base + z * CS..base + z * CS + 4];
+                            for x in 0..4 {
+                                let k = if whole != 0 { whole } else { kind(v[y * 16 + z * 4 + x]) };
+                                if k != 0 && row[x] != 0 {
+                                    row[x] = k;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Caves. Most cells are rejected from their corners alone.
+                let depth01 = ((40.0 - by as f32) / 200.0).clamp(0.0, 1.0);
+                let hall = 0.50 - 0.20 * depth01;
+                let bore = BORE * (0.85 + 0.45 * depth01);
+                let ac = corners(f.a, li);
+                let cc = corners(f.cavern, li);
+                let tunnel = min_abs(&ac) < bore && min_abs(&corners(f.b, li)) < bore;
+                let cavern = bounds(&cc).1 > hall;
+                if !tunnel && !cavern {
+                    continue;
+                }
+                let av = tri(&ac);
+                let bv = tri(&corners(f.b, li));
+                let cv = tri(&cc);
+                let mut hit = false;
+                for y in 0..4 {
+                    let wy = by + y as i32;
+                    let base = layer(wy);
+                    for z in 0..4 {
+                        for x in 0..4 {
+                            let j = y * 16 + z * 4 + x;
+                            let (lx, lz) = (cx * 4 + x, cz * 4 + z);
+                            let h = ih[lz * CS + lx] as i32;
+                            if wy >= h {
+                                continue;
+                            }
+                            let m = s.mouth[s.at(lx + PAD, lz + PAD)];
+                            // Keep a roof on caves except at chosen mouths, and never under water.
+                            let cover = if h < 5 { (h - wy) as f32 - 9.0 } else { (h - wy) as f32 + (m - 0.10).max(0.0) * 90.0 };
+                            let open = smooth(4.0, 13.0, cover);
+                            let r = bore * open;
+                            if !(av[j] * av[j] + bv[j] * bv[j] < r * r || cv[j] > hall + (1.0 - open) * 0.6) {
+                                continue;
+                            }
+                            let i = base + lz * CS + lx;
+                            // Drowned regions are walled off by a thin uncarved shell.
+                            let wet = m < -0.20 && wy <= AQUIFER;
+                            if wy <= AQUIFER && (m + 0.20).abs() < 0.012 {
+                                continue;
+                            }
+                            raw[i] = if wy <= EMBER_LEVEL {
+                                if wy == EMBER_LEVEL {
+                                    glow.push(pack_local(lx, wy, lz));
+                                }
+                                id::EMBERFLOW as u8
+                            } else if wet {
+                                id::WATER as u8
+                            } else {
+                                0
+                            };
+                            hit = true;
+                        }
+                    }
+                }
+                if hit {
+                    f.carved.push((cy << 6 | cz << 3 | cx) as u32);
+                }
+            }
+        }
+    }
+    decorate_caves(g, pos, s, f.carved, raw, ih, glow);
+}
+
+/// Moss, fungi, vines and crystals on cave floors and ceilings.
+fn decorate_caves(g: &Generator, pos: ColPos, s: &Surface, carved: &[u32], raw: &mut [u8], ih: &[i16; CS2], glow: &mut Vec<u32>) {
+    let (wx0, wz0) = (pos.x * 32, pos.z * 32);
+    for &c in carved {
+        let (cy, cz, cx) = ((c >> 6) as i32, (c >> 3 & 7) as usize, (c & 7) as usize);
+        let by = Y_MIN + cy * 4;
+        for z in 0..4 {
+            for x in 0..4 {
+                let (lx, lz) = (cx * 4 + x, cz * 4 + z);
+                let k = s.at(lx + PAD, lz + PAD);
+                let i = lz * CS + lx;
+                for y in 0..4 {
+                    let wy = by + y;
+                    if wy >= ih[i] as i32 || wy < EMBER_LEVEL {
+                        continue;
+                    }
+                    let j = layer(wy) + i;
+                    if raw[j] != 0 {
+                        continue;
+                    }
+                    let below = raw[j - CS2] as u16;
+                    let above = raw[j + CS2] as u16;
+                    let h = mix(wx0 + lx as i32, wy, wz0 + lz as i32, g.seed ^ 0xF00D);
+                    // `grove` doubles as the cave-life map, offset by depth.
+                    let life = s.grove[k] + ((wy as f32) * 0.021).sin() * 0.16;
+                    let mut set = |j: usize, b: u16, y: i32| {
+                        raw[j] = b as u8;
+                        if reg().emit[b as usize] != 0 {
+                            glow.push(pack_local(lx, y, lz));
+                        }
+                    };
+                    if wy < -30 && life > 0.14 {
+                        if is_rock(below) {
+                            if h & 7 != 0 {
+                                set(j - CS2, id::GLOWMOSS, wy - 1);
+                            }
+                            match h >> 8 & 63 {
+                                0..=3 => set(j, id::GLOWCAP, wy),
+                                4..=15 => set(j, id::CAVE_FERN, wy),
+                                _ => {}
+                            }
+                        } else if is_rock(above) && h & 15 == 0 {
+                            set(j, id::HANGING_VINE, wy);
+                        }
+                    } else if wy < -70 && life < -0.20 {
+                        if is_rock(below) && h & 31 == 0 {
+                            set(j, id::CRYSTAL_SPRIG, wy);
+                        } else if (is_rock(below) || is_rock(above)) && h >> 5 & 31 == 0 {
+                            let b = if h & 0x1000 == 0 { id::CRYSTAL_CYAN } else { id::CRYSTAL_ROSE };
+                            if is_rock(below) { set(j - CS2, b, wy - 1) } else { set(j + CS2, b, wy + 1) }
+                        }
+                    } else if wy < -150 && is_rock(below) && h & 7 == 0 {
+                        set(j - CS2, id::CINDERROCK, wy - 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Ore veins as short random walks that start and stay inside the column.
+fn seams(g: &Generator, pos: ColPos, raw: &mut [u8], hi: i32, glow: &mut Vec<u32>) {
+    // (block, lowest, highest, veins per column, steps)
+    const TABLE: &[(u16, i32, i32, u32, u32)] = &[
+        (id::COAL_SEAM, -70, 150, 24, 20),
+        (id::COPPER_SEAM, -100, 70, 17, 15),
+        (id::IRON_SEAM, -172, 28, 16, 11),
+        (id::SUNMETAL_SEAM, -182, -70, 5, 8),
+        (id::FELLSPAR_SEAM, -186, -96, 5, 7),
+        (id::STARSTEEL_SEAM, -188, -148, 2, 4),
+        (id::SCREE, -160, 60, 5, 40),
+        (id::CLAY, -40, 20, 3, 30),
+    ];
+    for (t, &(b, lo, top, count, steps)) in TABLE.iter().enumerate() {
+        for n in 0..count {
+            let mut h = mix(pos.x, (t as i32) << 8 | n as i32, pos.z, g.seed ^ 0x0EE5);
+            let mut x = 2 + (h & 0xFF) as i32 % 28;
+            let mut z = 2 + (h >> 8 & 0xFF) as i32 % 28;
+            let mut y = lo + (h >> 16) as i32 % (top - lo);
+            if y >= hi {
+                continue;
+            }
+            for _ in 0..steps {
+                h = h.wrapping_mul(0x5851_F42D).wrapping_add(0x1405_7B7F);
+                let r = h >> 24;
+                match r % 6 {
+                    0 => x += 1,
+                    1 => x -= 1,
+                    2 => z += 1,
+                    3 => z -= 1,
+                    4 => y += 1,
+                    _ => y -= 1,
+                }
+                x = x.clamp(0, 31);
+                z = z.clamp(0, 31);
+                y = y.clamp(Y_MIN + 6, Y_MAX - 2);
+                // Thicken the walk so veins read as blobs, not threads.
+                for (dx, dy) in [(0, 0), ((r >> 3 & 1) as i32, 0), (0, (r >> 4 & 1) as i32)] {
+                    let xx = (x + dx).min(31);
+                    let i = layer(y + dy) + ((z as usize) << 5 | xx as usize);
+                    if is_rock(raw[i] as u16) {
+                        raw[i] = b as u8;
+                        if b == id::FELLSPAR_SEAM {
+                            glow.push(pack_local(xx as usize, y + dy, z as usize));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Floating land: turf on top, tapering rock and crystal below.
+fn isles(g: &Generator, s: &Surface, c: &mut ColumnCanvas) {
+    for z in 0..CS {
+        for x in 0..CS {
+            let k = s.at(x + PAD, z + PAD);
+            let (t, b) = (s.isle_top[k].floor() as i32, s.isle_bottom[k].floor() as i32);
+            if t <= b {
+                continue;
+            }
+            let (wx, wz) = (c.x0 + x as i32, c.z0 + z as i32);
+            for y in b..t {
+                let d = t - 1 - y;
+                let block = if d == 0 {
+                    id::TEAL_SWARD
+                } else if d < 4 {
+                    id::LOAM
+                } else if y < b + 2 && mix(wx, y, wz, g.seed) & 31 == 0 {
+                    id::CRYSTAL_CYAN
+                } else if (y >> 2) & 3 == 0 {
+                    id::CHALK
+                } else {
+                    id::FELLSTONE
+                };
+                c.put(wx, y, wz, block, false);
+            }
+            let h = mix(wx, 91, wz, g.seed);
+            if unit(h) < 0.3 {
+                c.put(wx, t, wz, if h & 0xF0 == 0 { id::SKYFLAX } else { id::TEAL_GRASS }, true);
+            }
+        }
+    }
+}
+
+fn ground_cover(g: &Generator, s: &Surface, ih: &[i16; CS2], c: &mut ColumnCanvas) {
+    for z in 0..CS {
+        for x in 0..CS {
+            let i = z * CS + x;
+            let k = s.at(x + PAD, z + PAD);
+            let t = ih[i] as i32;
+            if !(Y_MIN + 8..Y_MAX - 8).contains(&t) {
+                continue;
+            }
+            let (wx, wz) = (c.x0 + x as i32, c.z0 + z as i32);
+            let floor = c.raw[layer(t - 1) + i] as u16;
+            let cell = c.raw[layer(t) + i] as u16;
+            let h = mix(wx, 77, wz, g.seed);
+            let b = Biome::from_u8(s.biome[k]);
+            if cell == id::WATER {
+                let depth = SEA - t;
+                if b == Biome::Shoals && depth >= 3 {
+                    if h & 15 < 3 {
+                        c.put(wx, t, wz, id::FAN_CORAL, false);
+                    } else if h & 15 < 6 {
+                        // Ribbons grow as tall as the water allows.
+                        for y in 0..(depth - 2).min(1 + (h >> 8 & 7) as i32) {
+                            c.put(wx, t + y, wz, id::SEA_RIBBON, false);
+                        }
+                    }
+                } else if b == Biome::Shelf && depth >= 4 && h & 31 == 0 {
+                    for y in 0..(depth - 2).min(2 + (h >> 8 & 7) as i32) {
+                        c.put(wx, t + y, wz, id::SEA_RIBBON, false);
+                    }
+                } else if (b == Biome::River || b == Biome::Mirefen) && depth <= 3 && h & 31 < 3 && s.heat[k] > -0.15 {
+                    c.put(wx, SEA, wz, id::MIREPAD, true);
+                }
+                continue;
+            }
+            if cell != id::AIR {
+                continue;
+            }
+            let soil = (id::SUN_SWARD..=id::SNOW_SWARD).contains(&floor)
+                || matches!(floor, id::OCHRE_SAND | id::SAND | id::SALT | id::MUD);
+            if !soil {
+                continue;
+            }
+            let patch = mix(wx.div_euclid(7), 13, wz.div_euclid(7), g.seed);
+            let p = flora::cover(b, s.grove[k], patch, h);
+            if p != id::AIR {
+                c.put(wx, t, wz, p, true);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_is_deterministic_and_order_independent() {
+        let g = Generator::new(1234);
+        let a = generate(&g, ColPos::new(3, -7));
+        // Dirty the scratch buffer with an unrelated column in between.
+        let _ = generate(&g, ColPos::new(100, 40));
+        let b = generate(&g, ColPos::new(3, -7));
+        for s in 0..SY {
+            for i in 0..CS3 {
+                assert_eq!(a.blocks[s].get(i), b.blocks[s].get(i));
+            }
+        }
+        assert_eq!(a.sky[..], b.sky[..]);
+    }
+
+    #[test]
+    fn world_has_a_floor_and_open_sky() {
+        let g = Generator::new(99);
+        for p in 0..6 {
+            let c = generate(&g, ColPos::new(p * 37, p * -21));
+            for z in 0..CS {
+                for x in 0..CS {
+                    assert_eq!(c.get(x, Y_MIN, z), id::UNDERBONE);
+                    assert_eq!(c.get(x, Y_MAX - 1, z), id::AIR);
+                    assert_eq!(c.sky[z * CS + x], c.scan_sky(x, z));
+                }
+            }
+        }
+    }
+}
