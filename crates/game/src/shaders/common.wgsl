@@ -34,6 +34,8 @@ struct Frame {
     frame_index: vec4<u32>,
     // Sub-pixel offset of this frame, in texture coordinates
     jitter: vec4<f32>,
+    // Full-screen tint: rgb and strength
+    wash: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> F: Frame;

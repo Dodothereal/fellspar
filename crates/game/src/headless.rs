@@ -1,5 +1,6 @@
 //! Rendering without a window: screenshots and benchmarks.
 
+use crate::render::actors::Stage;
 use crate::render::gpu::Gpu;
 use crate::render::{Quality, Renderer, Scene, read_pixels};
 use fellspar_core::stream::{StreamConfig, Streamer};
@@ -13,6 +14,7 @@ pub struct Studio {
     pub renderer: Renderer,
     pub target: wgpu::Texture,
     pub size: (u32, u32),
+    pub stage: Stage,
 }
 
 impl Studio {
@@ -23,7 +25,7 @@ impl Studio {
         let target = renderer.gpu.target("shot", w, h, fmt, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
         let world = World::new(seed);
         let stream = Streamer::new(config, world.generator.clone(), Arc::new(|_| 0));
-        Studio { world, stream, renderer, target, size: (w, h) }
+        Studio { world, stream, renderer, target, size: (w, h), stage: Stage::default() }
     }
 
     /// Stream until everything around the eye is on the GPU.
@@ -44,7 +46,7 @@ impl Studio {
         self.stream.update(&mut self.world, scene.eye.x, scene.eye.z);
         let events = std::mem::take(&mut self.stream.events);
         let v = self.target.create_view(&Default::default());
-        self.renderer.render(scene, &self.stream, events, &v);
+        self.renderer.render(scene, &self.stream, events, &self.stage, &v);
     }
 
     pub fn wait(&self) {

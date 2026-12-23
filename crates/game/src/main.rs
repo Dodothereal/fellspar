@@ -1,4 +1,5 @@
 mod headless;
+mod models;
 mod paint;
 mod render;
 
@@ -15,6 +16,35 @@ pub fn save_png(path: &str, w: u32, h: u32, rgba: &[u8]) {
 /// `--name value` from the command line.
 fn opt<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Every creature in a row, for checking models.
+fn parade(args: &[String]) {
+    use fellspar_core::creature::Kind;
+    use glam::{Mat4, Vec3, Vec4};
+    let cfg = fellspar_core::stream::StreamConfig { detail: 4.0, horizon: 1500.0, ..Default::default() };
+    let (w, h) = (opt(args, "--width", 1600), opt(args, "--height", 900));
+    let mut st = headless::Studio::new(2026, w, h, cfg, render::Quality::default());
+    let mut scene = render::Scene { eye: DVec3::new(320.5, 300.0, 576.5), days: opt(args, "--time", 0.42), horizon: 1500.0, clock: 20.0, yaw: 0.0, pitch: opt::<f32>(args, "--pitch", -4.0).to_radians(), fov_y: opt::<f32>(args, "--fov", 38.0).to_radians(), ..Default::default() };
+    st.settle(&scene);
+    // High above the ground so nothing gets in the way.
+    scene.eye.y = 260.0;
+    let only: String = opt(args, "--only", String::new());
+    let kinds: Vec<Kind> = Kind::LIVING.into_iter().filter(|k| only.is_empty() || format!("{k:?}").eq_ignore_ascii_case(&only)).collect();
+    let gap = 2.1;
+    let mut x = -(kinds.len() as f32 - 1.0) * gap * 0.5;
+    let back = opt::<f32>(args, "--back", if only.is_empty() { 17.0 } else { 6.0 });
+    for k in &kinds {
+        let pose = models::Pose { age: 3.3, stride: opt(args, "--stride", 0.5), pace: 0.8, pitch: 0.0, hunting: k.traits().hostile, lunge: 0.0, seed: 0x9E37 };
+        let extra = if *k == Kind::Colossus { 1.0 } else { 0.0 };
+        x += extra;
+        st.stage.light = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        st.stage.at = Mat4::from_translation(Vec3::new(x, -1.6, -back)) * Mat4::from_rotation_y(opt::<f32>(args, "--turn", 205.0).to_radians());
+        models::draw(&mut st.stage, *k, &pose);
+        x += gap + extra;
+    }
+    println!("{} boxes for {} creatures", st.stage.list.len(), kinds.len());
+    st.shoot(&scene, &args[2]);
 }
 
 /// Render one still, or a tour: `--tour "Biome:yaw:pitch:up:time, ..."`.
@@ -71,6 +101,7 @@ fn main() {
             save_png(&args[2], w, h, &px);
         }
         Some("shot") => shot(&args),
+        Some("parade") => parade(&args),
         _ => eprintln!("usage: fellspar shot <file.png> [--x --z --up --yaw --pitch --time --seed]"),
     }
 }

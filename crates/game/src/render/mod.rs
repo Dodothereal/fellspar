@@ -1,10 +1,13 @@
 //! Draws the world into any colour target, on screen or off.
 
+pub mod actors;
 pub mod gpu;
 pub mod sky;
 pub mod terrain;
+pub mod ui;
 
 use crate::paint::{self, brush};
+use actors::{ActorPass, HandData, Stage};
 use fellspar_core::stream::{SceneEvent, Streamer};
 use fellspar_core::tex::Tex;
 use glam::{DVec3, Mat4, Vec3, Vec4};
@@ -46,6 +49,7 @@ struct FrameData {
     storm: Vec4,
     frame_index: [u32; 4],
     jitter: Vec4,
+    wash: Vec4,
 }
 
 /// Where the camera is and what the air is like.
@@ -69,6 +73,8 @@ pub struct Scene {
     pub submerged: u8,
     pub exposure: f32,
     pub horizon: f32,
+    /// Colour and strength of a full-screen wash, for damage and sleep.
+    pub wash: [f32; 4],
 }
 
 impl Default for Scene {
@@ -89,6 +95,7 @@ impl Default for Scene {
             submerged: 0,
             exposure: 1.0,
             horizon: 8192.0,
+            wash: [0.0; 4],
         }
     }
 }
@@ -166,6 +173,7 @@ const STAGES: u32 = 5;
 pub struct Renderer {
     pub gpu: Gpu,
     pub terrain: Terrain,
+    pub actors: ActorPass,
     pub quality: Quality,
     pub times: GpuTimes,
     output: Fmt,
@@ -182,7 +190,7 @@ pub struct Renderer {
     land_bind: wgpu::BindGroup,
     land_generation: u32,
     materials: wgpu::Buffer,
-    albedo: wgpu::TextureView,
+    pub albedo: wgpu::TextureView,
     surface: wgpu::TextureView,
     tex_smp: wgpu::Sampler,
     cascade_layout: wgpu::BindGroupLayout,
@@ -374,6 +382,7 @@ impl Renderer {
         let frame_lite = dev.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("frame lite"), layout: &lite_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() }] });
 
         let terrain = Terrain::new(&gpu);
+        let actors = ActorPass::new(&gpu, common, actors::Layouts { frame: &frame_layout, lite: &lite_layout, cascade: &cascade_layout }, &albedo, &surface, &tex_smp);
         let (shadow_map, cascades) = make_shadows(&gpu, &cascade_layout, quality.shadow_size);
         let frame_bind = bind_frame(&gpu, &frame_layout, &frame_buf, &shadow_map, &shadow_smp, &noise_view, &noise_smp);
         let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, &tex_smp);
@@ -388,6 +397,7 @@ impl Renderer {
 
         Renderer {
             terrain,
+            actors,
             quality,
             times: GpuTimes::default(),
             output,
@@ -457,7 +467,7 @@ impl Renderer {
     }
 
     /// Draw one frame.
-    pub fn render(&mut self, scene: &Scene, stream: &Streamer, events: Vec<SceneEvent>, out: &wgpu::TextureView) {
+    pub fn render(&mut self, scene: &Scene, stream: &Streamer, events: Vec<SceneEvent>, stage: &Stage, out: &wgpu::TextureView) {
         self.read_times();
         self.terrain.apply(&self.gpu, events);
         if self.land_generation != self.terrain.generation {
@@ -530,8 +540,13 @@ impl Renderer {
             storm: Vec4::new(scene.rain, scene.snow, scene.flash, count as f32),
             frame_index: [self.frame, self.settled, 0, 0],
             jitter: Vec4::new(jit.x * 0.5, -jit.y * 0.5, 0.0, 0.0),
+            wash: Vec4::from_array(scene.wash),
         };
         self.gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&data));
+
+        // Hands live in view space with a fixed lens, so zooming never warps them.
+        let hand = HandData { proj: Mat4::from_translation(jit) * perspective(62f32.to_radians(), w as f32 / h as f32, 0.05), to_world: look.inverse() };
+        self.actors.upload(&self.gpu, stage, &hand);
 
         let set = ViewSet { cam_block, cam_frac, main: Frustum::new(&steady), shadows: &redraw };
         let lists = self.terrain.prepare(&self.gpu, stream, &set);
@@ -585,6 +600,9 @@ impl Renderer {
             // Distant canopies cast as solid shapes.
             p.set_pipeline(if c < 2 { &self.shadow_cut } else { &self.shadow_pipe });
             quads(&mut p, lists.shadow_cut[c]);
+            if c < 2 {
+                self.actors.draw_shadow(&mut p);
+            }
         }
         let color = |view, load| {
             Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })
@@ -609,6 +627,7 @@ impl Renderer {
             quads(&mut p, lists.opaque);
             p.set_pipeline(&self.cutout);
             quads(&mut p, lists.cutout);
+            self.actors.draw(&mut p);
             p.set_pipeline(&self.sky_pipe);
             p.draw(0..3, 0..1);
         }

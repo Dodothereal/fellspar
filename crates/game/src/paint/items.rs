@@ -579,7 +579,7 @@ pub fn paint_skin(s: Skin) -> Art {
         Skin::Smoke => Art::fill(0.4, |u, v| {
             let n = fbm(u, v, 4, 5, 504);
             let holes = step(-0.20, -0.02, n + (v - 0.55) * -0.35);
-            Px::new(blend(hex(0x15121F), hex(0x4B3F70), 0.5 + n * 0.9), n).alpha(holes).gloss(0.1).glow(step(0.30, 0.55, n) * 0.35)
+            Px::new(blend(hex(0x7E93AE), hex(0xE6F0F6), 0.5 + n * 0.9), n).alpha(holes).gloss(0.1).glow(0.10 + step(0.25, 0.55, n) * 0.25)
         }),
         Skin::Chitin => Art::fill(0.9, |u, v| {
             let y = v * 5.0;

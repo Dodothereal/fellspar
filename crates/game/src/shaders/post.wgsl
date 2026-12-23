@@ -73,17 +73,19 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     let h = F.inv_view_proj * vec4<f32>(ndc, max(near, 1e-7), 1.0);
     let q = F.reproject * vec4<f32>(h.xyz / h.w, 1.0);
     let puv = q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5 + F.jitter.xy;
+    // The hand moves with the eye, so its history is where it already is.
+    let here = select(puv, i.uv, near > 0.9);
     let c = squash(cur);
-    if F.frame_index.y == 0u || q.w <= 0.0 || any(puv < vec2<f32>(0.0)) || any(puv > vec2<f32>(1.0)) {
+    if F.frame_index.y == 0u || q.w <= 0.0 || any(here < vec2<f32>(0.0)) || any(here > vec2<f32>(1.0)) {
         return vec4<f32>(cur, 1.0);
     }
-    var old = ycocg(squash(history(puv)));
+    var old = ycocg(squash(history(here)));
     let ext = dev * 1.35 + 0.0015;
     // Pull stale history toward the current neighbourhood instead of clamping hard.
     let off = old - m1;
     let k = max(max(abs(off.x) / ext.x, abs(off.y) / ext.y), max(abs(off.z) / ext.z, 1.0));
     old = m1 + off / k;
-    let speed = length((puv - i.uv) * F.viewport.xy);
+    let speed = length((here - i.uv) * F.viewport.xy);
     let a = mix(0.07, 0.22, clamp(speed * 0.08, 0.0, 1.0));
     return vec4<f32>(unsquash(mix(rgb(old), c, a)), 1.0);
 }
@@ -151,6 +153,9 @@ fn fs_final(i: POut) -> @location(0) vec4<f32> {
     c *= F.weather.w;
     let v = i.uv - 0.5;
     c *= 1.0 - dot(v, v) * 0.34;
+    // Wash gathers at the edges of sight first.
+    let ring = smoothstep(0.05, 0.75, length(v) * 1.2);
+    c = mix(c, F.wash.rgb, F.wash.w * mix(ring, 1.0, smoothstep(0.6, 1.0, F.wash.w)));
     c = film(max(c, vec3<f32>(0.0)));
     // A touch of dither hides banding in the evening sky.
     c += (dither(i.pos.xy) - 0.5) / 255.0;
