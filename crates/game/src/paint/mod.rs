@@ -2,6 +2,7 @@
 
 pub mod brush;
 mod craft;
+pub mod items;
 mod nature;
 
 use brush::*;
@@ -116,14 +117,42 @@ pub fn bake(art: &Art) -> Layer {
     Layer { color, surface }
 }
 
-/// Paint every block texture, in layer order.
+/// Texture layer of an item's icon.
+pub fn item_layer(id: u16) -> u32 {
+    Tex::COUNT as u32 + (id - fellspar_core::item::FIRST_ITEM) as u32
+}
+/// Texture layer of a creature surface.
+pub fn skin_layer(s: items::Skin) -> u32 {
+    (Tex::COUNT + items::count()) as u32 + s as u32
+}
+
+/// Everything there is to paint: blocks, then items, then skins.
+fn easel(i: usize) -> Art {
+    if i < Tex::COUNT {
+        paint(Tex::ALL[i])
+    } else if i < Tex::COUNT + items::count() {
+        items::paint((i - Tex::COUNT) as u16 + fellspar_core::item::FIRST_ITEM)
+    } else {
+        items::paint_skin(items::Skin::ALL[i - Tex::COUNT - items::count()])
+    }
+}
+
+pub fn layer_count() -> usize {
+    Tex::COUNT + items::count() + items::Skin::ALL.len()
+}
+
+pub fn materials() -> Vec<Material> {
+    (0..layer_count()).map(|i| if i < Tex::COUNT { material(Tex::ALL[i]) } else { Material { scale: 1.0, sway: 0.0, sheer: 0.0, vary: 0.0 } }).collect()
+}
+
+/// Paint every texture, in layer order.
 pub fn paint_all() -> Vec<Layer> {
-    Tex::ALL.par_iter().map(|&t| bake(&paint(t))).collect()
+    (0..layer_count()).into_par_iter().map(|i| bake(&easel(i))).collect()
 }
 
 /// A labelled grid of every texture for eyeballing. Returns width, height, RGBA.
-pub fn contact_sheet(cols: usize) -> (u32, u32, Vec<u8>) {
-    let art: Vec<Art> = Tex::ALL.par_iter().map(|&t| paint(t)).collect();
+pub fn contact_sheet(cols: usize, from: usize) -> (u32, u32, Vec<u8>) {
+    let art: Vec<Art> = (from..layer_count()).into_par_iter().map(easel).collect();
     let cell = SIZE + 6;
     let rows = art.len().div_ceil(cols);
     let (w, h) = (cols * cell, rows * cell);

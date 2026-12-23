@@ -346,7 +346,7 @@ impl Renderer {
 
         // Textures.
         let (albedo, surface) = upload_materials(&gpu);
-        let mats: Vec<paint::Material> = Tex::ALL.iter().map(|&t| paint::material(t)).collect();
+        let mats = paint::materials();
         let materials = gpu.buffer("materials", (mats.len() * 16) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
         gpu.queue.write_buffer(&materials, 0, bytemuck::cast_slice(&mats));
         let tex_smp = dev.create_sampler(&wgpu::SamplerDescriptor {

@@ -67,7 +67,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("sheet") => {
-            let (w, h, px) = paint::contact_sheet(16);
+            let (w, h, px) = paint::contact_sheet(opt(&args, "--cols", 16), opt(&args, "--from", 0));
             save_png(&args[2], w, h, &px);
         }
         Some("shot") => shot(&args),
