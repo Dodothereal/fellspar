@@ -312,6 +312,26 @@ pub fn run(out: Option<PathBuf>) -> usize {
     t.click(s.x * 0.5, s.y * 0.42 + 149.0);
     t.check("waking returns to play", t.game.screen == Screen::Play && t.game.session.sim.player.health > 19.0);
 
+    // A landmark must still stand when seen from far away.
+    t.game.command("mode shape");
+    for h in 1..70 {
+        for (dx, dz) in (-3..=3).flat_map(|x| (-3..=3).map(move |z| (x, z))) {
+            t.game.session.sim.world.set(cx + dx, y + h, cz + dz, id::MARBLE_TILE);
+        }
+    }
+    t.frames(3);
+    let away = me + DVec3::new(-620.0, 70.0, 0.0);
+    t.game.command(&format!("go {} {} {}", away.x, away.y, away.z));
+    t.game.session.sim.player.flying = true;
+    t.aim(DVec3::new(me.x, y as f64 + 50.0, me.z));
+    t.until(4000, |g| g.session.stream.settled());
+    t.frames(40);
+    let gone = !t.game.session.sim.world.ready(cx, cz);
+    t.check("walking away unloads the detail", gone);
+    t.shot("14-landmark");
+    t.game.command(&format!("go {} {} {}", me.x, me.y + 72.0, me.z));
+    t.until(4000, |g| g.session.stream.settled());
+
     // Save, leave, come back.
     let mark = [cx + 1, y + 1, cz + 3];
     let door = fellspar_core::block::with_meta(id::STARSTEEL_PLATE, 0);

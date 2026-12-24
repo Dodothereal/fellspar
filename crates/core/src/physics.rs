@@ -285,7 +285,7 @@ pub(crate) mod tests {
                     shade: None,
                 };
                 let light = std::array::from_fn(|s| if below(s) { dark.clone() } else { bright.clone() });
-                w.columns.insert(pos, Loaded { col: Arc::new(col), light: Some(Arc::new(light)), rev: 0, edited: 0, unsaved: false });
+                w.columns.insert(pos, Loaded { col: Arc::new(col), light: Some(Arc::new(light)), rev: 0, edited: 0, unsaved: false, shown: 0 });
             }
         }
         w

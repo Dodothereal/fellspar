@@ -42,7 +42,7 @@ fn main() {
     }
     for l in 1..=7u32 {
         let (mut q, mut tm) = (0, 0u128);
-        for i in 0..60 { let f = generate_far(&g, l, i % 8 - 4, i / 8 - 4); let t = Instant::now(); q += mesh_far(&f).iter().map(|m| m.1.quads.len()).sum::<usize>(); tm += t.elapsed().as_micros(); }
+        for i in 0..60 { let f = generate_far(&g, l, i % 8 - 4, i / 8 - 4, None); let t = Instant::now(); q += mesh_far(&f).iter().map(|m| m.1.quads.len()).sum::<usize>(); tm += t.elapsed().as_micros(); }
         println!("far {l}: {} quads/col, mesh {} us", q / 60, tm / 60);
     }
 }

@@ -113,7 +113,7 @@ fn land(r: &mut Report, runs: usize) {
     r.add("mesh one 32x32x32 section, one thread", t / sections as f64 * 1e6, "us");
     r.add("mesh, one thread", quads as f64 / t / 1e6, "million quads/s");
     let far: Vec<(u32, i32, i32)> = (0..210i32).map(|i| (1 + (i % 7) as u32, (i / 7) % 6 - 3, i / 42 - 2)).collect();
-    let t = median(runs, || secs(|| far.iter().for_each(|&(l, x, z)| drop(std::hint::black_box(mesh_far(&generate_far(&g, l, x, z)))))) / far.len() as f64);
+    let t = median(runs, || secs(|| far.iter().for_each(|&(l, x, z)| drop(std::hint::black_box(mesh_far(&generate_far(&g, l, x, z, None)))))) / far.len() as f64);
     r.add("generate and mesh one distant column, one thread", t * 1e6, "us");
 }
 
@@ -139,7 +139,7 @@ fn field(size: i32) -> World {
                 shade: None,
             };
             let light = std::array::from_fn(|s| if below(s) { dark.clone() } else { bright.clone() });
-            w.columns.insert(pos, Loaded { col: Arc::new(col), light: Some(Arc::new(light)), rev: 0, edited: 0, unsaved: false });
+            w.columns.insert(pos, Loaded { col: Arc::new(col), light: Some(Arc::new(light)), rev: 0, edited: 0, unsaved: false, shown: 0 });
         }
     }
     w

@@ -16,7 +16,10 @@ use fellspar_core::sim::{DT, Event, Sim};
 use fellspar_core::stream::{EditSource, StreamConfig, Streamer};
 use fellspar_core::tex::Tex;
 use fellspar_core::world::World;
+use fellspar_core::chunk::ColPos;
 use fellspar_core::worldgen::Generator;
+use fellspar_core::worldgen::column::generate;
+use fellspar_core::worldgen::far::Skyline;
 use fellspar_core::worldgen::surface::{Biome, surface};
 use glam::{DVec3, Mat4, Quat, Vec2, Vec3, Vec4, vec2, vec3};
 use std::io;
@@ -58,6 +61,8 @@ pub struct Session {
     /// Seconds since anything hostile was hunting nearby.
     calm: f32,
     pub chart_seen: rustc_hash::FxHashSet<(i32, i32)>,
+    /// Saved construction arriving from a background thread.
+    built: Option<std::sync::mpsc::Receiver<(ColPos, Skyline)>>,
 }
 
 /// A pleasant dry spot near the middle of the world.
@@ -120,6 +125,7 @@ impl Session {
             flash: 0.0,
             calm: 30.0,
             chart_seen: Default::default(),
+            built: None,
         }
     }
 
@@ -142,7 +148,28 @@ impl Session {
     pub fn open(dir: &Path, h: Header, set: &Settings) -> io::Result<Session> {
         let vault = Arc::new(Vault::open(dir)?);
         let (name, seed) = (h.name.clone(), h.seed);
-        Ok(Session::assemble(Vault::restore(h), Some(vault), name, seed, set, false))
+        let mut s = Session::assemble(Vault::restore(h), Some(vault.clone()), name, seed, set, false);
+        // Rebuild the outlines of everything built here, nearest first, so it
+        // appears on the horizon.
+        let (send, recv) = std::sync::mpsc::channel();
+        let g = s.sim.world.generator.clone();
+        let at = ColPos::of_block(s.sim.player.pos.x as i32, s.sim.player.pos.z as i32);
+        std::thread::spawn(move || {
+            let mut list = vault.edited_columns();
+            list.sort_by_key(|p| ((p.x - at.x) as i64).pow(2) + ((p.z - at.z) as i64).pow(2));
+            for p in list {
+                let mut c = generate(&g, p);
+                vault.apply(&mut c);
+                if let Some(k) = Skyline::of(&g, &c) {
+                    // The world was closed: stop quietly.
+                    if send.send((p, k)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        s.built = Some(recv);
+        Ok(s)
     }
 
     /// Scenery behind the title screen.
@@ -177,6 +204,12 @@ impl Session {
 
     /// Stream land around a point.
     pub fn stream_at(&mut self, p: DVec3) {
+        if let Some(r) = &self.built {
+            // A few per frame; each may redraw a piece of the distance.
+            for (p, k) in r.try_iter().take(16).collect::<Vec<_>>() {
+                self.stream.show_changes(p, k);
+            }
+        }
         self.stream.update(&mut self.sim.world, p.x, p.z);
         for (_, l) in std::mem::take(&mut self.stream.unloaded) {
             if let (Some(v), true) = (&self.vault, l.unsaved) {

@@ -5,7 +5,8 @@
 use super::flora::{self, Canvas, Tree};
 use super::surface::{Biome, surface};
 use super::{Generator, blotch, cliff_at, skin};
-use crate::block::id;
+use crate::block::{F_LEAVES, id, id_of, reg};
+use crate::recipe::LOGS;
 use crate::chunk::*;
 use crate::noise::mix;
 
@@ -16,6 +17,52 @@ pub const FW: usize = CS + 2;
 const FW2: usize = FW * FW;
 /// How far border walls reach below the surface, hiding cracks between levels.
 const SKIRT: i32 = 3;
+
+/// Where a player has changed the lie of the land in one column: the new top
+/// block and its height, or [`UNCHANGED`].
+pub struct Skyline {
+    pub top: [i16; CS2],
+    pub block: [u8; CS2],
+}
+pub const UNCHANGED: i16 = i16::MIN;
+
+/// Player-made changes that distant land should show.
+pub type Overlay = std::sync::RwLock<rustc_hash::FxHashMap<ColPos, std::sync::Arc<Skyline>>>;
+
+impl Skyline {
+    /// Compare a column with the natural ground. `None` when nothing shows.
+    pub fn of(g: &Generator, c: &Column) -> Option<Skyline> {
+        let s = surface(g.seed, (c.pos.x * 32) as f64 + 0.5, (c.pos.z * 32) as f64 + 0.5, 1.0, CS + 1);
+        let r = reg();
+        let mut out = Skyline { top: [UNCHANGED; CS2], block: [0; CS2] };
+        let mut any = false;
+        for z in 0..CS {
+            for x in 0..CS {
+                let i = z * CS + x;
+                let ground = s.h[s.at(x, z)].floor() as i32;
+                let mut y = c.sky[i] as i32 - 1;
+                // Look through foliage and trunks to what stands beneath.
+                let top = loop {
+                    if y <= Y_MIN {
+                        break None;
+                    }
+                    let b = c.get(x, y, z);
+                    let i = id_of(b);
+                    if r.solid(b) && r.flags(b) & F_LEAVES == 0 && !LOGS.contains(&i) {
+                        break Some((y + 1, i));
+                    }
+                    y -= 1;
+                };
+                if let Some((t, b)) = top.filter(|t| t.0 != ground && t.0 > SEA) {
+                    out.top[i] = t as i16;
+                    out.block[i] = b as u8;
+                    any = true;
+                }
+            }
+        }
+        any.then_some(out)
+    }
+}
 
 /// A padded stack of coarse voxels ready for meshing.
 pub struct FarColumn {
@@ -72,7 +119,7 @@ fn coarse_height(h: f32, step: f32) -> i32 {
 }
 
 /// Generate one far column at detail `level`; `cx`, `cz` are in columns of that level.
-pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32) -> FarColumn {
+pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overlay>) -> FarColumn {
     let step = 1i32 << level;
     let fstep = step as f32;
     // Extra samples so trees rooted outside still reach in.
@@ -85,7 +132,31 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32) -> FarColumn {
     let half = step as f64 * 0.5;
     let wx = |i: i32| (cx as i64 * 32 + i as i64) as f64 * step as f64 + half;
     let wz = |i: i32| (cz as i64 * 32 + i as i64) as f64 * step as f64 + half;
-    let s = surface(g.seed, wx(-(pad as i32)), wz(-(pad as i32)), step as f64, n);
+    let mut s = surface(g.seed, wx(-(pad as i32)), wz(-(pad as i32)), step as f64, n);
+    // Built blocks by sample: natural height below and the block to show.
+    let mut built: Vec<(i32, u8)> = Vec::new();
+    if let Some(o) = changes {
+        let o = o.read().unwrap();
+        if !o.is_empty() {
+            let mut last: (ColPos, Option<&std::sync::Arc<Skyline>>) = (ColPos::new(i32::MIN, 0), None);
+            for i in 0..n * n {
+                let (x, z) = ((s.x0 + (i % n) as f64 * s.step).floor() as i32, (s.z0 + (i / n) as f64 * s.step).floor() as i32);
+                let p = ColPos::of_block(x, z);
+                if last.0 != p {
+                    last = (p, o.get(&p));
+                }
+                let Some(k) = last.1 else { continue };
+                let j = ((z & 31) << 5 | (x & 31)) as usize;
+                if k.top[j] != UNCHANGED {
+                    if built.is_empty() {
+                        built = vec![(0, 0); n * n];
+                    }
+                    built[i] = (coarse_height(s.h[i], fstep), k.block[j]);
+                    s.h[i] = k.top[j] as f32;
+                }
+            }
+        }
+    }
     let at = |x: i32, z: i32| s.at((x + pad as i32) as usize, (z + pad as i32) as usize);
 
     // Heights for the padded footprint, with the outer ring lowered into a skirt.
@@ -171,6 +242,10 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32) -> FarColumn {
                     cover = 0;
                 }
             }
+            let made = built.get(k).copied().filter(|b| b.1 != 0);
+            if made.is_some() {
+                cover = 0;
+            }
             let mut put = |y: i32, b: u16| {
                 let l = y - y0;
                 if l >= 0 && (l as usize) < ny {
@@ -200,6 +275,12 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32) -> FarColumn {
             for y in t.max(lo)..SEA {
                 put(y, id::WATER);
             }
+            if let Some((ground, b)) = made {
+                // Walls show what they are made of, down to the old ground.
+                for y in ground.min(t - 1)..t {
+                    put(y, b as u16);
+                }
+            }
             if t < SEA && s.heat[k] < -0.215 {
                 put(SEA - 1, id::ICE);
             }
@@ -216,6 +297,9 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32) -> FarColumn {
     if trees {
         let mut c = FarCanvas { blocks: &mut blocks, level, ox: cx * 32 - 1, oy: y0, oz: cz * 32 - 1, ny: ny as i32 };
         flora::origins(g.seed, &s, |x, z, i, t, h| {
+            if built.get(i).is_some_and(|b| b.1 != 0) {
+                return;
+            }
             if s.has_isles && s.isle_top[i] > s.isle_bottom[i] && h & 1 == 0 {
                 let t = if h & 2 == 0 { Tree::Lantern } else { Tree::Dusk };
                 flora::grow(&mut c, t, x, s.isle_top[i].floor() as i32, z, h);
@@ -238,10 +322,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn towers_show_from_afar_and_untouched_land_does_not_change() {
+        let g = Generator::new(5);
+        let pos = ColPos::new(9, -10);
+        let mut c = crate::worldgen::column::generate(&g, pos);
+        let top = c.sky.iter().copied().max().unwrap() as i32 + 30;
+        for y in 0..top {
+            for z in 8..24 {
+                for x in 8..24 {
+                    let s = section_of(y).unwrap();
+                    std::sync::Arc::make_mut(&mut c.blocks[s]).set(vi(x, (y & 31) as usize, z), id::MARBLE_TILE);
+                }
+            }
+        }
+        for z in 0..CS {
+            for x in 0..CS {
+                let h = c.scan_sky(x, z);
+                std::sync::Arc::make_mut(&mut c.sky)[z * CS + x] = h;
+            }
+        }
+        let o = Overlay::default();
+        o.write().unwrap().insert(pos, std::sync::Arc::new(Skyline::of(&g, &c).expect("the tower")));
+        for level in 1..=3 {
+            let at = |v: i32| v >> level;
+            let count = |f: &FarColumn| f.blocks.iter().filter(|&&b| b == id::MARBLE_TILE as u8).count();
+            let with = generate_far(&g, level, at(pos.x), at(pos.z), Some(&o));
+            assert!(count(&with) > 20 >> level, "level {level} shows {}", count(&with));
+            // Somewhere else, the overlay makes no difference at all.
+            let (a, b) = (generate_far(&g, level, 40, 40, Some(&o)), generate_far(&g, level, 40, 40, None));
+            assert_eq!(a.blocks, b.blocks);
+        }
+    }
+
+    #[test]
     fn covers_the_surface_at_every_level() {
         let g = Generator::new(5);
         for level in 1..=MAX_LEVEL {
-            let f = generate_far(&g, level, 2, -3);
+            let f = generate_far(&g, level, 2, -3, None);
             let layers = f.sections * CS + 2;
             assert_eq!(f.blocks.len(), layers * FW2);
             // Bottom layer solid, top layer empty, for every (x, z).

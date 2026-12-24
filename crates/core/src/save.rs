@@ -206,6 +206,18 @@ impl Vault {
         mask
     }
 
+    /// Every column with saved edits, read from disk.
+    pub fn edited_columns(&self) -> Vec<ColPos> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(self.dir.join("land")).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(r) = name.strip_suffix(".fsr").and_then(|n| n.split_once('_')).and_then(|(x, z)| Some((x.parse().ok()?, z.parse().ok()?))) else { continue };
+            let mut m = self.regions.lock().unwrap();
+            out.extend(m.entry(r).or_insert_with(|| self.read_region(r)).keys().map(|&(x, z)| ColPos::new(x, z)));
+        }
+        out
+    }
+
     /// Remember a column's edits. They reach the disk on the next [`flush`](Self::flush).
     pub fn store(&self, col: &Column, edited: u32) {
         let packed = Packed((0..SY).filter(|s| edited >> s & 1 != 0).map(|s| (s as u8, pack(&col.blocks[s]))).collect());
@@ -461,7 +473,7 @@ mod tests {
         section.set(vi(4, 5, 6), id::LANTERN_ROSE);
         section.set(vi(9, 5, 6), with_meta(id::DOOR, 5));
         col.blocks[8] = Arc::new(section);
-        sim.world.columns.insert(pos, crate::world::Loaded { col: Arc::new(col.clone()), light: None, rev: 1, edited: 1 << 8, unsaved: true });
+        sim.world.columns.insert(pos, crate::world::Loaded { col: Arc::new(col.clone()), light: None, rev: 1, edited: 1 << 8, unsaved: true, shown: 0 });
         sim.player.pack.add(Stack { id: it::IRON_PICK, n: 1, wear: 33 });
         sim.machines.insert((1, 2, 3), Machine::Coffer({ let mut i = crate::inventory::Inventory::with_size(30); i.add(Stack::new(it::FELLSPAR, 7)); i }));
         v.save("Test", 77, &mut sim).unwrap();

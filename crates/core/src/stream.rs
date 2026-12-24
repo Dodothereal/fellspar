@@ -11,7 +11,7 @@ use crate::light::light_column;
 use crate::mesh::{Links, Patch, SectionMesh, Volume, mesh, mesh_far};
 use crate::world::{LightStack, Loaded, World};
 use crate::worldgen::column::generate;
-use crate::worldgen::far::{MAX_LEVEL, generate_far};
+use crate::worldgen::far::{MAX_LEVEL, Overlay, Skyline, generate_far};
 use crate::worldgen::Generator;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
@@ -102,6 +102,8 @@ struct Shared {
     stop: AtomicBool,
     generator: Arc<Generator>,
     edits: EditSource,
+    /// What players have built, for land shown from afar.
+    overlay: Overlay,
     counters: Counters,
 }
 
@@ -183,6 +185,7 @@ impl Streamer {
             stop: AtomicBool::new(false),
             generator,
             edits,
+            overlay: Overlay::default(),
             counters: Counters::default(),
         });
         let threads = (0..config.workers)
@@ -267,8 +270,37 @@ impl Streamer {
         (d / (1 << n.level) as f64 * 16.0) as i64
     }
 
+    /// Show a changed column in distant land, redoing whatever already covers it.
+    pub fn show_changes(&mut self, p: ColPos, s: Skyline) {
+        self.shared.overlay.write().unwrap().insert(p, Arc::new(s));
+        let mut jobs = Vec::new();
+        for level in 1..=MAX_LEVEL as u8 {
+            let n = Node { level, x: p.x >> level, z: p.z >> level };
+            if self.ready.contains(&n) && self.wanted.contains(&n) && self.meshing.insert(n) {
+                jobs.push((n, Job::Far(n)));
+            }
+        }
+        self.submit(jobs);
+    }
+
     /// Recompute wanted leaves around the focus and request missing work.
     fn plan(&mut self, world: &mut World) {
+        // Note what was built before any distant view of it is made.
+        for l in world.columns.values_mut() {
+            if l.edited != 0 && l.shown != l.rev {
+                l.shown = l.rev;
+                let line = Skyline::of(&self.shared.generator, &l.col);
+                let mut o = self.shared.overlay.write().unwrap();
+                match line {
+                    Some(s) => {
+                        o.insert(l.col.pos, Arc::new(s));
+                    }
+                    None => {
+                        o.remove(&l.col.pos);
+                    }
+                }
+            }
+        }
         let (px, pz) = self.focus;
         self.wanted.clear();
         self.interior.clear();
@@ -459,7 +491,7 @@ impl Streamer {
                 Done::Generate(col, edited) => {
                     let p = col.pos;
                     self.stage.insert(p, Stage::Generated);
-                    world.columns.insert(p, Loaded { col: Arc::new(col), light: None, rev: 0, edited, unsaved: false });
+                    world.columns.insert(p, Loaded { col: Arc::new(col), light: None, rev: 0, edited, unsaved: false, shown: u32::MAX });
                     for i in 0..9 {
                         self.try_light(world, p.offset(i % 3 - 1, i / 3 - 1));
                     }
@@ -679,7 +711,7 @@ fn worker(s: &Shared) {
                 Done::Mesh(p, out, links, rev)
             }
             Job::Far(n) => {
-                let f = generate_far(&s.generator, n.level as u32, n.x, n.z);
+                let f = generate_far(&s.generator, n.level as u32, n.x, n.z, Some(&s.overlay));
                 let m = mesh_far(&f);
                 c.far.fetch_add(1, Ordering::Relaxed);
                 Done::Far(n, m, f.wall)

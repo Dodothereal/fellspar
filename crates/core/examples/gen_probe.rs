@@ -23,7 +23,7 @@ fn main() {
     println!("column: {:.0} us single thread, {} KB each", t.elapsed().as_micros() as f64 / n as f64, bytes / n as usize / 1024);
     for l in 1..=7 {
         let t = Instant::now();
-        for i in 0..100 { std::hint::black_box(generate_far(&g, l, i, 3)); }
+        for i in 0..100 { std::hint::black_box(generate_far(&g, l, i, 3, None)); }
         println!("far level {l}: {:.0} us", t.elapsed().as_micros() as f64 / 100.0);
     }
     let _ = block::reg();

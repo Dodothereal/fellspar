@@ -20,6 +20,8 @@ pub struct Loaded {
     pub edited: u32,
     /// Edited since it was last written to disk.
     pub unsaved: bool,
+    /// Revision that distant views last took into account.
+    pub shown: u32,
 }
 
 pub struct World {
@@ -245,7 +247,7 @@ mod tests {
         for z in -2..=2 {
             for x in -2..=2 {
                 let p = ColPos::new(x, z);
-                w.columns.insert(p, Loaded { col: Arc::new(generate(&w.generator, p)), light: None, rev: 0, edited: 0, unsaved: false });
+                w.columns.insert(p, Loaded { col: Arc::new(generate(&w.generator, p)), light: None, rev: 0, edited: 0, unsaved: false, shown: 0 });
             }
         }
         for z in -1..=1 {
