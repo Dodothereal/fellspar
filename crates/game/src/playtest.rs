@@ -324,11 +324,31 @@ pub fn run(out: Option<PathBuf>) -> usize {
     t.game.command(&format!("go {} {} {}", away.x, away.y, away.z));
     t.game.session.sim.player.flying = true;
     t.aim(DVec3::new(me.x, y as f64 + 50.0, me.z));
+    t.game.command("time noon");
+    t.game.settings.fov = 50.0;
     t.until(4000, |g| g.session.stream.settled());
-    t.frames(40);
+    t.frames(60);
     let gone = !t.game.session.sim.world.ready(cx, cz);
     t.check("walking away unloads the detail", gone);
     t.shot("14-landmark");
+    // Row by row, the tower must differ from what is on both sides of it. An
+    // average would not do: bright trees and dark hills cancel out.
+    let px = read_pixels(&t.game.renderer.gpu, &t.target);
+    let (w, h) = (t.size.0 as i32, t.size.1 as i32);
+    let at = |x: i32, y: i32| {
+        let i = ((y * w + x) * 4) as usize;
+        [px[i] as i32, px[i + 1] as i32, px[i + 2] as i32]
+    };
+    let differ = |a: [i32; 3], b: [i32; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).sum::<i32>() > 36;
+    let eye = t.game.session.sim.player.eye();
+    let far = eye.distance(DVec3::new(me.x, eye.y, me.z));
+    let blocks = h as f64 * 0.5 / 25f64.to_radians().tan() / far;
+    let side = (7.0 * blocks) as i32;
+    let rows: Vec<i32> = (-(12.0 * blocks) as i32..(30.0 * blocks) as i32).filter(|d| d.abs() > 14).map(|d| h / 2 + d).collect();
+    let clear = rows.iter().filter(|&&y| differ(at(w / 2 + 1, y), at(w / 2 - side, y)) && differ(at(w / 2 + 1, y), at(w / 2 + side, y))).count();
+    println!("     tower stands out in {clear} of {} rows, {far:.0} blocks away", rows.len());
+    t.check("a tower still stands out from far away", clear * 10 > rows.len() * 7);
+    t.game.settings.fov = 74.0;
     t.game.command(&format!("go {} {} {}", me.x, me.y + 72.0, me.z));
     t.until(4000, |g| g.session.stream.settled());
 
