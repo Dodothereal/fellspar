@@ -65,6 +65,9 @@ pub fn run(json: Option<&str>, quick: bool, only: &str) {
     if only.is_empty() || only == "frames" {
         frames(&mut r, quick);
     }
+    if only.is_empty() || only == "same" {
+        like_for_like(&mut r);
+    }
     if let Some(p) = json {
         let rows: Vec<_> = r.0.iter().map(|(n, v, u)| serde_json::json!({ "name": n, "value": v, "unit": u })).collect();
         std::fs::write(p, serde_json::to_vec_pretty(&rows).unwrap()).expect("write results");
@@ -278,6 +281,34 @@ fn frames(r: &mut Report, quick: bool) {
             r.add("land on the GPU", used as f64 / 1048576.0, "MB");
             r.add("land in main memory", st.world.heap_bytes() as f64 / 1048576.0, "MB");
         }
+    }
+}
+
+/// The same view distance as published figures for other games: 256 blocks,
+/// all of it at full detail.
+fn like_for_like(r: &mut Report) {
+    println!("\nThe same frames with the view cut to 256 blocks, all at full detail");
+    let plain = Quality { shadow_size: 0, taa: false, bloom: false, ..Quality::default() };
+    for (mode, q) in [("256 blocks, full quality", Quality::default()), ("256 blocks, light quality", plain)] {
+        let mut st = Studio::new(2026, 1920, 1080, StreamConfig { detail: 8.0, horizon: 256.0, ..Default::default() }, q);
+        let mut rates = Vec::new();
+        for (eye, yaw, pitch) in [(DVec3::new(-50.0, 24.0, -20.0), 0.6f32, -0.10f32), (DVec3::new(1152.5, 42.0, -1535.5), 0.7, -0.05), (DVec3::new(1280.5, 300.0, -511.5), 1.0, -0.22)] {
+            let mut s = Scene { eye, yaw, pitch, clock: 5.0, days: 0.40, horizon: 256.0, ..Default::default() };
+            st.settle(&s);
+            for _ in 0..80 {
+                st.frame(&s);
+            }
+            st.wait();
+            let t = Instant::now();
+            for i in 0..600 {
+                s.yaw = yaw + i as f32 * 0.002;
+                st.frame(&s);
+            }
+            st.wait();
+            rates.push(600.0 / t.elapsed().as_secs_f64());
+        }
+        let hm = rates.len() as f64 / rates.iter().map(|v| 1.0 / v).sum::<f64>();
+        r.add(mode, hm, "frames/s");
     }
 }
 

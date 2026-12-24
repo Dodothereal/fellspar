@@ -43,7 +43,7 @@ Not in it: multiplayer, other dimensions, and settlements with people to trade w
 
 ## Speed
 
-On a base Apple M2 the default world loads from nothing in 0.38 s and runs at about 154 frames a second at 1080p with everything on. [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has all the figures, how they were taken, and where they do and do not reach a hundred times a published baseline.
+On a base Apple M2 the default world loads from nothing in 0.38 s and runs at about 154 frames a second at 1080p with everything on (382 with the view cut to 256 blocks and the extras off). [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has all the figures, how they were taken, and where they do and do not reach a hundred times a published baseline.
 
 ## Checking it
 

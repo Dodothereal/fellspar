@@ -473,6 +473,14 @@ impl Creature {
             },
         };
 
+        // Something standing at ease stays put: the ground under it only needs a
+        // look every few ticks, unless a neighbour leans on it.
+        let ease = self.mood == Mood::Idle && self.contact.floor && self.hurt <= 0.0 && self.vel.x * self.vel.x + self.vel.z * self.vel.z < 1e-3;
+        if ease && !t.flies && !t.swims && (s.tick + me as u64) % 4 != 0 && crowd.shove(self.pos, t.body.half, me) == DVec3::ZERO {
+            self.vel = DVec3::ZERO;
+            return;
+        }
+
         // Bodies.
         let wet = t.body.fluid(w, self.pos);
         self.in_fluid = wet.is_some();
@@ -558,8 +566,15 @@ impl Creature {
 
         let face = if self.mood == Mood::Hunt && dist < 8.0 { flat } else { self.vel.with_y(0.0) };
         if face.length_squared() > 0.04 {
-            let goal = (face.x).atan2(-face.z) as f32;
-            let d = (goal - self.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            let goal = angle(face.x as f32, -face.z as f32);
+            // The shorter way round, without a division.
+            let mut d = goal - self.yaw;
+            while d > std::f32::consts::PI {
+                d -= std::f32::consts::TAU;
+            }
+            while d < -std::f32::consts::PI {
+                d += std::f32::consts::TAU;
+            }
             self.yaw += d * (8.0 * s.dt as f32).min(1.0);
         }
         let grounded = self.contact.floor && self.vel.y <= 0.0;
@@ -571,10 +586,23 @@ impl Creature {
 
 /// Spatial hash of everyone's position, rebuilt every tick.
 pub struct Crowd {
+    /// Where each bucket starts in `spots`.
     cells: Vec<u32>,
-    order: Vec<u32>,
-    spots: Vec<(DVec3, f32, f32, bool)>,
+    /// Everyone, bucket by bucket, so neighbours are read in one sweep.
+    spots: Vec<Spot>,
 }
+
+#[derive(Clone, Copy, Default)]
+struct Spot {
+    x: f64,
+    z: f64,
+    y: f32,
+    half: f32,
+    tall: f32,
+    /// Index in the herd, with the top bit set for things that are not alive.
+    who: u32,
+}
+const LIFELESS: u32 = 1 << 31;
 
 const BUCKETS: usize = 1 << 14;
 
@@ -595,30 +623,26 @@ impl Crowd {
             cells[i + 1] += cells[i];
         }
         let mut fill = cells.clone();
-        let mut order = vec![0u32; all.len()];
+        let mut spots = vec![Spot::default(); all.len()];
         for (i, c) in all.iter().enumerate() {
             let b = cell(c.pos);
-            order[fill[b] as usize] = i as u32;
+            let t = &c.kind.traits().body;
+            let who = i as u32 | if c.kind.is_living() { 0 } else { LIFELESS };
+            spots[fill[b] as usize] = Spot { x: c.pos.x, z: c.pos.z, y: c.pos.y as f32, half: t.half as f32, tall: t.height as f32, who };
             fill[b] += 1;
         }
-        let spots = all
-            .iter()
-            .map(|c| {
-                let b = &c.kind.traits().body;
-                (c.pos, b.half as f32, b.height as f32, c.kind.is_living())
-            })
-            .collect();
-        Crowd { cells, order, spots }
+        Crowd { cells, spots }
     }
 
-    fn near(&self, p: DVec3, mut f: impl FnMut(usize)) {
+    #[inline]
+    fn near(&self, p: DVec3, mut f: impl FnMut(&Spot)) {
         let (cx, cz) = ((p.x * 0.5).floor() as i32, (p.z * 0.5).floor() as i32);
         for z in cz - 1..=cz + 1 {
             for x in cx - 1..=cx + 1 {
                 let b = bucket(x, z);
                 // Dense heaps only need a sample to spread out.
-                for &i in self.order[self.cells[b] as usize..self.cells[b + 1] as usize].iter().take(12) {
-                    f(i as usize);
+                for s in self.spots[self.cells[b] as usize..self.cells[b + 1] as usize].iter().take(12) {
+                    f(s);
                 }
             }
         }
@@ -626,18 +650,17 @@ impl Crowd {
 
     fn shove(&self, p: DVec3, half: f64, me: usize) -> DVec3 {
         let mut push = DVec3::ZERO;
-        self.near(p, |i| {
-            let (q, h, tall, living) = self.spots[i];
-            if i == me || !living || (q.y - p.y).abs() > tall as f64 {
+        let (y, half) = (p.y as f32, half as f32);
+        self.near(p, |s| {
+            let (dx, dz) = ((p.x - s.x) as f32, (p.z - s.z) as f32);
+            let gap = half + s.half;
+            let d2 = dx * dx + dz * dz;
+            if d2 >= gap * gap || s.who == me as u32 || s.who & LIFELESS != 0 || (s.y - y).abs() > s.tall {
                 return;
             }
-            let d = (p - q).with_y(0.0);
-            let gap = half + h as f64;
-            let l = d.length();
-            if l < gap {
-                let away = if l > 1e-4 { d / l } else { DVec3::new((me % 7) as f64 - 3.0, 0.0, (me % 5) as f64 - 2.0).normalize_or(DVec3::X) };
-                push += away * (gap - l) / gap * 4.0;
-            }
+            let l = d2.sqrt();
+            let away = if l > 1e-4 { DVec3::new((dx / l) as f64, 0.0, (dz / l) as f64) } else { DVec3::new((me % 7) as f64 - 3.0, 0.0, (me % 5) as f64 - 2.0).normalize_or(DVec3::X) };
+            push += away * ((gap - l) / gap * 4.0) as f64;
         });
         push
     }
@@ -645,17 +668,17 @@ impl Crowd {
     /// First living thing along a short move.
     fn hit(&self, p: DVec3, d: DVec3, me: usize) -> Option<usize> {
         let mut best: Option<(f64, usize)> = None;
-        self.near(p + d * 0.5, |i| {
-            let (q, h, tall, living) = self.spots[i];
-            if i == me || !living {
+        self.near(p + d * 0.5, |s| {
+            if s.who == me as u32 || s.who & LIFELESS != 0 {
                 return;
             }
+            let (wide, y, tall) = (s.half as f64 + 0.15, s.y as f64, s.tall as f64);
             for k in 0..4 {
                 let t = k as f64 / 3.0;
-                let s = p + d * t;
-                if (s.x - q.x).abs() < h as f64 + 0.15 && (s.z - q.z).abs() < h as f64 + 0.15 && s.y > q.y - 0.1 && s.y < q.y + tall as f64 + 0.1 {
+                let q = p + d * t;
+                if (q.x - s.x).abs() < wide && (q.z - s.z).abs() < wide && q.y > y - 0.1 && q.y < y + tall + 0.1 {
                     if best.is_none_or(|b| t < b.0) {
-                        best = Some((t, i));
+                        best = Some((t, s.who as usize));
                     }
                     break;
                 }
@@ -663,6 +686,19 @@ impl Crowd {
         });
         best.map(|b| b.1)
     }
+}
+
+/// Angle of a direction, accurate to a thousandth of a radian.
+#[inline]
+fn angle(y: f32, x: f32) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let (ax, ay) = (x.abs(), y.abs());
+    let t = ax.min(ay) / ax.max(ay).max(1e-20);
+    let s = t * t;
+    let a = ((-0.046_496_473 * s + 0.159_314_22) * s - 0.327_622_76) * s * t + t;
+    let a = if ay > ax { FRAC_PI_2 - a } else { a };
+    let a = if x < 0.0 { PI - a } else { a };
+    if y < 0.0 { -a } else { a }
 }
 
 /// Walking distances to the player over a square of ground. Computed once and
@@ -838,6 +874,41 @@ mod tests {
 
     fn scene<'a>(w: &'a World, player: DVec3, flow: &'a FlowField, tick: u64) -> Scene<'a> {
         Scene { world: w, player, prey: true, flow, night: true, dt: 0.05, tick }
+    }
+
+    #[test]
+    fn quick_angles_agree_with_exact_ones() {
+        for i in 0..4000 {
+            let a = (i as f32 / 4000.0 - 0.5) * 6.28;
+            let e = (angle(a.sin() * 3.0, a.cos() * 3.0) - a).abs();
+            assert!(e < 1.5e-3, "off by {e} at {a}");
+        }
+    }
+
+    #[test]
+    fn resting_creatures_still_fall_when_the_ground_goes() {
+        let mut w = stage(1);
+        let flow = FlowField::default();
+        let mut all = vec![Creature::new(Kind::Mossback, DVec3::new(8.5, 0.0, 8.5), 3)];
+        let go = |all: &mut Vec<Creature>, w: &World, from: u64| {
+            for t in from..from + 40 {
+                all[0].mood = Mood::Idle;
+                all[0].mull = 9.0;
+                let mut s = scene(w, DVec3::new(500.0, 0.0, 0.0), &flow, t);
+                s.prey = false;
+                step_all(all, &s);
+            }
+        };
+        go(&mut all, &w, 0);
+        assert!(all[0].pos.y.abs() < 1e-6 && all[0].contact.floor);
+        for x in 5..12 {
+            for z in 5..12 {
+                w.set(x, -1, z, id::AIR);
+                w.set(x, -2, z, id::AIR);
+            }
+        }
+        go(&mut all, &w, 40);
+        assert!((all[0].pos.y + 2.0).abs() < 1e-6, "hangs at {}", all[0].pos.y);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Moving boxes through the block world, and looking at it.
 
 use crate::block::{self, Model, Shape, State, id, id_of, meta_of, reg};
+use crate::chunk::{ColPos, Y_MAX};
 use crate::world::World;
 use glam::DVec3;
 
@@ -62,11 +63,33 @@ pub fn joins(w: &World, x: i32, y: i32, z: i32, s: State) -> u8 {
 fn gather(w: &World, lo: DVec3, hi: DVec3, out: &mut Vec<(DVec3, DVec3)>) {
     out.clear();
     let (a, b) = (lo.floor().as_ivec3(), hi.floor().as_ivec3());
-    // Rails are taller than their cell, so look one block lower.
-    for y in a.y - 1..=b.y {
-        for z in a.z..=b.z {
-            for x in a.x..=b.x {
-                solid_boxes(w, x, y, z, |l, h| out.push((l, h)));
+    let r = reg();
+    let mut at = ColPos::new(i32::MIN, 0);
+    let mut col = None;
+    for z in a.z..=b.z {
+        for x in a.x..=b.x {
+            // Neighbouring blocks nearly always share a column.
+            let p = ColPos::of_block(x, z);
+            if p != at {
+                at = p;
+                col = w.columns.get(&p);
+            }
+            // Rails are taller than their cell, so look one block lower.
+            for y in a.y - 1..=b.y {
+                let s = match col {
+                    Some(c) if y < Y_MAX => c.col.get((x & 31) as usize, y, (z & 31) as usize),
+                    _ => w.get(x, y, z),
+                };
+                let f = r.flags(s);
+                if f & block::F_SOLID == 0 {
+                    continue;
+                }
+                if f & (block::F_OPAQUE | block::F_LEAVES | block::F_GLASS) != 0 {
+                    let l = DVec3::new(x as f64, y as f64, z as f64);
+                    out.push((l, l + 1.0));
+                } else {
+                    solid_boxes(w, x, y, z, |l, h| out.push((l, h)));
+                }
             }
         }
     }
@@ -143,7 +166,12 @@ impl Body {
     pub fn fluid(&self, w: &World, p: DVec3) -> Option<(u16, f64)> {
         let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
         let mut found = None;
+        let col = &w.column(x, z)?.col;
         for y in p.y.floor() as i32..=(p.y + self.height).floor() as i32 {
+            // Dry cells, the usual case, are settled without a second lookup.
+            if crate::mesh::fluid_in(col.get((x & 31) as usize, y, (z & 31) as usize)).is_none() {
+                continue;
+            }
             if let Some((f, top)) = fluid_top(w, x, y, z) {
                 if top > p.y {
                     found = Some((f, top - p.y));
