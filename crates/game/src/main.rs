@@ -116,6 +116,10 @@ fn main() {
             let (w, h, px) = paint::contact_sheet(opt(&args, "--cols", 16), opt(&args, "--from", 0));
             save_png(&args[2], w, h, &px);
         }
+        Some("icon") => {
+            let n = opt(&args, "--size", 1024usize);
+            save_png(&args[2], n as u32, n as u32, &paint::icon(n));
+        }
         Some("shot") => shot(&args),
         Some("parade") => parade(&args),
         Some("sounds") => audio::export(std::path::Path::new(&args[2])).expect("write sounds"),

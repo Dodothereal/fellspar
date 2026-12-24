@@ -26,7 +26,6 @@ pub struct Bag {
     pub pick: Option<usize>,
     pub scroll: f32,
     pub search: String,
-    pub only_ready: bool,
 }
 
 pub enum BagEvent {

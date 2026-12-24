@@ -74,7 +74,6 @@ pub mod ink {
     pub const TIDE: Ink = Ink::rgb(0x63DCCB);
     pub const EMBER: Ink = Ink::rgb(0xF0683C);
     pub const AMBER: Ink = Ink::rgb(0xF2BE4E);
-    pub const ROSE: Ink = Ink::rgb(0xE8607F);
     pub const BLACK: Ink = Ink::rgb(0x000000);
 }
 

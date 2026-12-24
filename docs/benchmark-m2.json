@@ -1,0 +1,182 @@
+[
+  {
+    "name": "generate one column, one thread",
+    "unit": "us",
+    "value": 929.7112578125
+  },
+  {
+    "name": "generate, all cores",
+    "unit": "columns/s",
+    "value": 5839.6630852005355
+  },
+  {
+    "name": "generate, all cores",
+    "unit": "16x16 chunks/s",
+    "value": 23358.652340802142
+  },
+  {
+    "name": "generate, all cores",
+    "unit": "billion blocks/s",
+    "value": 3.827081599517023
+  },
+  {
+    "name": "light one column, one thread",
+    "unit": "us",
+    "value": 472.45196527777773
+  },
+  {
+    "name": "mesh one 32x32x32 section, one thread",
+    "unit": "us",
+    "value": 103.81446078431372
+  },
+  {
+    "name": "mesh, one thread",
+    "unit": "million quads/s",
+    "value": 9.55370826378445
+  },
+  {
+    "name": "generate and mesh one distant column, one thread",
+    "unit": "us",
+    "value": 438.4242047619047
+  },
+  {
+    "name": "shared path field around the player",
+    "unit": "us",
+    "value": 259.541
+  },
+  {
+    "name": "one tick with 1000 creatures",
+    "unit": "ms",
+    "value": 0.13241699999999998
+  },
+  {
+    "name": "one tick with 10000 creatures",
+    "unit": "ms",
+    "value": 0.6665409999999999
+  },
+  {
+    "name": "one tick with 100000 creatures",
+    "unit": "ms",
+    "value": 10.577834
+  },
+  {
+    "name": "set one block and repair its light",
+    "unit": "us",
+    "value": 5.83864575
+  },
+  {
+    "name": "24 springs flooding, average tick",
+    "unit": "ms",
+    "value": 0.011856468750000005
+  },
+  {
+    "name": "24 springs flooding, worst tick",
+    "unit": "ms",
+    "value": 0.034332999999999995
+  },
+  {
+    "name": "1 km horizon",
+    "unit": "ms",
+    "value": 301.23370900000003
+  },
+  {
+    "name": "8 km horizon (default)",
+    "unit": "ms",
+    "value": 376.080959
+  },
+  {
+    "name": "32 km horizon",
+    "unit": "ms",
+    "value": 428.035417
+  },
+  {
+    "name": "full quality: meadow and sea",
+    "unit": "frames/s",
+    "value": 141.70051659087798
+  },
+  {
+    "name": "full quality: inside a dark forest",
+    "unit": "frames/s",
+    "value": 142.22984154436833
+  },
+  {
+    "name": "full quality: mountain overlook",
+    "unit": "frames/s",
+    "value": 157.6691791731259
+  },
+  {
+    "name": "full quality: high above everything",
+    "unit": "frames/s",
+    "value": 180.7327481696432
+  },
+  {
+    "name": "full quality: overall",
+    "unit": "frames/s",
+    "value": 154.06281455988804
+  },
+  {
+    "name": "full quality: processor time per frame",
+    "unit": "ms",
+    "value": 0.593958
+  },
+  {
+    "name": "first frame in a new place (whole view uploaded)",
+    "unit": "ms",
+    "value": 51.075959
+  },
+  {
+    "name": "flying 120 blocks/s over new land, average",
+    "unit": "frames/s",
+    "value": 154.89507192062325
+  },
+  {
+    "name": "flying 120 blocks/s, slowest 1% of frames",
+    "unit": "ms",
+    "value": 12.453875
+  },
+  {
+    "name": "flying 120 blocks/s, slowest frame",
+    "unit": "ms",
+    "value": 19.677875
+  },
+  {
+    "name": "land on the GPU",
+    "unit": "MB",
+    "value": 116.36601257324219
+  },
+  {
+    "name": "land in main memory",
+    "unit": "MB",
+    "value": 384.62890625
+  },
+  {
+    "name": "light quality: meadow and sea",
+    "unit": "frames/s",
+    "value": 222.70080724677692
+  },
+  {
+    "name": "light quality: inside a dark forest",
+    "unit": "frames/s",
+    "value": 277.76050608941927
+  },
+  {
+    "name": "light quality: mountain overlook",
+    "unit": "frames/s",
+    "value": 299.4814759008661
+  },
+  {
+    "name": "light quality: high above everything",
+    "unit": "frames/s",
+    "value": 326.0558903063602
+  },
+  {
+    "name": "light quality: overall",
+    "unit": "frames/s",
+    "value": 275.92644779130126
+  },
+  {
+    "name": "light quality: processor time per frame",
+    "unit": "ms",
+    "value": 0.337
+  }
+]

@@ -150,6 +150,44 @@ pub fn paint_all() -> Vec<Layer> {
     (0..layer_count()).into_par_iter().map(|i| bake(&easel(i))).collect()
 }
 
+/// The application icon: a fellspar crystal rising from layered ground.
+pub fn icon(n: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n * n * 4);
+    for y in 0..n {
+        for x in 0..n {
+            let (u, v) = ((x as f32 + 0.5) / n as f32, (y as f32 + 0.5) / n as f32);
+            // Rounded tile with a margin
+            let q = [(u - 0.5).abs() - 0.41 + 0.19, (v - 0.5).abs() - 0.41 + 0.19];
+            let d = (q[0].max(0.0).powi(2) + q[1].max(0.0).powi(2)).sqrt() + q[0].max(q[1]).min(0.0) - 0.19;
+            let cover = (0.5 - d * n as f32).clamp(0.0, 1.0);
+            let mut c = blend(hex(0x1C2A52), hex(0xE58A6C), step(0.12, 0.66, v));
+            c = blend(c, hex(0xF6C98A), step(0.30, 0.0, ((u - 0.5).powi(2) + (v - 0.60).powi(2)).sqrt()) * 0.55);
+            // Strata, each a little uneven
+            for (k, (h, col)) in [(0.66, 0x3C9288), (0.71, 0x74503E), (0.78, 0xCB8D55), (0.85, 0x5A6482)].iter().enumerate() {
+                let edge = h + 0.012 * (u * 17.0 + k as f32 * 2.0).sin() + 0.006 * (u * 41.0 + k as f32).sin();
+                c = blend(c, tone(hex(*col), 1.05 - (v - h) * 1.2), ((v - edge) * n as f32 + 0.5).clamp(0.0, 1.0));
+            }
+            let mut glow = 0.0f32;
+            for (cx, base, top, w, lean) in [(0.36f32, 0.72f32, 0.42f32, 0.055f32, -0.10f32), (0.65, 0.73, 0.38, 0.060, 0.09), (0.50, 0.76, 0.16, 0.095, 0.0)] {
+                let t = (base - v) / (base - top);
+                let mid = cx + lean * t;
+                let half = w * (1.0 - ((t - 0.72) / 0.28).max(0.0)).clamp(0.0, 1.0);
+                glow = glow.max((1.0 - ((u - mid) / (w * 2.6)).powi(2) - ((t - 0.5) / 0.75).powi(2)).max(0.0));
+                if t > 0.0 && t < 1.0 {
+                    let s = (u - mid) / half.max(1e-4);
+                    let k = ((half - (u - mid).abs()) * n as f32 + 0.5).clamp(0.0, 1.0);
+                    let face = if s < -0.25 { 0.92 } else if s < 0.35 { 0.58 } else { 0.24 };
+                    c = blend(c, ramp(&pal(0x3563D0, 0x6FD2F2, 0xF6FFFF), face + (t - 0.5) * 0.22), k);
+                }
+            }
+            c = blend(c, hex(0xBFF4FF), glow * 0.16);
+            out.extend(c.map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8));
+            out.push((cover * 255.0) as u8);
+        }
+    }
+    out
+}
+
 /// A labelled grid of every texture for eyeballing. Returns width, height, RGBA.
 pub fn contact_sheet(cols: usize, from: usize) -> (u32, u32, Vec<u8>) {
     let art: Vec<Art> = (from..layer_count()).into_par_iter().map(easel).collect();

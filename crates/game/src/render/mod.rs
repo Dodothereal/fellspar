@@ -186,7 +186,6 @@ pub struct Renderer {
     pub times: GpuTimes,
     /// Milliseconds the last frame spent uploading, listing and encoding.
     pub spent: [f32; 3],
-    output: Fmt,
     frame_buf: wgpu::Buffer,
     frame_layout: wgpu::BindGroupLayout,
     frame_bind: wgpu::BindGroup,
@@ -426,7 +425,6 @@ impl Renderer {
             quality,
             times: GpuTimes::default(),
             spent: [0.0; 3],
-            output,
             frame_buf,
             frame_layout,
             frame_bind,
@@ -466,10 +464,6 @@ impl Renderer {
             last: None,
             gpu,
         }
-    }
-
-    pub fn output_format(&self) -> Fmt {
-        self.output
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

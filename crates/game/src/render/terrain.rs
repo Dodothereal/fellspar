@@ -109,7 +109,6 @@ pub struct TerrainStats {
     pub quads_total: u32,
     pub quads_drawn: u32,
     pub quads_shadow: u32,
-    pub batches: u32,
 }
 
 pub struct Terrain {
@@ -514,7 +513,6 @@ impl Terrain {
             quads_total: self.ranges.used,
             quads_drawn: self.stats.quads_drawn,
             quads_shadow: out - self.stats.quads_drawn,
-            batches: data.len() as u32,
         };
         // Long lists dispatch as whole rows; pad with empty batches so the last
         // row never replays entries from an earlier frame.
