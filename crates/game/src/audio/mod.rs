@@ -89,7 +89,12 @@ impl Audio {
             .build_output_stream::<f32, _, _>(
                 config,
                 move |out, _| mixer.fill(out, channels),
-                |e| eprintln!("audio: {e}"),
+                |e| {
+                    // A late buffer while land loads is a tick of silence, not news.
+                    if !matches!(e.kind(), cpal::ErrorKind::Xrun) {
+                        eprintln!("audio: {e}");
+                    }
+                },
                 None,
             )
             .ok()?;

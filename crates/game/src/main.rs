@@ -1,4 +1,5 @@
 mod audio;
+mod bench;
 mod headless;
 mod models;
 mod paint;
@@ -107,6 +108,8 @@ fn main() {
         Some("shot") => shot(&args),
         Some("parade") => parade(&args),
         Some("sounds") => audio::export(std::path::Path::new(&args[2])).expect("write sounds"),
+        Some("bench") => bench::run(args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).map(String::as_str), args.iter().any(|a| a == "--quick")),
+        Some("probe") => bench::probe(),
         Some("playtest") => std::process::exit(playtest::run(args.get(2).map(Into::into)) as i32),
         Some("help" | "--help" | "-h") => println!(
             "fellspar                      play\n\
@@ -114,8 +117,14 @@ fn main() {
              fellspar parade <file.png>    render every creature\n\
              fellspar sheet <file.png>     render every texture\n\
              fellspar sounds <folder>      write every sound effect and some music as WAV\n\
+             fellspar bench [--json f]     measure speed\n\
              fellspar playtest [folder]    play through the game automatically and check it"
         ),
+        // Anything unfamiliar is a mistake, never a reason to open a window.
+        Some(other) if !other.starts_with("--") => {
+            eprintln!("unknown command '{other}'. Try 'fellspar help'.");
+            std::process::exit(2);
+        }
         _ => {
             let limit = opt(&args, "--for", 0.0f32);
             if let Err(e) = window::run((limit > 0.0).then_some(limit)) {
