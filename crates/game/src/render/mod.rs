@@ -51,6 +51,9 @@ struct FrameData {
     frame_index: [u32; 4],
     jitter: Vec4,
     wash: Vec4,
+    r0: Vec4,
+    rx: Vec4,
+    ry: Vec4,
 }
 
 /// Where the camera is and what the air is like.
@@ -269,7 +272,7 @@ impl Renderer {
                 entry(0, S::VERTEX, storage()),
                 entry(1, S::VERTEX, storage()),
                 entry(2, S::VERTEX, storage()),
-                entry(3, S::VERTEX, storage()),
+                entry(3, both, storage()),
                 entry(4, S::FRAGMENT, texture(D::D2Array, false)),
                 entry(5, S::FRAGMENT, texture(D::D2Array, false)),
                 entry(6, S::FRAGMENT, sampler),
@@ -286,7 +289,9 @@ impl Renderer {
         // Shaders.
         let common = include_str!("../shaders/common.wgsl");
         let quad = include_str!("../shaders/quad.wgsl").replace("WATER_LAYER", &(Tex::Water as u32).to_string()).replace("EMBER_LAYER", &(Tex::Emberflow as u32).to_string());
-        let terrain_mod = gpu.shader("terrain", &[common, &quad, include_str!("../shaders/terrain.wgsl")]);
+        let (enable, number) = if gpu.half { ("enable f16;\n", "f16") } else { ("", "f32") };
+        let ground = include_str!("../shaders/terrain.wgsl").replace("HALF", number);
+        let terrain_mod = gpu.shader("terrain", &[enable, common, &quad, &ground]);
         let shadow_mod = gpu.shader("shadow", &[common, &quad, include_str!("../shaders/shadow.wgsl")]);
         let water_mod = gpu.shader("water", &[common, &quad, include_str!("../shaders/water.wgsl")]);
         let sky_mod = gpu.shader("sky", &[common, include_str!("../shaders/sky.wgsl")]);
@@ -332,7 +337,7 @@ impl Renderer {
         let back = Some(wgpu::Face::Back);
         let opaque = make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
         let distant = make(Pipe { label: "distant", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_far"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
-        let cutout = make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_cutout"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: None });
+        let cutout = make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_cut", fs: Some("fs_cutout"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: None });
         let blend = make(Pipe {
             label: "blend",
             module: &water_mod,
@@ -537,6 +542,13 @@ impl Renderer {
         }
 
         let v = |a: Vec3, b: f32| a.extend(b);
+        // Sight lines per pixel, matching this frame's jittered projection.
+        let back = look.inverse();
+        let ray = |x: f32, y: f32| back.transform_vector3(Vec3::new((x - jit.x) / proj.x_axis.x, (y - jit.y) / proj.y_axis.y, -1.0));
+        let corner = ray(-1.0, 1.0);
+        let r0 = v(corner, 0.0);
+        let rx = v((ray(1.0, 1.0) - corner) / w as f32, 0.0);
+        let ry = v((ray(-1.0, -1.0) - corner) / h as f32, 0.0);
         let size = self.quality.shadow_size.max(1) as f32;
         let data = FrameData {
             view_proj,
@@ -563,6 +575,9 @@ impl Renderer {
             frame_index: [self.frame, self.settled, 0, 0],
             jitter: Vec4::new(jit.x * 0.5, -jit.y * 0.5, 0.0, 0.0),
             wash: Vec4::from_array(scene.wash),
+            r0,
+            rx,
+            ry,
         };
         self.gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&data));
 

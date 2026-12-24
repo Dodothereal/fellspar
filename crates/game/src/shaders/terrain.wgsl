@@ -3,14 +3,20 @@
 @group(1) @binding(6) var tex_smp: sampler;
 @group(1) @binding(7) var far_smp: sampler;
 
+// Everything else is rebuilt per pixel, see `rel_of`.
 struct VOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) rel: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) light: vec4<f32>,
-    @location(3) ao: f32,
-    @location(4) @interpolate(flat) id: vec2<u32>,
-    @location(5) @interpolate(flat) mat: vec4<f32>,
+    @location(0) light: vec4<HALF>,
+    @location(1) ao: HALF,
+    // layer | face << 10
+    @location(2) @interpolate(flat) id: u32,
+};
+struct CutOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) light: vec4<HALF>,
+    @location(1) ao: HALF,
+    @location(2) @interpolate(flat) id: u32,
+    @location(3) uv: vec2<HALF>,
 };
 
 @vertex
@@ -18,18 +24,53 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VOut {
     let c = unpack(vid);
     var o: VOut;
     o.pos = F.view_proj * vec4<f32>(c.rel, 1.0);
-    o.rel = c.rel;
-    o.uv = c.uv;
-    o.light = c.light;
-    o.ao = c.ao;
-    o.id = vec2<u32>(c.layer, c.face);
-    o.mat = materials[c.layer];
+    o.light = vec4<HALF>(c.light);
+    o.ao = HALF(c.ao);
+    o.id = c.layer | c.face << 10u;
     return o;
 }
 
-fn surface(i: VOut, col: vec4<f32>, front: bool) -> vec3<f32> {
-    let layer = i.id.x;
-    let face = i.id.y;
+@vertex
+fn vs_cut(@builtin(vertex_index) vid: u32) -> CutOut {
+    let c = unpack(vid);
+    var o: CutOut;
+    o.pos = F.view_proj * vec4<f32>(c.rel, 1.0);
+    o.light = vec4<HALF>(c.light);
+    o.ao = HALF(c.ao);
+    o.id = c.layer | c.face << 10u;
+    o.uv = vec2<HALF>(c.uv);
+    return o;
+}
+
+struct Pixel {
+    rel: vec3<f32>,
+    px: vec2<f32>,
+    uv: vec2<f32>,
+    light: vec4<f32>,
+    ao: f32,
+    layer: u32,
+    face: u32,
+    mat: vec4<f32>,
+};
+
+fn pixel(pos: vec4<f32>, light: vec4<HALF>, ao: HALF, id: u32) -> Pixel {
+    var p: Pixel;
+    p.rel = rel_of(pos);
+    p.px = pos.xy;
+    p.light = vec4<f32>(light);
+    p.ao = f32(ao);
+    p.layer = id & 1023u;
+    p.face = id >> 10u;
+    p.mat = materials[p.layer];
+    // Textures are aligned to the world and repeat within a few blocks.
+    let b = p.rel + F.cam_frac.xyz + vec3<f32>(F.cam_block.xyz & vec3<i32>(63));
+    p.uv = select(select(vec2<f32>(b.x, -b.y), vec2<f32>(b.x, b.z), p.face == 2u || p.face == 3u), vec2<f32>(b.z, -b.y), p.face < 2u) * p.mat.x;
+    return p;
+}
+
+fn surface(i: Pixel, col: vec4<f32>) -> vec3<f32> {
+    let layer = i.layer;
+    let face = i.face;
     let sur = textureSample(surface_tex, tex_smp, i.uv, layer);
     let n0 = face_normal(face);
     var s: Surface;
@@ -55,32 +96,35 @@ fn surface(i: VOut, col: vec4<f32>, front: bool) -> vec3<f32> {
     s.gloss = max(sur.z, F.storm.x * 0.55 * max(n0.y, 0.0) * step(0.9, i.light.x));
     s.glow = sur.w;
     s.sheer = i.mat.z;
-    if i.id.x == LAYER_EMBER {
+    if layer == LAYER_EMBER {
         let pulse = textureSampleLevel(noise_tex, noise_smp, world_xz(i.rel) * 0.03 + F.cam_frac.w * 0.01, 0.0).g;
         s.glow *= 0.7 + pulse * 0.9;
     }
-    return fog(shade(s, i.rel, i.pos.xy), i.rel);
+    return fog(shade(s, i.rel, i.px), i.rel);
 }
 
 @fragment
-fn fs_opaque(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let col = textureSample(albedo_tex, tex_smp, i.uv, i.id.x);
-    return vec4<f32>(surface(i, col, front), 1.0);
+fn fs_opaque(v: VOut) -> @location(0) vec4<f32> {
+    let i = pixel(v.pos, v.light, v.ao, v.id);
+    return vec4<f32>(surface(i, textureSample(albedo_tex, tex_smp, i.uv, i.layer)), 1.0);
 }
 
 @fragment
-fn fs_cutout(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let col = textureSample(albedo_tex, tex_smp, i.uv, i.id.x);
-    let c = surface(i, col, front);
+fn fs_cutout(v: CutOut) -> @location(0) vec4<f32> {
+    var i = pixel(v.pos, v.light, v.ao, v.id);
+    i.uv = vec2<f32>(v.uv);
+    let col = textureSample(albedo_tex, tex_smp, i.uv, i.layer);
+    let c = surface(i, col);
     if col.a < 0.42 { discard; }
     return vec4<f32>(c, 1.0);
 }
 
 // Land beyond the reach of relief, gloss and soft shadow edges.
 @fragment
-fn fs_far(i: VOut) -> @location(0) vec4<f32> {
-    let col = textureSample(albedo_tex, far_smp, i.uv, i.id.x).rgb;
-    let n = face_normal(i.id.y);
+fn fs_far(v: VOut) -> @location(0) vec4<f32> {
+    let i = pixel(v.pos, v.light, v.ao, v.id);
+    let col = textureSample(albedo_tex, far_smp, i.uv, i.layer).rgb;
+    let n = face_normal(i.face);
     let big = textureSampleLevel(noise_tex, noise_smp, world_xz(i.rel) * 0.006, 0.0).r - 0.5;
     let albedo = col * (1.0 + big * 0.22 * step(0.001, i.mat.w));
     let sky = light_curve(i.light.x);

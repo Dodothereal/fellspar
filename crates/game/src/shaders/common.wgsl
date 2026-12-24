@@ -36,6 +36,10 @@ struct Frame {
     jitter: vec4<f32>,
     // Full-screen tint: rgb and strength
     wash: vec4<f32>,
+    // Line of sight through pixel (x, y), one block deep: r0 + rx * x + ry * y
+    r0: vec4<f32>,
+    rx: vec4<f32>,
+    ry: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> F: Frame;
@@ -47,6 +51,12 @@ struct Frame {
 const PI: f32 = 3.14159265;
 
 fn sq(x: f32) -> f32 { return x * x; }
+
+// Camera-relative position of the current fragment. Working it out here keeps
+// it out of the vertex output, which tile-based GPUs write to memory.
+fn rel_of(p: vec4<f32>) -> vec3<f32> {
+    return (F.r0.xyz + F.rx.xyz * p.x + F.ry.xyz * p.y) / p.w;
+}
 
 // Interleaved gradient noise, shifted every frame so TAA averages it away.
 fn dither(p: vec2<f32>) -> f32 {

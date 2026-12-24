@@ -8,6 +8,8 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub timestamps: bool,
+    /// Shaders may use 16-bit floats, which halves what vertices write out.
+    pub half: bool,
     pub name: String,
 }
 
@@ -34,6 +36,10 @@ impl Gpu {
         if have.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
             features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
         }
+        let half = have.contains(wgpu::Features::SHADER_F16);
+        if half {
+            features |= wgpu::Features::SHADER_F16;
+        }
         let top = adapter.limits();
         let mut limits = wgpu::Limits::default();
         limits.max_storage_buffer_binding_size = top.max_storage_buffer_binding_size.min(1 << 30);
@@ -50,7 +56,7 @@ impl Gpu {
         }))
         .map_err(|e| format!("cannot open the GPU: {e}"))?;
         let info = adapter.get_info();
-        Ok((Gpu { name: format!("{} ({:?})", info.name, info.backend), adapter, device, queue, timestamps }, surface))
+        Ok((Gpu { name: format!("{} ({:?})", info.name, info.backend), adapter, device, queue, timestamps, half }, surface))
     }
 
     pub fn shader(&self, label: &str, parts: &[&str]) -> wgpu::ShaderModule {
