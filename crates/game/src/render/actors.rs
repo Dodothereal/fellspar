@@ -185,7 +185,7 @@ impl ActorPass {
                 cache: None,
             })
         };
-        let pipe = make("actors", &[Some(l.frame), Some(&layout)], "vs_actor", "fs_actor", Some(super::HDR), wgpu::CompareFunction::GreaterEqual, Default::default());
+        let pipe = make("actors", &[Some(l.frame), Some(&layout)], "vs_actor", "fs_actor", Some(super::SCENE), wgpu::CompareFunction::GreaterEqual, Default::default());
         let slope = wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 };
         let shadow = make("actor shadows", &[Some(l.lite), Some(&layout), Some(l.cascade)], "vs_actor_shadow", "fs_actor_shadow", None, wgpu::CompareFunction::Less, slope);
         ActorPass { buffer, hand, bind, pipe, shadow, count: 0 }

@@ -54,18 +54,20 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(i.pos.xy);
     let hi = vec2<i32>(F.viewport.xy) - 1;
     let cur = textureLoad(src, px, 0).rgb;
+    // Neighbourhood from a cross plus corners; depth from the corners alone.
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
-    var near = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            let q = clamp(px + vec2<i32>(x, y), vec2<i32>(0), hi);
-            let c = ycocg(squash(textureLoad(src, q, 0).rgb));
-            m1 += c;
-            m2 += c * c;
-            // Follow the nearest surface so edges keep their history.
-            near = max(near, textureLoad(depth_tex, q, 0));
-        }
+    var at = array<vec2<i32>, 9>(
+        vec2<i32>(0, 0), vec2<i32>(1, 0), vec2<i32>(-1, 0), vec2<i32>(0, 1), vec2<i32>(0, -1),
+        vec2<i32>(1, 1), vec2<i32>(-1, 1), vec2<i32>(1, -1), vec2<i32>(-1, -1));
+    var near = textureLoad(depth_tex, px, 0);
+    for (var k = 0; k < 9; k++) {
+        let q = clamp(px + at[k], vec2<i32>(0), hi);
+        let c = ycocg(squash(textureLoad(src, q, 0).rgb));
+        m1 += c;
+        m2 += c * c;
+        // Follow the nearest surface so edges keep their history.
+        if k > 4 { near = max(near, textureLoad(depth_tex, q, 0)); }
     }
     m1 /= 9.0;
     let dev = sqrt(max(m2 / 9.0 - m1 * m1, vec3<f32>(0.0)));

@@ -108,7 +108,7 @@ fn main() {
         Some("shot") => shot(&args),
         Some("parade") => parade(&args),
         Some("sounds") => audio::export(std::path::Path::new(&args[2])).expect("write sounds"),
-        Some("bench") => bench::run(args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).map(String::as_str), args.iter().any(|a| a == "--quick")),
+        Some("bench") => bench::run(args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).map(String::as_str), args.iter().any(|a| a == "--quick"), &opt(&args, "--only", String::new())),
         Some("probe") => bench::probe(),
         Some("playtest") => std::process::exit(playtest::run(args.get(2).map(Into::into)) as i32),
         Some("help" | "--help" | "-h") => println!(

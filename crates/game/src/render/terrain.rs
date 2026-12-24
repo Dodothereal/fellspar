@@ -166,6 +166,8 @@ pub struct ViewSet<'a> {
     pub main: Frustum,
     /// Light volumes to redraw this frame, by cascade.
     pub shadows: &'a [(usize, Frustum)],
+    /// Direction toward the light.
+    pub light: Vec3,
 }
 
 impl Terrain {
@@ -472,6 +474,10 @@ impl Terrain {
         lists.blend = Run { start, count: out - start };
         self.stats.quads_drawn = out;
 
+        // The ground is closed, so the faces turned toward the light are all
+        // that is needed to cast its shadow.
+        let l = v.light;
+        let lit = [l.x > 0.0, l.x < 0.0, l.y > 0.0, l.y < 0.0, l.z > 0.0, l.z < 0.0];
         for &(c, ref f) in v.shadows {
             let start = out;
             let mut cut: Vec<u32> = Vec::new();
@@ -484,7 +490,11 @@ impl Terrain {
                 if !f.touches(lo + half, half + 1.0) {
                     continue;
                 }
-                push(data, &mut out, it, 0, 6);
+                for (g, &on) in lit.iter().enumerate() {
+                    if on {
+                        push(data, &mut out, it, g, g + 1);
+                    }
+                }
                 // Blades of grass only throw shadows in the closest cascade.
                 let last = if c == 0 { G_FOLIAGE + 1 } else { G_CUTOUT + 1 };
                 if it.start[last] > it.start[G_CUTOUT] {

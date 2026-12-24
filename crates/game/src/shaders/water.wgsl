@@ -142,7 +142,7 @@ fn fs_blend(i: WOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let col = textureSample(albedo_tex, tex_smp, i.uv, i.id.x);
     let sur = textureSample(surface_tex, tex_smp, i.uv, i.id.x);
     let w = water(i, front);
-    if i.id.x == LAYER_WATER { return w; }
+    if i.id.x == LAYER_WATER { return settle(w.rgb, i.pos.xy); }
     var s: Surface;
     s.albedo = col.rgb;
     s.flat_normal = face_normal(i.id.y) * select(-1.0, 1.0, front);

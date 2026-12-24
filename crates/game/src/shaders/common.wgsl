@@ -64,6 +64,12 @@ fn dither(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(q, vec2<f32>(0.06711056, 0.00583715))));
 }
 
+// The scene format keeps five or six bits per channel. Noise of one step, which
+// temporal smoothing averages away, hides the rounding.
+fn settle(c: vec3<f32>, p: vec2<f32>) -> vec4<f32> {
+    return vec4<f32>(max(c, vec3<f32>(0.0)) * (1.0 + (dither(p) - 0.5) * vec3<f32>(0.0156, 0.0156, 0.0312)), 1.0);
+}
+
 fn hash_block(b: vec3<i32>) -> f32 {
     var h = u32(b.x) * 0x9E3779B1u ^ u32(b.y) * 0x85EBCA77u ^ u32(b.z) * 0xC2B2AE3Du;
     h ^= h >> 15u;

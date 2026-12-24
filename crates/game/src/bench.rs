@@ -41,16 +41,26 @@ fn secs(f: impl FnOnce()) -> f64 {
     t.elapsed().as_secs_f64()
 }
 
-pub fn run(json: Option<&str>, quick: bool) {
+pub fn run(json: Option<&str>, quick: bool, only: &str) {
     let mut r = Report(Vec::new());
     let _ = reg();
     let runs = if quick { 1 } else { 5 };
     println!("{} threads available\n", std::thread::available_parallelism().map_or(1, |n| n.get()));
-    land(&mut r, runs);
-    creatures(&mut r, runs);
-    simulation(&mut r);
-    load(&mut r, runs);
-    frames(&mut r, quick);
+    if only.is_empty() || only == "land" {
+        land(&mut r, runs);
+    }
+    if only.is_empty() || only == "creatures" {
+        creatures(&mut r, runs);
+    }
+    if only.is_empty() || only == "simulation" {
+        simulation(&mut r);
+    }
+    if only.is_empty() || only == "load" {
+        load(&mut r, runs);
+    }
+    if only.is_empty() || only == "frames" {
+        frames(&mut r, quick);
+    }
     if let Some(p) = json {
         let rows: Vec<_> = r.0.iter().map(|(n, v, u)| serde_json::json!({ "name": n, "value": v, "unit": u })).collect();
         std::fs::write(p, serde_json::to_vec_pretty(&rows).unwrap()).expect("write results");

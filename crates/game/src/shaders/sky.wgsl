@@ -118,7 +118,7 @@ fn fs_sky(i: VOut) -> @location(0) vec4<f32> {
     let h = F.inv_view_proj * vec4<f32>(i.ndc, 0.5, 1.0);
     let dir = normalize(h.xyz / h.w);
     if F.weather.z > 0.5 {
-        return vec4<f32>(fog(vec3<f32>(0.0), dir * 400.0), 1.0);
+        return settle(fog(vec3<f32>(0.0), dir * 400.0), i.pos.xy);
     }
-    return vec4<f32>(sky_full(dir, true), 1.0);
+    return settle(sky_full(dir, true), i.pos.xy);
 }

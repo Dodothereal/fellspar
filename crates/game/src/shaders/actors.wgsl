@@ -113,7 +113,7 @@ fn fs_actor(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let tint = unpack4x8unorm(a.tint);
     if col.a * tint.a < 0.42 { discard; }
     let base = col.rgb * pow(tint.rgb, vec3<f32>(2.2));
-    if (a.flags & 4u) != 0u { return vec4<f32>(fog(base, i.rel), 1.0); }
+    if (a.flags & 4u) != 0u { return settle(fog(base, i.rel), i.pos.xy); }
     var s: Surface;
     s.albedo = base;
     s.flat_normal = normalize(i.normal) * select(-1.0, 1.0, front);
@@ -128,8 +128,8 @@ fn fs_actor(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     var c = shade(s, i.rel, i.pos.xy);
     let hurt = f32(a.flags >> 16u & 255u) / 255.0;
     c = mix(c, vec3<f32>(1.0, 0.12, 0.08) * (0.25 + lum1(c)), hurt * 0.65);
-    if (a.flags & 2u) != 0u { return vec4<f32>(c, 1.0); }
-    return vec4<f32>(fog(c, i.rel), 1.0);
+    if (a.flags & 2u) != 0u { return settle(c, i.pos.xy); }
+    return settle(fog(c, i.rel), i.pos.xy);
 }
 
 fn lum1(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }

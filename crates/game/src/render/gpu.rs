@@ -33,9 +33,8 @@ impl Gpu {
         if timestamps {
             features |= wgpu::Features::TIMESTAMP_QUERY;
         }
-        if have.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
-            features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
-        }
+        // Present on every desktop GPU; the scene is drawn in this format.
+        features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
         let half = have.contains(wgpu::Features::SHADER_F16);
         if half {
             features |= wgpu::Features::SHADER_F16;

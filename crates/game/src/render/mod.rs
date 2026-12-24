@@ -18,7 +18,10 @@ use terrain::{DrawLists, Frustum, PER_DRAW, Run, Terrain, ViewSet};
 use wgpu::TextureFormat as Fmt;
 
 const DEPTH: Fmt = Fmt::Depth32Float;
+/// Finished frames keep full precision; the scene itself is dithered into a
+/// format half the size, which matters on tile-based GPUs.
 const HDR: Fmt = Fmt::Rgba16Float;
+const SCENE: Fmt = Fmt::Rg11b10Ufloat;
 const CASCADES: usize = 4;
 /// Half-width of each shadow cascade in blocks.
 const CASCADE_REACH: [f32; CASCADES] = [26.0, 84.0, 290.0, 1100.0];
@@ -139,9 +142,10 @@ struct Targets {
     bloom: Vec<wgpu::TextureView>,
     water_bind: wgpu::BindGroup,
     taa_bind: [wgpu::BindGroup; 2],
-    down_bind: [Vec<wgpu::BindGroup>; 2],
+    /// By source: either history buffer, or the raw scene.
+    down_bind: [Vec<wgpu::BindGroup>; 3],
     up_bind: Vec<wgpu::BindGroup>,
-    final_bind: [wgpu::BindGroup; 2],
+    final_bind: [wgpu::BindGroup; 3],
 }
 
 struct Cascade {
@@ -335,20 +339,20 @@ impl Renderer {
         let caster = [Some(&lite_layout), Some(&land_layout), Some(&cascade_layout)];
         let premul = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
         let back = Some(wgpu::Face::Back);
-        let opaque = make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
-        let distant = make(Pipe { label: "distant", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_far"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
-        let cutout = make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_cut", fs: Some("fs_cutout"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: None });
+        let opaque = make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), color: Some((SCENE, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
+        let distant = make(Pipe { label: "distant", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_far"), color: Some((SCENE, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
+        let cutout = make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_cut", fs: Some("fs_cutout"), color: Some((SCENE, None)), depth: Some((C::GreaterEqual, true, none)), cull: None });
         let blend = make(Pipe {
             label: "blend",
             module: &water_mod,
             groups: &[Some(&frame_layout), Some(&land_layout), Some(&water_layout)],
             vs: "vs_blend",
             fs: Some("fs_blend"),
-            color: Some((HDR, Some(premul))),
+            color: Some((SCENE, Some(premul))),
             depth: Some((C::GreaterEqual, false, none)),
             cull: None,
         });
-        let sky_pipe = make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, false, none)), cull: None });
+        let sky_pipe = make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), color: Some((SCENE, None)), depth: Some((C::GreaterEqual, false, none)), cull: None });
         let shadow_pipe = make(Pipe { label: "shadow", module: &shadow_mod, groups: &caster, vs: "vs_shadow", fs: None, color: None, depth: Some((C::Less, true, slope)), cull: None });
         let shadow_cut = make(Pipe { label: "shadow cutout", module: &shadow_mod, groups: &caster, vs: "vs_shadow_cut", fs: Some("fs_shadow_cut"), color: None, depth: Some((C::Less, true, slope)), cull: None });
         let post_groups = [Some(&frame_layout), Some(&post_layout)];
@@ -585,7 +589,7 @@ impl Renderer {
         let hand = HandData { proj: Mat4::from_translation(jit) * perspective(62f32.to_radians(), w as f32 / h as f32, 0.05), to_world: look.inverse() };
         self.actors.upload(&self.gpu, stage, &hand);
 
-        let set = ViewSet { cam_block, cam_frac, main: Frustum::new(&steady), shadows: &redraw };
+        let set = ViewSet { cam_block, cam_frac, main: Frustum::new(&steady), shadows: &redraw, light: sky.light_dir };
         let lists = self.terrain.prepare(&self.gpu, stream, &set);
         self.encode(&lists, &redraw, out);
         self.frame = self.frame.wrapping_add(1);
@@ -704,16 +708,21 @@ impl Renderer {
         };
         let cur = (self.frame & 1) as usize;
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
-        full(&mut enc, "taa", &t.history[cur], clear, &self.taa, &t.taa_bind[cur], rstamp(Some(8), None));
+        // Without smoothing the scene goes straight to the finishing pass.
+        let raw = !self.quality.taa;
+        if !raw {
+            full(&mut enc, "taa", &t.history[cur], clear, &self.taa, &t.taa_bind[cur], rstamp(Some(8), None));
+        }
+        let from = if raw { 2 } else { cur };
         if self.quality.bloom {
             for i in 0..t.bloom.len() {
-                full(&mut enc, "bloom down", &t.bloom[i], clear, &self.down, &t.down_bind[cur][i], None);
+                full(&mut enc, "bloom down", &t.bloom[i], clear, &self.down, &t.down_bind[from][i], None);
             }
             for i in (0..t.bloom.len() - 1).rev() {
                 full(&mut enc, "bloom up", &t.bloom[i], wgpu::LoadOp::Load, &self.up, &t.up_bind[i], None);
             }
         }
-        full(&mut enc, "finish", out, clear, &self.finish, &t.final_bind[cur], rstamp(None, Some(9)));
+        full(&mut enc, "finish", out, clear, &self.finish, &t.final_bind[from], rstamp(raw.then_some(8), Some(9)));
 
         // Read stage times back without ever waiting on them.
         let mut map = false;
@@ -915,8 +924,8 @@ impl Targets {
         use wgpu::TextureUsages as U;
         let w = ((width as f32 * scale) as u32).max(16);
         let h = ((height as f32 * scale) as u32).max(16);
-        let hdr = gpu.target("hdr", w, h, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC);
-        let copy = gpu.target("hdr copy", w, h, HDR, U::TEXTURE_BINDING | U::COPY_DST);
+        let hdr = gpu.target("hdr", w, h, SCENE, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC);
+        let copy = gpu.target("hdr copy", w, h, SCENE, U::TEXTURE_BINDING | U::COPY_DST);
         let depth = view(&gpu.target("depth", w, h, DEPTH, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
         let history = [0, 1].map(|_| view(&gpu.target("history", w, h, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)));
         let bloom: Vec<_> = (1..=BLOOM_LEVELS as u32)
@@ -947,9 +956,10 @@ impl Targets {
         });
         let taa_bind = [bind(&hdr_view, &history[1]), bind(&hdr_view, &history[0])];
         let spare = view(&copy);
-        let down_bind = [0, 1].map(|c| (0..bloom.len()).map(|i| bind(if i == 0 { &history[c] } else { &bloom[i - 1] }, &spare)).collect());
+        let sources = [&history[0], &history[1], &hdr_view];
+        let down_bind = sources.map(|s| (0..bloom.len()).map(|i| bind(if i == 0 { s } else { &bloom[i - 1] }, &spare)).collect());
         let up_bind = (0..bloom.len().saturating_sub(1)).map(|i| bind(&bloom[i + 1], &spare)).collect();
-        let final_bind = [0, 1].map(|c| bind(&history[c], &bloom[0]));
+        let final_bind = sources.map(|s| bind(s, &bloom[0]));
         Targets { size: (w, h), hdr, copy, depth, hdr_view, history, bloom, water_bind, taa_bind, down_bind, up_bind, final_bind }
     }
 }

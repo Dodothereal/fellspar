@@ -106,7 +106,7 @@ fn surface(i: Pixel, col: vec4<f32>) -> vec3<f32> {
 @fragment
 fn fs_opaque(v: VOut) -> @location(0) vec4<f32> {
     let i = pixel(v.pos, v.light, v.ao, v.id);
-    return vec4<f32>(surface(i, textureSample(albedo_tex, tex_smp, i.uv, i.layer)), 1.0);
+    return settle(surface(i, textureSample(albedo_tex, tex_smp, i.uv, i.layer)), v.pos.xy);
 }
 
 @fragment
@@ -116,7 +116,7 @@ fn fs_cutout(v: CutOut) -> @location(0) vec4<f32> {
     let col = textureSample(albedo_tex, tex_smp, i.uv, i.layer);
     let c = surface(i, col);
     if col.a < 0.42 { discard; }
-    return vec4<f32>(c, 1.0);
+    return settle(c, v.pos.xy);
 }
 
 // Land beyond the reach of relief, gloss and soft shadow edges.
@@ -138,5 +138,5 @@ fn fs_far(v: VOut) -> @location(0) vec4<f32> {
     }
     let b = vec3<f32>(light_curve(i.light.y), light_curve(i.light.z), light_curve(i.light.w)) * 1.8;
     let c = albedo * (amb * i.ao + sun * mix(i.ao, 1.0, 0.6) + b);
-    return vec4<f32>(fog(c, i.rel), 1.0);
+    return settle(fog(c, i.rel), v.pos.xy);
 }
