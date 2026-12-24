@@ -85,6 +85,17 @@ fn shot(args: &[String]) {
     for (i, stop) in tour.split(',').enumerate() {
         let f: Vec<&str> = stop.trim().split(':').collect();
         let num = |k: usize, d: f64| f.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+        use fellspar_core::worldgen::ruins::{Ruin, nearest};
+        if let Some(k) = [Ruin::Circle, Ruin::Tower, Ruin::Camp, Ruin::Vault].into_iter().find(|k| format!("{k:?}").eq_ignore_ascii_case(f[0])) {
+            let Some(s) = nearest(&generator, k, 0, 0) else { continue };
+            // Stand back along the line of sight and look at it.
+            let (yaw, back) = (num(1, 30.0), num(5, 17.0));
+            let (dx, dz) = (yaw.to_radians().sin() * back, -yaw.to_radians().cos() * back);
+            let path = args[2].replace(".png", &format!("-{i:02}-{}.png", f[0].to_lowercase()));
+            let y = s.y as f64 + num(3, 7.0);
+            take(s.x as f64 + 0.5 - dx, s.z as f64 + 0.5 - dz, Some(y), 0.0, yaw as f32, num(2, -14.0) as f32, num(4, 0.40), &path);
+            continue;
+        }
         let Some(b) = Biome::ALL.into_iter().find(|b| format!("{b:?}").eq_ignore_ascii_case(f[0])) else {
             println!("unknown biome {}", f[0]);
             continue;
