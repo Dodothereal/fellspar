@@ -2,10 +2,11 @@
 //! lists of visible quad runs.
 
 use super::gpu::{Gpu, Ranges};
+use super::horizon::{Horizon, Plot};
 use fellspar_core::chunk::{ColPos, SY, SY_MIN};
-use fellspar_core::mesh::{G_BLEND, G_CUTOUT, GROUPS, Links, SectionMesh};
+use fellspar_core::mesh::{G_BLEND, G_CUTOUT, G_FOLIAGE, GROUPS, Links, SectionMesh};
 use fellspar_core::stream::{Node, SceneEvent, Streamer};
-use glam::{IVec3, Mat4, Vec3, Vec4};
+use glam::{IVec3, Mat4, Vec2, Vec3, Vec4};
 use rustc_hash::FxHashMap;
 
 pub const QUADS_START: u32 = 6 << 20;
@@ -64,7 +65,24 @@ struct Item {
     sunlit: bool,
     /// Full-detail section reachable through open space from the camera.
     seen: bool,
+    near: bool,
 }
+
+/// The drawn sections standing on one square of ground.
+#[derive(Clone, Copy)]
+struct Stand {
+    x: i32,
+    z: i32,
+    size: f32,
+    wall: f32,
+    first: u32,
+    count: u32,
+}
+
+/// Grass and leaf sprays shrink away before this distance; see `quad.wgsl`.
+const FOLIAGE_REACH: f32 = 128.0;
+/// Beyond this, leaves are drawn solid and ground uses the cheap shader.
+const CLOSE: f32 = 150.0;
 
 /// A run of entries in the visible list.
 #[derive(Clone, Copy, Default, Debug)]
@@ -76,6 +94,8 @@ pub struct Run {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct DrawLists {
     pub opaque: Run,
+    /// Opaque land too far away for relief or gloss to show.
+    pub far: Run,
     pub cutout: Run,
     pub blend: Run,
     pub shadow: [Run; 4],
@@ -102,7 +122,10 @@ pub struct Terrain {
     slots: Vec<u32>,
     nodes: FxHashMap<Node, NodeGpu>,
     items: Vec<Item>,
-    items_near: usize,
+    stands: Vec<Stand>,
+    horizon: Horizon,
+    /// Open sky is reachable, so distant land may be in view.
+    outdoors: bool,
     list_version: u64,
     seen_from: Option<IVec3>,
     stale: bool,
@@ -185,7 +208,9 @@ impl Terrain {
             slots: (0..MAX_SECTIONS).rev().collect(),
             nodes: FxHashMap::default(),
             items: Vec::new(),
-            items_near: 0,
+            stands: Vec::new(),
+            horizon: Horizon::new(),
+            outdoors: true,
             list_version: u64::MAX,
             seen_from: None,
             stale: true,
@@ -242,6 +267,7 @@ impl Terrain {
             self.release(n);
         }
         self.items.clear();
+        self.stands.clear();
         self.stale = true;
     }
 
@@ -325,35 +351,30 @@ impl Terrain {
         self.stale = false;
         self.list_version = s.drawn_version;
         self.seen_from = Some(sec);
-        let seen = reachable(s, sec);
+        let (seen, outdoors) = reachable(s, sec);
+        self.outdoors = outdoors;
         self.items.clear();
-        let mut near = 0;
-        for pass in [0, 1] {
-            for n in &s.drawn {
-                if (n.level == 0) != (pass == 0) {
-                    continue;
-                }
-                let Some(g) = self.nodes.get(n) else { continue };
-                let size = n.size();
-                let mask = if n.level == 0 { seen.get(&ColPos::new(n.x, n.z)).copied().unwrap_or(0) } else { !0 };
-                for p in &g.parts {
-                    let visible = n.level > 0 || mask >> (p.sy - SY_MIN) & 1 != 0;
-                    self.items.push(Item {
-                        origin: IVec3::new(n.x * size, p.sy * size, n.z * size),
-                        size: size as f32,
-                        first: p.first,
-                        slot: p.slot,
-                        start: p.start,
-                        sunlit: p.sunlit,
-                        seen: visible,
-                    });
-                }
+        self.stands.clear();
+        for n in &s.drawn {
+            let Some(g) = self.nodes.get(n) else { continue };
+            let size = n.size();
+            let mask = if n.level == 0 { seen.get(&ColPos::new(n.x, n.z)).copied().unwrap_or(0) } else { !0 };
+            let first = self.items.len() as u32;
+            for p in &g.parts {
+                self.items.push(Item {
+                    origin: IVec3::new(n.x * size, p.sy * size, n.z * size),
+                    size: size as f32,
+                    first: p.first,
+                    slot: p.slot,
+                    start: p.start,
+                    sunlit: p.sunlit,
+                    seen: n.level > 0 || mask >> (p.sy - SY_MIN) & 1 != 0,
+                    near: n.level == 0,
+                });
             }
-            if pass == 0 {
-                near = self.items.len();
-            }
+            let wall = s.walls.get(n).copied().unwrap_or(i32::MIN / 2) as f32;
+            self.stands.push(Stand { x: n.x * size, z: n.z * size, size: size as f32, wall, first, count: self.items.len() as u32 - first });
         }
-        self.items_near = near;
     }
 
     /// Cull and list what each pass should draw, then queue the expansion.
@@ -364,44 +385,69 @@ impl Terrain {
         data.clear();
         let mut out = 0u32;
 
-        // Main view: only faces that can point at the camera.
-        let mut main: Vec<(u32, u32)> = Vec::with_capacity(self.items.len());
-        for (i, it) in self.items.iter().enumerate() {
-            if !it.seen {
-                continue;
-            }
-            let lo = (it.origin - v.cam_block).as_vec3() - v.cam_frac;
-            let half = it.size * 0.5;
-            if !v.main.touches(lo + half, half + 1.0) {
-                continue;
-            }
-            let hi = lo + it.size;
-            // A +X face can only be seen from its +X side, and so on.
-            let toward = [lo.x < 0.0, hi.x > 0.0, lo.y < 0.0, hi.y > 0.0, lo.z < 0.0, hi.z > 0.0];
-            let faces = toward.iter().enumerate().fold(0u32, |m, (f, &t)| m | (t as u32) << f);
-            main.push((i as u32, faces));
-        }
-        let start = out;
-        for &(i, faces) in &main {
-            let it = &self.items[i as usize];
-            let mut g = 0;
-            while g < 6 {
-                if faces >> g & 1 == 0 {
-                    g += 1;
+        // Walk outward so near hills can hide what lies behind them.
+        let cy = v.cam_block.y as f32 + v.cam_frac.y;
+        let plot = |s: &Stand| {
+            let lo = Vec2::new((s.x - v.cam_block.x) as f32 - v.cam_frac.x, (s.z - v.cam_block.z) as f32 - v.cam_frac.z);
+            Plot { lo, hi: lo + s.size }
+        };
+        // Mostly sorted already from the last frame, so this is quick.
+        self.stands.sort_by(|a, b| plot(a).span().0.total_cmp(&plot(b).span().0));
+        self.horizon.reset();
+        // (item, faces turned this way, distance)
+        let mut main: Vec<(u32, u32, f32)> = Vec::with_capacity(self.items.len());
+        for st in &self.stands {
+            let p = plot(st);
+            for i in st.first..st.first + st.count {
+                let it = &self.items[i as usize];
+                if !it.seen || !(it.near || self.outdoors) {
                     continue;
                 }
-                let mut e = g + 1;
-                while e < 6 && faces >> e & 1 != 0 {
-                    e += 1;
+                let lo = (it.origin - v.cam_block).as_vec3() - v.cam_frac;
+                let half = it.size * 0.5;
+                if !v.main.touches(lo + half, half + 1.0) || !self.horizon.shows(&p, lo.y + it.size + 1.0) {
+                    continue;
                 }
-                push(data, &mut out, it, g, e);
-                g = e;
+                let hi = lo + it.size;
+                // A +X face can only be seen from its +X side, and so on.
+                let toward = [lo.x < 0.0, hi.x > 0.0, lo.y < 0.0, hi.y > 0.0, lo.z < 0.0, hi.z > 0.0];
+                let faces = toward.iter().enumerate().fold(0u32, |m, (f, &t)| m | (t as u32) << f);
+                let near = Vec3::ZERO.clamp(lo, hi).length();
+                main.push((i, faces, near));
             }
+            self.horizon.block(&p, st.wall - cy);
         }
-        lists.opaque = Run { start, count: out - start };
+        for close in [true, false] {
+            let start = out;
+            for &(i, faces, d) in main.iter().filter(|m| (m.2 < CLOSE) == close) {
+                let it = &self.items[i as usize];
+                let mut g = 0;
+                while g < 6 {
+                    if faces >> g & 1 == 0 {
+                        g += 1;
+                        continue;
+                    }
+                    let mut e = g + 1;
+                    while e < 6 && faces >> e & 1 != 0 {
+                        e += 1;
+                    }
+                    push(data, &mut out, it, g, e);
+                    g = e;
+                }
+                if d >= CLOSE {
+                    push(data, &mut out, it, G_CUTOUT, G_CUTOUT + 1);
+                }
+            }
+            let run = Run { start, count: out - start };
+            if close { lists.opaque = run } else { lists.far = run }
+        }
         let start = out;
-        for &(i, _) in &main {
-            push(data, &mut out, &self.items[i as usize], G_CUTOUT, G_CUTOUT + 1);
+        for &(i, _, d) in main.iter().filter(|m| m.2 < CLOSE) {
+            let it = &self.items[i as usize];
+            push(data, &mut out, it, G_CUTOUT, G_CUTOUT + 1);
+            if d < FOLIAGE_REACH {
+                push(data, &mut out, it, G_FOLIAGE, G_FOLIAGE + 1);
+            }
         }
         lists.cutout = Run { start, count: out - start };
 
@@ -409,11 +455,11 @@ impl Terrain {
         let start = out;
         let mut blend: Vec<(f32, u32)> = main
             .iter()
-            .filter(|(i, _)| {
+            .filter(|(i, ..)| {
                 let it = &self.items[*i as usize];
                 it.start[G_BLEND + 1] > it.start[G_BLEND]
             })
-            .map(|&(i, _)| {
+            .map(|&(i, ..)| {
                 let it = &self.items[i as usize];
                 let c = (it.origin - v.cam_block).as_vec3() - v.cam_frac + it.size * 0.5;
                 (c.length_squared(), i)
@@ -439,14 +485,16 @@ impl Terrain {
                     continue;
                 }
                 push(data, &mut out, it, 0, 6);
-                if it.start[G_CUTOUT + 1] > it.start[G_CUTOUT] {
+                // Blades of grass only throw shadows in the closest cascade.
+                let last = if c == 0 { G_FOLIAGE + 1 } else { G_CUTOUT + 1 };
+                if it.start[last] > it.start[G_CUTOUT] {
                     cut.push(i as u32);
                 }
             }
             lists.shadow[c] = Run { start, count: out - start };
             let start = out;
             for i in cut {
-                push(data, &mut out, &self.items[i as usize], G_CUTOUT, G_CUTOUT + 1);
+                push(data, &mut out, &self.items[i as usize], G_CUTOUT, if c == 0 { G_FOLIAGE + 1 } else { G_CUTOUT + 1 });
             }
             lists.shadow_cut[c] = Run { start, count: out - start };
         }
@@ -503,8 +551,9 @@ fn push(data: &mut Vec<Batch>, out: &mut u32, it: &Item, g: usize, e: usize) {
 }
 
 /// Flood outward from the camera through open section faces. Returns a bit per
-/// section for every full-detail column.
-fn reachable(s: &Streamer, cam: IVec3) -> FxHashMap<ColPos, u32> {
+/// section for every full-detail column, and whether the way leads outside.
+fn reachable(s: &Streamer, cam: IVec3) -> (FxHashMap<ColPos, u32>, bool) {
+    let mut outside = false;
     let mut seen: FxHashMap<ColPos, u32> = FxHashMap::default();
     let mut queue: Vec<(ColPos, i32, u8, u8)> = Vec::with_capacity(4096);
     let top = SY as i32 - 1;
@@ -515,6 +564,7 @@ fn reachable(s: &Streamer, cam: IVec3) -> FxHashMap<ColPos, u32> {
         queue.push((here, sy, 6, 0));
     } else {
         // Above, below or outside: anything touching the open air may show.
+        outside = true;
         let edge = if sy < 0 { 0 } else { top };
         for p in s.links.keys() {
             seen.insert(*p, 1 << edge);
@@ -534,6 +584,7 @@ fn reachable(s: &Streamer, cam: IVec3) -> FxHashMap<ColPos, u32> {
             }
             let (np, ny) = (p.offset(dx, dz), y + dy);
             if !(0..=top).contains(&ny) || !s.links.contains_key(&np) {
+                outside |= ny > 0;
                 continue;
             }
             let m = seen.entry(np).or_insert(0);
@@ -544,5 +595,5 @@ fn reachable(s: &Streamer, cam: IVec3) -> FxHashMap<ColPos, u32> {
             queue.push((np, ny, (f ^ 1) as u8, went | 1 << f));
         }
     }
-    seen
+    (seen, outside)
 }

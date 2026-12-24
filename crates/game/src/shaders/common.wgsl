@@ -130,6 +130,20 @@ fn sun_shadow(rel: vec3<f32>, n: vec3<f32>, px: vec2<f32>) -> f32 {
     return 1.0;
 }
 
+// One tap from the widest cascades, for land where softness cannot be seen.
+fn far_shadow(rel: vec3<f32>, n: vec3<f32>) -> f32 {
+    if F.light_dir.w <= 0.0 { return 0.0; }
+    let count = i32(F.storm.w);
+    for (var c = min(2, count); c < count; c++) {
+        let texel = F.shadow_texel[c];
+        let p = F.shadow[c] * vec4<f32>(rel + n * texel * 1.6 + F.light_dir.xyz * texel * 0.6, 1.0);
+        if max(abs(p.x), abs(p.y)) < 0.96 && p.z > 0.0 && p.z < 1.0 {
+            return sample_shadow(c, p.xy * vec2<f32>(0.5, -0.5) + 0.5, p.z);
+        }
+    }
+    return 1.0;
+}
+
 // Light nibbles (sun, r, g, b as 0..1) to brightness.
 fn light_curve(l: f32) -> f32 {
     return l * l * (0.35 + 0.65 * l);

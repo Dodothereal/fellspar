@@ -377,6 +377,27 @@ fn repair(col: &mut Column, mask: u32) {
         }
     }
     col.glow = Arc::new(glow);
+    // Saved edits may have opened the ground; find the lowest gap they left.
+    let r = reg();
+    'down: for s in 0..SY {
+        let base = Y_MIN + (s * CS) as i32;
+        if base >= col.wall as i32 {
+            break;
+        }
+        if mask >> s & 1 == 0 {
+            continue;
+        }
+        for i in 0..CS3 {
+            let y = base + (i >> 10) as i32;
+            if y >= col.wall as i32 {
+                break 'down;
+            }
+            if !r.opaque(col.blocks[s].get(i)) {
+                col.wall = y as i16;
+                break 'down;
+            }
+        }
+    }
 }
 
 fn blocks_at(b: &[Arc<Blocks>; SY], x: usize, y: i32, z: usize) -> State {

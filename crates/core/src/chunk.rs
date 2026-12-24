@@ -275,6 +275,9 @@ pub struct Column {
     /// First cell with an unobstructed view of the sky, per (z, x).
     pub sky: Arc<[i16; CS2]>,
     pub biome: Arc<[u8; CS2]>,
+    /// Every (x, z) is solid ground at least up to here, so nothing behind and
+    /// below can be seen past this column.
+    pub wall: i16,
     /// Glowing blocks as packed local positions, used for the first light pass.
     pub glow: Arc<Vec<u32>>,
     /// Open air beneath a floating isle, as (floor, roof) per (z, x). Daylight

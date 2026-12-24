@@ -55,10 +55,12 @@ impl Quad {
     }
 }
 
-/// Opaque faces by direction (0..6), then alpha-tested, then blended.
-pub const GROUPS: usize = 8;
+/// Opaque faces by direction (0..6), then leaves and other alpha-tested
+/// surfaces, then grasses and sprays that only matter up close, then blended.
+pub const GROUPS: usize = 9;
 pub const G_CUTOUT: usize = 6;
-pub const G_BLEND: usize = 7;
+pub const G_FOLIAGE: usize = 7;
+pub const G_BLEND: usize = 8;
 
 #[derive(Clone, Debug, Default)]
 pub struct SectionMesh {
@@ -107,11 +109,14 @@ pub struct Volume {
     pub origin: [i32; 3],
     /// Distant sections draw leaves solid and skip small details.
     pub far: bool,
+    /// Skip corner shading so faces merge further. For land too distant for
+    /// single corners to show.
+    pub plain: bool,
 }
 
 impl Default for Volume {
     fn default() -> Self {
-        Volume { blocks: vec![0; P3], light: vec![0; P3], origin: [0; 3], far: false }
+        Volume { blocks: vec![0; P3], light: vec![0; P3], origin: [0; 3], far: false, plain: false }
     }
 }
 
@@ -141,6 +146,7 @@ impl Volume {
         }
         self.origin = [pos.x * 32, Y_MIN + (s * CS) as i32, pos.z * 32];
         self.far = false;
+        self.plain = false;
         for y in 0..P {
             let wy = s as i32 * 32 + y as i32 - 1;
             let base = y * P2;
@@ -179,6 +185,7 @@ impl Volume {
             *d = v as u16;
         }
         self.far = true;
+        self.plain = f.level >= 2;
         self.origin = [0, 0, 0];
     }
 }
@@ -472,6 +479,10 @@ fn merge(
 /// Corner occlusion and smooth light for a face looking into cell `f`.
 #[inline(always)]
 fn shade(v: &Volume, f: usize, du: usize, dv: usize, tex: u32) -> Key {
+    if v.plain {
+        let l = v.light[f] as u64;
+        return Key { mat: tex | 0xFF << 16, light: l | l << 16 | l << 32 | l << 48 };
+    }
     let flags = &reg().flags;
     let occ = |p: usize| flags[(v.blocks[p] & ID_MASK) as usize] & F_OCCLUDES != 0;
     let opq = |p: usize| flags[(v.blocks[p] & ID_MASK) as usize] & F_OPAQUE != 0;
@@ -532,7 +543,7 @@ fn puffs(v: &Volume, w: &mut Work) {
                 let (jx, jy, jz) = ((h >> 8 & 1) as i32, (h >> 9 & 1) as i32, (h >> 10 & 1) as i32);
                 let face = 6 + (h >> 11 & 1);
                 let (qx, qy, qz) = (x as i32 * 8 + off + jx, y as i32 * 8 + off + jy, z as i32 * 8 + off + jz);
-                w.out[G_CUTOUT].push(Quad::new(qx, qy, qz, s, s, face, t, 0xFF, [l; 4]));
+                w.out[G_FOLIAGE].push(Quad::new(qx, qy, qz, s, s, face, t, 0xFF, [l; 4]));
             }
         }
     }
@@ -668,7 +679,7 @@ fn others(v: &Volume, w: &mut Work) {
                             (0, 0, 8)
                         };
                         for f in 6..8 {
-                            w.out[G_CUTOUT].push(Quad::new(x8 + jx, y8, z8 + jz, 8, ht, f, t, 0xFF, [l; 4]));
+                            w.out[G_FOLIAGE].push(Quad::new(x8 + jx, y8, z8 + jz, 8, ht, f, t, 0xFF, [l; 4]));
                         }
                         if submerged(i) && fluid_in(near(2)) != Some(id::WATER) && !r.opaque(near(2)) {
                             calm[y][z] |= 1 << x;

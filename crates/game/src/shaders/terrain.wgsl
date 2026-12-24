@@ -1,6 +1,7 @@
 @group(1) @binding(4) var albedo_tex: texture_2d_array<f32>;
 @group(1) @binding(5) var surface_tex: texture_2d_array<f32>;
 @group(1) @binding(6) var tex_smp: sampler;
+@group(1) @binding(7) var far_smp: sampler;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -73,4 +74,25 @@ fn fs_cutout(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f
     let c = surface(i, col, front);
     if col.a < 0.42 { discard; }
     return vec4<f32>(c, 1.0);
+}
+
+// Land beyond the reach of relief, gloss and soft shadow edges.
+@fragment
+fn fs_far(i: VOut) -> @location(0) vec4<f32> {
+    let col = textureSample(albedo_tex, far_smp, i.uv, i.id.x).rgb;
+    let n = face_normal(i.id.y);
+    let big = textureSampleLevel(noise_tex, noise_smp, world_xz(i.rel) * 0.006, 0.0).r - 0.5;
+    let albedo = col * (1.0 + big * 0.22 * step(0.001, i.mat.w));
+    let sky = light_curve(i.light.x);
+    let amb = mix(F.ambient_down.rgb, F.ambient_up.rgb, n.y * 0.5 + 0.5) * sky + vec3<f32>(0.0035, 0.0045, 0.0075);
+    let facing = max(dot(n, F.light_dir.xyz), 0.0);
+    // Leaves pass some light through, as they do up close.
+    let direct = mix(facing, 0.42 + 0.45 * facing, i.mat.z);
+    var sun = vec3<f32>(0.0);
+    if direct > 0.0 {
+        sun = F.light_color.rgb * direct * far_shadow(i.rel, n) * cloud_shade(i.rel) * smoothstep(0.35, 0.85, i.light.x);
+    }
+    let b = vec3<f32>(light_curve(i.light.y), light_curve(i.light.z), light_curve(i.light.w)) * 1.8;
+    let c = albedo * (amb * i.ao + sun * mix(i.ao, 1.0, 0.6) + b);
+    return vec4<f32>(fog(c, i.rel), 1.0);
 }

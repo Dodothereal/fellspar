@@ -2,6 +2,7 @@
 
 pub mod actors;
 pub mod gpu;
+mod horizon;
 pub mod sky;
 pub mod terrain;
 pub mod ui;
@@ -193,11 +194,13 @@ pub struct Renderer {
     pub albedo: wgpu::TextureView,
     surface: wgpu::TextureView,
     tex_smp: wgpu::Sampler,
+    far_smp: wgpu::Sampler,
     cascade_layout: wgpu::BindGroupLayout,
     cascades: Vec<Cascade>,
     water_layout: wgpu::BindGroupLayout,
     post_layout: wgpu::BindGroupLayout,
     opaque: wgpu::RenderPipeline,
+    distant: wgpu::RenderPipeline,
     cutout: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
     sky_pipe: wgpu::RenderPipeline,
@@ -270,6 +273,7 @@ impl Renderer {
                 entry(4, S::FRAGMENT, texture(D::D2Array, false)),
                 entry(5, S::FRAGMENT, texture(D::D2Array, false)),
                 entry(6, S::FRAGMENT, sampler),
+                entry(7, S::FRAGMENT, sampler),
             ],
         );
         let cascade_layout = layout("cascade", &[entry(0, S::VERTEX, uniform())]);
@@ -327,6 +331,7 @@ impl Renderer {
         let premul = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
         let back = Some(wgpu::Face::Back);
         let opaque = make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
+        let distant = make(Pipe { label: "distant", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_far"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
         let cutout = make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_cutout"), color: Some((HDR, None)), depth: Some((C::GreaterEqual, true, none)), cull: None });
         let blend = make(Pipe {
             label: "blend",
@@ -367,6 +372,15 @@ impl Renderer {
             anisotropy_clamp: 8,
             ..Default::default()
         });
+        // Distant ground is always minified; plain trilinear is enough.
+        let far_smp = dev.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         let linear = dev.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let noise_view = noise_texture(&gpu);
         let noise_smp = dev.create_sampler(&wgpu::SamplerDescriptor {
@@ -385,7 +399,7 @@ impl Renderer {
         let actors = ActorPass::new(&gpu, common, actors::Layouts { frame: &frame_layout, lite: &lite_layout, cascade: &cascade_layout }, &albedo, &surface, &tex_smp);
         let (shadow_map, cascades) = make_shadows(&gpu, &cascade_layout, quality.shadow_size);
         let frame_bind = bind_frame(&gpu, &frame_layout, &frame_buf, &shadow_map, &shadow_smp, &noise_view, &noise_smp);
-        let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, &tex_smp);
+        let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, &tex_smp, &far_smp);
         let targets = Targets::new(&gpu, width, height, quality.scale, &water_layout, &post_layout, &linear);
         let timing = gpu.timestamps.then(|| Timing {
             set: dev.create_query_set(&wgpu::QuerySetDescriptor { label: Some("stages"), ty: wgpu::QueryType::Timestamp, count: STAGES * 2 }),
@@ -417,11 +431,13 @@ impl Renderer {
             albedo,
             surface,
             tex_smp,
+            far_smp,
             cascade_layout,
             cascades,
             water_layout,
             post_layout,
             opaque,
+            distant,
             cutout,
             blend,
             sky_pipe,
@@ -478,7 +494,7 @@ impl Renderer {
         self.terrain.apply(&self.gpu, events);
         if self.land_generation != self.terrain.generation {
             self.land_generation = self.terrain.generation;
-            self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, &self.tex_smp);
+            self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, &self.tex_smp, &self.far_smp);
         }
 
         // Camera, with the world kept relative to the eye.
@@ -631,6 +647,8 @@ impl Renderer {
             p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
             p.set_pipeline(&self.opaque);
             quads(&mut p, lists.opaque);
+            p.set_pipeline(&self.distant);
+            quads(&mut p, lists.far);
             p.set_pipeline(&self.cutout);
             quads(&mut p, lists.cutout);
             self.actors.draw(&mut p);
@@ -808,7 +826,7 @@ fn bind_frame(gpu: &Gpu, layout: &wgpu::BindGroupLayout, buf: &wgpu::Buffer, map
     })
 }
 
-fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu::Buffer, albedo: &wgpu::TextureView, surface: &wgpu::TextureView, smp: &wgpu::Sampler) -> wgpu::BindGroup {
+fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu::Buffer, albedo: &wgpu::TextureView, surface: &wgpu::TextureView, smp: &wgpu::Sampler, plain: &wgpu::Sampler) -> wgpu::BindGroup {
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("land"),
         layout,
@@ -820,6 +838,7 @@ fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(albedo) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(surface) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(smp) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(plain) },
         ],
     })
 }

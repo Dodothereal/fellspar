@@ -52,7 +52,7 @@ fn unpack(vid: u32) -> Corner {
     let s = sections[v.y];
     var o = vec3<f32>(vec3<u32>(q.x & 511u, q.x >> 9u & 511u, q.x >> 18u & 511u)) - 64.0;
     let face = q.x >> 27u & 7u;
-    let size = vec2<f32>(vec2<u32>(q.y & 255u, q.y >> 8u & 255u) + 1u);
+    var size = vec2<f32>(vec2<u32>(q.y & 255u, q.y >> 8u & 255u) + 1u);
     let layer = q.y >> 16u & 1023u;
     let sh = (q.x >> 30u) | (q.y >> 26u) << 2u;
     let fluid = layer == LAYER_WATER || layer == LAYER_EMBER;
@@ -68,6 +68,14 @@ fn unpack(vid: u32) -> Corner {
     let cu = f32(c & 1u);
     let cv = f32(c >> 1u);
 
+    if face >= 6u {
+        // Grass and sprays shrink toward their roots before they are dropped.
+        let mid = vec3<f32>(s.origin - F.cam_block.xyz) - F.cam_frac.xyz + o * 0.125;
+        let keep = 1.0 - smoothstep(96.0, 126.0, length(mid));
+        let cut = size * (1.0 - keep);
+        size -= cut;
+        o += vec3<f32>(cut.x * 0.5, select(0.0, cut.y * 0.5, materials[layer].y > 1.5), cut.x * 0.5);
+    }
     if face == 7u { o.z += size.x; }
     var p = o + axis_u(face) * cu * size.x + axis_v(face) * cv * size.y;
     if fluid && face == 2u { p.y -= f32(ao4[c]); }

@@ -281,6 +281,7 @@ pub(crate) mod tests {
                     sky: Arc::new([0; CS2]),
                     biome: Arc::new([5; CS2]),
                     glow: Arc::new(Vec::new()),
+                    wall: 0,
                     shade: None,
                 };
                 let light = std::array::from_fn(|s| if below(s) { dark.clone() } else { bright.clone() });

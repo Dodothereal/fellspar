@@ -100,6 +100,10 @@ impl World {
         }
         let r = reg();
         let col = Arc::make_mut(&mut loaded.col);
+        // Digging opens views through the ground.
+        if !r.opaque(s) && y < col.wall as i32 {
+            col.wall = y as i16;
+        }
         Arc::make_mut(&mut col.blocks[sec]).set(vi(lx, ly, lz), s);
         loaded.rev = loaded.rev.wrapping_add(1);
         loaded.edited |= 1 << sec;

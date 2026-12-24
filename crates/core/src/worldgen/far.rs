@@ -23,6 +23,8 @@ pub struct FarColumn {
     /// Section indices covered, in units of 32 coarse voxels.
     pub sy0: i32,
     pub sections: usize,
+    /// Solid ground everywhere up to this height, in blocks.
+    pub wall: i32,
     /// `(sections * 32 + 2)` layers of `34 * 34`, y slowest, starting one voxel
     /// below `sy0`.
     pub blocks: Vec<u8>,
@@ -89,12 +91,15 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32) -> FarColumn {
     // Heights for the padded footprint, with the outer ring lowered into a skirt.
     let mut ih = [0i32; FW2];
     let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+    let mut wall = i32::MAX;
     for z in -1..=CS as i32 {
         for x in -1..=CS as i32 {
             let i = at(x, z);
             let mut v = coarse_height(s.h[i], fstep);
             let (ix, iz) = (x.clamp(0, 31), z.clamp(0, 31));
-            if ix != x || iz != z {
+            if ix == x && iz == z {
+                wall = wall.min(v);
+            } else {
                 v = v.min(coarse_height(s.h[at(ix, iz)], fstep) - SKIRT);
             }
             ih[(z + 1) as usize * FW + (x + 1) as usize] = v;
@@ -221,7 +226,7 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32) -> FarColumn {
             }
         });
     }
-    FarColumn { level, sy0, sections, blocks }
+    FarColumn { level, sy0, sections, wall: wall * step, blocks }
 }
 
 #[cfg(test)]

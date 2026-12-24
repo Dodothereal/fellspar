@@ -60,7 +60,7 @@ enum Done {
     Generate(Column, u32),
     Light(ColPos, LightStack, u32),
     Mesh(ColPos, Vec<(u8, SectionMesh)>, [Links; SY], u32),
-    Far(Node, Vec<(i32, SectionMesh)>),
+    Far(Node, Vec<(i32, SectionMesh)>, i32),
 }
 
 struct Entry {
@@ -162,6 +162,8 @@ pub struct Streamer {
     ready: FxHashSet<Node>,
     /// Face links of full-detail sections, for cave culling.
     pub links: FxHashMap<ColPos, [Links; SY]>,
+    /// Height below which each distant node is solid, for hiding land behind it.
+    pub walls: FxHashMap<Node, i32>,
     /// Nodes to draw this frame.
     pub drawn: Vec<Node>,
     pub drawn_version: u64,
@@ -204,6 +206,7 @@ impl Streamer {
             meshing: FxHashSet::default(),
             ready: FxHashSet::default(),
             links: FxHashMap::default(),
+            walls: FxHashMap::default(),
             drawn: Vec::new(),
             drawn_version: 0,
             events: Vec::new(),
@@ -483,18 +486,22 @@ impl Streamer {
                     }
                     self.ready.insert(n);
                     self.links.insert(p, links);
+                    if let Some(l) = world.columns.get(&p) {
+                        self.walls.insert(n, l.col.wall as i32);
+                    }
                     self.events.push(SceneEvent::Put(n, sections.into_iter().map(|(s, m)| (s as i32 + SY_MIN, m)).collect()));
                     if Self::patch_rev(world, p) != rev {
                         world.dirty.extend((0..SY as u8).map(|s| (p, s)));
                     }
                     self.dirty_tree = true;
                 }
-                Done::Far(n, sections) => {
+                Done::Far(n, sections, wall) => {
                     self.meshing.remove(&n);
                     if !self.wanted.contains(&n) {
                         continue;
                     }
                     self.ready.insert(n);
+                    self.walls.insert(n, wall);
                     self.events.push(SceneEvent::Put(n, sections));
                     self.dirty_tree = true;
                 }
@@ -527,6 +534,9 @@ impl Streamer {
             dirty.par_iter().filter_map(build).collect()
         };
         for (p, s, m) in built {
+            if let Some(l) = world.columns.get(&p) {
+                self.walls.insert(Node { level: 0, x: p.x, z: p.z }, l.col.wall as i32);
+            }
             if let Some(l) = self.links.get_mut(&p) {
                 if l[s as usize] != m.links {
                     l[s as usize] = m.links;
@@ -550,6 +560,7 @@ impl Streamer {
         let gone: Vec<Node> = self.ready.iter().filter(|n| !keep.contains(n) && !self.wanted.contains(n)).copied().collect();
         for n in gone {
             self.ready.remove(&n);
+            self.walls.remove(&n);
             if n.level == 0 {
                 self.links.remove(&ColPos::new(n.x, n.z));
             }
@@ -671,7 +682,7 @@ fn worker(s: &Shared) {
                 let f = generate_far(&s.generator, n.level as u32, n.x, n.z);
                 let m = mesh_far(&f);
                 c.far.fetch_add(1, Ordering::Relaxed);
-                Done::Far(n, m)
+                Done::Far(n, m, f.wall)
             }
         };
         c.busy_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);

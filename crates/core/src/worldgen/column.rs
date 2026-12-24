@@ -214,6 +214,8 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
         overhangs(g, pos, &s, raw, &mut ih, lo, hi);
     }
     let hi = ih.iter().copied().max().unwrap() as i32;
+    // Overhangs may arch over open air, so discount their reach.
+    let wall = ih.iter().copied().min().unwrap() - (s.max_rough * 2.0).ceil() as i16;
     let mut top = hi.max(SEA);
 
     let lattice = Fields {
@@ -372,7 +374,7 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     let blocks = std::array::from_fn(|i| {
         if i * CS >= used { air.clone() } else { Arc::new(Blocks::from_bytes(&raw[i * CS3..(i + 1) * CS3])) }
     });
-    Column { pos, blocks, sky: Arc::from(sky), biome: Arc::from(biome), glow: Arc::new(glow), shade }
+    Column { pos, blocks, sky: Arc::from(sky), biome: Arc::from(biome), wall, glow: Arc::new(glow), shade }
 }
 
 /// Borrow bundle for the cave lattices.
