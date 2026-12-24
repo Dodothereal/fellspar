@@ -226,6 +226,10 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32) -> FarColumn {
             }
         });
     }
+    if level == 1 {
+        let mut c = FarCanvas { blocks: &mut blocks, level, ox: cx * 32 - 1, oy: y0, oz: cz * 32 - 1, ny: ny as i32 };
+        super::ruins::stamp(g, &s, &mut c);
+    }
     FarColumn { level, sy0, sections, wall: wall * step, blocks }
 }
 

@@ -337,6 +337,11 @@ impl Sim {
                 self.spill(d, DVec3::new(p.0 as f64 + 0.5, p.1 as f64 + 0.35, p.2 as f64 + 0.5));
             }
         }
+        if id_of(s) == id::COFFER && !self.machines.contains_key(&p) {
+            for st in crate::worldgen::ruins::loot(&self.world.generator, p.0, p.1, p.2).unwrap_or_default() {
+                self.spill(st, DVec3::new(p.0 as f64 + 0.5, p.1 as f64 + 0.5, p.2 as f64 + 0.5));
+            }
+        }
         if let Some(m) = self.machines.remove(&p) {
             if let Machine::Coffer(inv) | Machine::Kiln { slots: inv, .. } = m {
                 for st in inv.slots {
@@ -1100,7 +1105,14 @@ impl Sim {
                 Some(None)
             }
             id::COFFER => {
-                self.machines.entry(p).or_insert_with(|| Machine::Coffer(Inventory::with_size(30)));
+                if !self.machines.contains_key(&p) {
+                    let mut inv = Inventory::with_size(30);
+                    // Coffers the world came with hold what their makers left.
+                    for s in crate::worldgen::ruins::loot(&self.world.generator, p.0, p.1, p.2).unwrap_or_default() {
+                        inv.add(s);
+                    }
+                    self.machines.insert(p, Machine::Coffer(inv));
+                }
                 self.events.push(Event::Opened { at: p });
                 Some(Some(p))
             }
@@ -1245,6 +1257,9 @@ impl Sim {
         match id_of(state) {
             id::DOOR | id::DOOR_IRON => {
                 self.world.set(p.0, p.1 + 1, p.2, with_meta(b, meta | 8));
+            }
+            id::COFFER => {
+                self.machines.insert(p, Machine::Coffer(Inventory::with_size(30)));
             }
             id::WAYSTONE => {
                 self.world.set(p.0, p.1 + 1, p.2, id::WAYSTONE_TOP);
