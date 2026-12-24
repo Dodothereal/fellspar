@@ -35,6 +35,10 @@ fn median(n: usize, mut f: impl FnMut() -> f64) -> f64 {
     v[n / 2]
 }
 
+fn secs_of(f: impl FnOnce()) -> f64 {
+    secs(f)
+}
+
 fn secs(f: impl FnOnce()) -> f64 {
     let t = Instant::now();
     f();
@@ -281,6 +285,17 @@ fn frames(r: &mut Report, quick: bool) {
 fn flight(r: &mut Report, st: &mut Studio, quick: bool) {
     let mut s = Scene { eye: DVec3::new(0.0, 210.0, 0.0), pitch: -0.25, clock: 5.0, days: 0.40, ..Default::default() };
     st.settle(&s);
+    // The first frame somewhere new uploads the whole view. In the game that is
+    // hidden by the arrival screen, so report it on its own.
+    let arrive = secs_of(|| {
+        st.frame(&s);
+        st.wait();
+    });
+    r.add("first frame in a new place (whole view uploaded)", arrive * 1e3, "ms");
+    for _ in 0..30 {
+        st.frame(&s);
+    }
+    st.wait();
     let (speed, secs) = (120.0, if quick { 4.0 } else { 15.0 });
     let mut times = Vec::new();
     let (mut holes, began) = (0, Instant::now());
@@ -294,7 +309,12 @@ fn flight(r: &mut Report, st: &mut Studio, quick: bool) {
         s.clock += dt as f32;
         st.frame(&s);
         st.wait();
-        times.push(last.elapsed().as_secs_f64() * 1e3);
+        let ms = last.elapsed().as_secs_f64() * 1e3;
+        times.push(ms);
+        if ms > 14.0 {
+            let s = st.renderer.spent;
+            println!("   {ms:5.1} ms frame: stream {:.1}, upload {:.1}, list {:.1}, encode {:.1}", st.streamed, s[0], s[1], s[2]);
+        }
         holes += (st.stream.progress() < 0.5) as usize;
     }
     times.sort_by(f64::total_cmp);

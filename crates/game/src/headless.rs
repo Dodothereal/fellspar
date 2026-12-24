@@ -15,6 +15,8 @@ pub struct Studio {
     pub target: wgpu::Texture,
     pub size: (u32, u32),
     pub stage: Stage,
+    /// Milliseconds the last frame spent on streaming.
+    pub streamed: f32,
 }
 
 impl Studio {
@@ -25,7 +27,7 @@ impl Studio {
         let target = renderer.gpu.target("shot", w, h, fmt, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
         let world = World::new(seed);
         let stream = Streamer::new(config, world.generator.clone(), Arc::new(|_| 0));
-        Studio { world, stream, renderer, target, size: (w, h), stage: Stage::default() }
+        Studio { world, stream, renderer, target, size: (w, h), stage: Stage::default(), streamed: 0.0 }
     }
 
     /// Stream until everything around the eye is on the GPU.
@@ -43,7 +45,9 @@ impl Studio {
     }
 
     pub fn frame(&mut self, scene: &Scene) {
+        let t = Instant::now();
         self.stream.update(&mut self.world, scene.eye.x, scene.eye.z);
+        self.streamed = t.elapsed().as_secs_f32() * 1e3;
         let events = std::mem::take(&mut self.stream.events);
         let v = self.target.create_view(&Default::default());
         self.renderer.render(scene, &self.stream, events, &self.stage, &v);

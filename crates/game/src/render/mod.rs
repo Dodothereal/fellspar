@@ -184,6 +184,8 @@ pub struct Renderer {
     pub actors: ActorPass,
     pub quality: Quality,
     pub times: GpuTimes,
+    /// Milliseconds the last frame spent uploading, listing and encoding.
+    pub spent: [f32; 3],
     output: Fmt,
     frame_buf: wgpu::Buffer,
     frame_layout: wgpu::BindGroupLayout,
@@ -423,6 +425,7 @@ impl Renderer {
             actors,
             quality,
             times: GpuTimes::default(),
+            spent: [0.0; 3],
             output,
             frame_buf,
             frame_layout,
@@ -500,7 +503,9 @@ impl Renderer {
     /// Draw one frame.
     pub fn render(&mut self, scene: &Scene, stream: &Streamer, events: Vec<SceneEvent>, stage: &Stage, out: &wgpu::TextureView) {
         self.read_times();
+        let began = std::time::Instant::now();
         self.terrain.apply(&self.gpu, events);
+        self.spent[0] = began.elapsed().as_secs_f32() * 1e3;
         if self.land_generation != self.terrain.generation {
             self.land_generation = self.terrain.generation;
             self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, &self.tex_smp, &self.far_smp);
@@ -590,8 +595,12 @@ impl Renderer {
         self.actors.upload(&self.gpu, stage, &hand);
 
         let set = ViewSet { cam_block, cam_frac, main: Frustum::new(&steady), shadows: &redraw, light: sky.light_dir };
+        let began = std::time::Instant::now();
         let lists = self.terrain.prepare(&self.gpu, stream, &set);
+        self.spent[1] = began.elapsed().as_secs_f32() * 1e3;
+        let began = std::time::Instant::now();
         self.encode(&lists, &redraw, out);
+        self.spent[2] = began.elapsed().as_secs_f32() * 1e3;
         self.frame = self.frame.wrapping_add(1);
         self.settled += 1;
     }
