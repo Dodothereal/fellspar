@@ -9,7 +9,9 @@ app=dist/Fellspar.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$target/release/fellspar" "$app/Contents/MacOS/fellspar"
-set=$(mktemp -d)/icon.iconset
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+set="$work/icon.iconset"
 mkdir -p "$set"
 for size in 16 32 128 256 512; do
     "$app/Contents/MacOS/fellspar" icon "$set/icon_${size}x${size}.png" --size $size
@@ -33,5 +35,6 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+python3 tools/notices.py "$(rustc -vV | sed -n 's/^host: //p')" "$app/Contents/Resources/Notices"
 codesign --force --sign - "$app"
 echo "built $app ($version)"

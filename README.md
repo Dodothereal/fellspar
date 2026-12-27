@@ -9,7 +9,7 @@
   Dig through an ember sea, build on floating islands, and follow two moons home.
 </p>
 <p align="center">
-  <a href="#play">Play</a> &nbsp; / &nbsp;
+  <a href="https://github.com/Dodothereal/fellspar/releases/latest">Downloads</a> &nbsp; / &nbsp;
   <a href="#controls">Controls</a> &nbsp; / &nbsp;
   <a href="docs/PERFORMANCE.md">Benchmarks</a> &nbsp; / &nbsp;
   <a href="#development">Development</a>
@@ -19,7 +19,20 @@
 
 ## Play
 
-Install [stable Rust](https://rustup.rs/) and use a GPU with Metal, Vulkan or DirectX 12. Fellspar has been tested on Apple Silicon. Windows and Linux builds are untested.
+| Platform | Download | Installation |
+| --- | --- | --- |
+| Windows x64 | [ZIP](https://github.com/Dodothereal/fellspar/releases/latest/download/Fellspar-Windows-x64.zip) | Extract the folder and run `Fellspar.exe`. |
+| macOS on Apple Silicon | [DMG](https://github.com/Dodothereal/fellspar/releases/latest/download/Fellspar-macOS-arm64.dmg) or [ZIP](https://github.com/Dodothereal/fellspar/releases/latest/download/Fellspar-macOS-arm64.zip) | Copy `Fellspar.app` to Applications and open it. |
+
+The Windows build is cross-compiled and unsigned. The Mac app is ad hoc signed and has no Apple notarization. Your operating system may warn on first launch. Check the [release notes and checksums](https://github.com/Dodothereal/fellspar/releases/latest) for testing details.
+
+Choose **New world**. In **Wander**, gather materials, craft tools and find shelter before dark. In **Shape**, fly and build with the full catalogue of blocks.
+
+Worlds and settings live in `%APPDATA%\Fellspar` on Windows and `~/Library/Application Support/Fellspar` on macOS. Set `FELLSPAR_HOME` to use another folder.
+
+## Build from source
+
+Install [stable Rust](https://rustup.rs/) and use a GPU with Metal, Vulkan or DirectX 12. Linux is untested.
 
 ```sh
 git clone https://github.com/Dodothereal/fellspar.git
@@ -27,9 +40,7 @@ cd fellspar
 cargo run --release --locked
 ```
 
-Choose **New world**. In **Wander**, gather materials, craft tools and find shelter before dark. In **Shape**, fly and build with the full catalogue of blocks.
-
-On macOS, run `tools/package-macos.sh` to build a double-clickable `dist/Fellspar.app`. Worlds and settings default to `~/Library/Application Support/Fellspar` on Mac. Set `FELLSPAR_HOME` to use another folder.
+On macOS, run `tools/package-macos.sh` to build `dist/Fellspar.app`. See the [release checklist](docs/RELEASING.md) to package both platforms.
 
 ## Controls
 
