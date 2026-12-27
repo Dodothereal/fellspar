@@ -1,5 +1,7 @@
 //! Mesh replacement. The streamer owns the desired scene, including meshes
 //! for which we may not yet have room. Keep those updates until we can commit.
+mod compact;
+mod staging;
 #[cfg(test)]
 mod tests;
 
@@ -10,6 +12,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 const RETRY_QUADS: u64 = 262_144;
 const RETRY_EVENTS: usize = 128;
 const RETRY_DELAY: u8 = 30;
+const MAX_PUTS: usize = 128;
 
 fn requirements(parts: &[(i32, SectionMesh)]) -> (u64, usize) {
     parts.iter().fold((0, 0), |(quads, slots), (_, m)| {
@@ -38,19 +41,44 @@ impl Pages {
     }
 
     fn reserve(&mut self, gpu: &Gpu, sections: &wgpu::Buffer) -> bool {
+        self.reserve_with(|offset, size| gpu.queue.write_buffer_with(sections, offset, size))
+    }
+
+    fn reserve_with(&mut self, mut write: impl FnMut(u64, wgpu::BufferSize) -> Option<wgpu::QueueWriteBufferView>) -> bool {
         const BYTES: u64 = (PAGE * size_of::<SectionGpu>()) as u64;
+        // Keep sparse edits exact. In a larger batch, allow up to 16 KiB
+        // of extra metadata per staging allocation avoided.
+        let mut bridge = self.needed.len() >= 4;
         self.needed.sort_unstable();
         let mut i = 0;
         while i < self.needed.len() {
             let first = self.needed[i];
             let mut end = i + 1;
             while end < self.needed.len() && self.needed[end] == first + end - i { end += 1; }
-            let size = wgpu::BufferSize::new((end - i) as u64 * BYTES).unwrap();
-            let Some(dst) = gpu.queue.write_buffer_with(sections, first as u64 * BYTES, size) else {
+            // Flights recycle scattered slots. One write from the CPU
+            // mirror can bridge short gaps more cheaply than allocating
+            // a staging buffer per run. Never overlap an open view.
+            let tight = end;
+            while bridge && end < self.needed.len() {
+                let left = self.needed[end - 1] + 1;
+                let right = self.needed[end];
+                if right - left > 16 || self.marked[left..right].contains(&true) { break; }
+                end += 1;
+            }
+            let size = wgpu::BufferSize::new((self.needed[end - 1] + 1 - first) as u64 * BYTES).unwrap();
+            let dst = write(first as u64 * BYTES, size).or_else(|| {
+                if end == tight { return None; }
+                // Retry the original adjacent run under memory pressure.
+                bridge = false;
+                end = tight;
+                write(first as u64 * BYTES, wgpu::BufferSize::new((end - i) as u64 * BYTES).unwrap())
+            });
+            let Some(dst) = dst else {
                 for &page in &self.needed[i..] { self.marked[page] = false; }
                 self.needed.clear();
                 return false;
             };
+            if end != tight { self.marked[first..=self.needed[end - 1]].fill(true); }
             self.writes.push((first, dst));
             i = end;
         }
@@ -76,6 +104,8 @@ pub(super) struct Pending {
     after: Option<Key>,
     left: usize,
     backoff: u8,
+    compaction: compact::Pass,
+    staging: staging::Staging,
     changed_near: bool,
 }
 
@@ -220,11 +250,11 @@ impl Terrain {
         slot
     }
 
-    fn release(&mut self, n: NodeGpu, kept: Span) {
+    fn release(&mut self, n: &NodeGpu, kept: Span) {
         // Release adjacent sections together, even though each can also be
         // edited or removed individually.
         let mut run = Span::default();
-        for p in n.parts {
+        for p in &n.parts {
             self.slots.push(p.slot);
             if run.at + run.len != p.first {
                 self.free_except(run, kept);
@@ -257,7 +287,10 @@ impl Terrain {
         if self.ranges.used != 0 {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             enc.copy_buffer_to_buffer(&self.quads, 0, &bigger, 0, self.ranges.capacity as u64 * 16);
-            gpu.queue.submit([enc.finish()]);
+            if gpu.queue.submit([enc.finish()]).is_none() {
+                self.pending.backoff = RETRY_DELAY;
+                return false;
+            }
         }
         self.quads = bigger;
         self.ranges.grow(capacity);
@@ -265,18 +298,41 @@ impl Terrain {
         true
     }
 
-    /// Acquire both the destination and staging memory before changing any
-    /// live ranges or slots. An in-place write is safe in GPU queue order.
-    fn stage(&mut self, gpu: &Gpu, len: u32, old: Span, slots: usize, puts: &[SceneEvent]) -> Option<(Span, wgpu::QueueWriteBufferView)> {
-        if len > self.quad_limit || len.saturating_sub(old.len) > self.quad_limit - self.ranges.used {
-            return None;
-        }
-        let mut reservation = Span::reserve(&mut self.ranges, len, old);
-        let cap = self.ranges.capacity;
-        if reservation.is_none() && puts.len() <= 1 && cap < self.quad_limit && (old.len != self.ranges.used || len > cap) {
-            let want = (cap + cap / 2).max(cap + len).min(self.quad_limit);
-            if !self.grow(gpu, want) { return None; }
-            reservation = Span::reserve(&mut self.ranges, len, old);
+    /// Keep the previous mesh live until both destination and staging are
+    /// secured. Its address can change if the heap has to be compacted.
+    fn stage(&mut self, gpu: &Gpu, len: u32, old: &mut Span, slots: usize, puts: &[SceneEvent]) -> Option<Span> {
+        let cap = self.ranges.capacity.min(self.quad_limit);
+        let mut reservation = if len.saturating_sub(old.len) <= cap - self.ranges.used {
+            Span::reserve(&mut self.ranges, len, *old)
+        } else { None };
+        if reservation.is_none() {
+            // Batches can still subdivide. Only individual uploads may
+            // grow or compact the heap. Count even scattered old sections.
+            let (key, reclaim) = match puts {
+                [SceneEvent::Put(n, _)] => {
+                    let count = self.nodes.get(n).map_or(0, |g| g.parts.iter().map(|p| p.span().len).sum());
+                    ((*n, None), count)
+                }
+                [SceneEvent::PutSection(n, sy, _)] => ((*n, Some(*sy)), old.len),
+                _ => return None,
+            };
+            let retained = self.ranges.used - reclaim;
+            if len > self.quad_limit - retained { return None; }
+            // A long flight or teleport can queue many large, unrelated
+            // replacements while the heap is nearly full. Leave headroom
+            // then, or when another compaction would stall this frame.
+            // Below that pressure, reuse the existing allocation.
+            let crowded = self.ranges.used >= cap - cap / 8;
+            let packed_once = !matches!(self.pending.compaction, compact::Pass::Available);
+            if len > cap - retained || (cap < self.quad_limit && (crowded || packed_once)) {
+                let want = (cap + cap / 2).max(cap + len).min(self.quad_limit);
+                if !self.grow(gpu, want) { return None; }
+                reservation = Span::reserve(&mut self.ranges, len, *old);
+            }
+            if reservation.is_none() && old.len != self.ranges.used {
+                *old = self.compact(gpu, key, reclaim)?;
+                reservation = Span::reserve(&mut self.ranges, len, *old);
+            }
         }
         let (span, extra) = match reservation {
             Some(pair) => pair,
@@ -285,7 +341,6 @@ impl Terrain {
             }
             None => return None,
         };
-        let size = wgpu::BufferSize::new(len as u64 * 16).unwrap();
         let _scope = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         // Slot pops draw from the free stack or slots recycled inside this
         // batch. A section edited in place needs no metadata change.
@@ -295,16 +350,13 @@ impl Terrain {
                 for p in &g.parts { self.pages.mark(p.slot); }
             }
         }
-        let dst = if self.pages.reserve(gpu, &self.sections) {
-            gpu.queue.write_buffer_with(&self.quads, span.at as u64 * 16, size)
-        } else { None };
-        let Some(dst) = dst else {
+        if !self.pages.reserve(gpu, &self.sections) || !self.pending.staging.write(gpu, &self.quads, span, puts) {
             self.ranges.free(extra.at, extra.len);
             self.pending.backoff = RETRY_DELAY;
             return None;
-        };
+        }
         if reservation.is_none() { self.ranges = span.alone(self.ranges.capacity); }
-        Some((span, dst))
+        Some(span)
     }
 
     fn put(&mut self, gpu: &Gpu, puts: &[SceneEvent], count: u64, slots: usize) -> bool {
@@ -316,29 +368,32 @@ impl Terrain {
             old = g.contiguous();
         }
         if slots > available || count > self.quad_limit as u64 { return false; }
-        let (kept, mut dst) = if count == 0 {
-            (Span::default(), None)
+        let kept = if count == 0 {
+            Span::default()
         } else {
-            let Some((run, dst)) = self.stage(gpu, count as u32, old, slots, puts) else { return false };
-            (run, Some(dst))
+            let Some(run) = self.stage(gpu, count as u32, &mut old, slots, puts) else { return false };
+            run
         };
         let mut first = kept.at;
         for e in puts {
             let SceneEvent::Put(n, parts) = e else { unreachable!() };
             if !self.pending.is_empty() { self.pending.cancel(*n); }
-            if let Some(prev) = self.nodes.remove(n) {
+            let mut out = if let Some(mut prev) = self.nodes.remove(n) {
                 let freed = batch || prev.parts.len() > slots || old.len == 0 || kept.at != old.at || kept.len < old.len;
-                self.release(prev, if batch { Span::default() } else { kept });
+                self.release(&prev, if batch { Span::default() } else { kept });
                 if freed { self.pending.wake(); }
-            }
-            let mut out = NodeGpu { parts: Vec::with_capacity(parts.len()) };
+                // Repeated remeshing usually needs the same section capacity.
+                prev.parts.clear();
+                prev
+            } else {
+                NodeGpu { parts: Vec::with_capacity(parts.len()) }
+            };
             for (sy, m) in parts {
                 if m.quads.is_empty() { continue; }
-                let b: &[u8] = bytemuck::cast_slice(&m.quads);
-                let offset = (first - kept.at) as usize * 16;
-                dst.as_mut().unwrap().slice(offset..offset + b.len()).copy_from_slice(b);
                 let slot = self.slot(*n, *sy);
-                out.parts.push(Part { sy: *sy, slot, first, start: m.start, sunlit: m.sunlit });
+                self.pools[slot as usize] = water::Pool::from_mesh(m, *n, *sy);
+                self.visibility.cutouts.set(slot, m);
+                out.parts.push(Part { sy: *sy, slot, first, start: m.start, sunlit: m.sunlit, trim: bounds::Trim::from_mesh(m, *n) });
                 first += m.quads.len() as u32;
             }
             self.nodes.insert(*n, out);
@@ -347,17 +402,17 @@ impl Terrain {
         true
     }
 
-    fn put_section(&mut self, gpu: &Gpu, node: Node, sy: i32, m: &SectionMesh) -> bool {
+    fn put_section(&mut self, gpu: &Gpu, e: &SceneEvent) -> bool {
+        let &SceneEvent::PutSection(node, sy, ref m) = e else { unreachable!() };
         let Some(n) = self.nodes.get(&node) else { return true };
         let prev = n.parts.iter().position(|p| p.sy == sy);
-        let old = prev.map(|i| n.parts[i].span()).unwrap_or_default();
+        let mut old = prev.map(|i| n.parts[i].span()).unwrap_or_default();
         let kept = if m.quads.is_empty() {
             Span::default()
         } else {
             if prev.is_none() && self.slots.is_empty() { return false; }
             let Ok(len) = u32::try_from(m.quads.len()) else { return false };
-            let Some((run, mut dst)) = self.stage(gpu, len, old, usize::from(prev.is_none()), &[]) else { return false };
-            dst.slice(..).copy_from_slice(bytemuck::cast_slice(&m.quads));
+            let Some(run) = self.stage(gpu, len, &mut old, usize::from(prev.is_none()), std::slice::from_ref(e)) else { return false };
             run
         };
         if let Some(i) = prev {
@@ -369,13 +424,19 @@ impl Terrain {
                 let p = &mut parts[i];
                 p.first = kept.at;
                 p.start = m.start;
+                p.trim = bounds::Trim::from_mesh(m, node);
                 p.sunlit = m.sunlit;
+                self.pools[p.slot as usize] = water::Pool::from_mesh(m, node, sy);
+                self.visibility.cutouts.set(p.slot, m);
             }
             self.free_except(old, kept);
             if kept.at != old.at || kept.len < old.len { self.pending.wake(); }
         } else if kept.len != 0 {
             let slot = self.slot(node, sy);
-            self.nodes.get_mut(&node).unwrap().parts.push(Part { sy, slot, first: kept.at, start: m.start, sunlit: m.sunlit });
+            self.pools[slot as usize] = water::Pool::from_mesh(m, node, sy);
+            self.visibility.cutouts.set(slot, m);
+            let trim = bounds::Trim::from_mesh(m, node);
+            self.nodes.get_mut(&node).unwrap().parts.push(Part { sy, slot, first: kept.at, start: m.start, sunlit: m.sunlit, trim });
         }
         true
     }
@@ -387,13 +448,13 @@ impl Terrain {
                 if self.put(gpu, std::slice::from_ref(&e), count, slots) { return true; }
                 (*n, None)
             }
-            SceneEvent::PutSection(n, sy, m) => {
-                if self.put_section(gpu, *n, *sy, m) { return true; }
+            SceneEvent::PutSection(n, sy, _) => {
+                if self.put_section(gpu, &e) { return true; }
                 (*n, Some(*sy))
             }
             SceneEvent::Drop(n) => {
                 if let Some(old) = self.nodes.remove(n) {
-                    self.release(old, Span::default());
+                    self.release(&old, Span::default());
                     self.pending.wake();
                 }
                 return true;
@@ -409,6 +470,7 @@ impl Terrain {
             if self.pending.backoff == 0 { self.pending.wake(); }
         }
         if events.is_empty() && (self.pending.is_empty() || self.pending.left == 0) { return; }
+        self.pending.staging.first = self.pending.backoff == 0;
         let mut changed = !events.is_empty();
         // Pre-size the empty buffer when a whole view arrives at once.
         if self.ranges.used == 0 && events.len() > 16 {
@@ -427,11 +489,12 @@ impl Terrain {
             }
         }
         let mut events = events.into_iter();
+        let mut batch_limit = MAX_PUTS;
         while !events.as_slice().is_empty() {
             // Keep the 8 MiB / 128 node upload path. If slots or a contiguous
             // range are scarce, try independently with each node's own space.
             let (mut n, mut count, mut slots) = (0, 0, 0);
-            for e in events.as_slice().iter().take(128) {
+            for e in events.as_slice().iter().take(batch_limit) {
                 let SceneEvent::Put(_, parts) = e else { break };
                 let (len, needed) = requirements(parts);
                 if count + len > 1 << 19 || slots + needed > self.slots.len() { break; }
@@ -439,14 +502,26 @@ impl Terrain {
                 n += 1;
                 count += len;
             }
-            if n > 1 && count > 0 && self.put(gpu, &events.as_slice()[..n], count, slots) {
-                events.nth(n - 1);
-            } else {
-                for e in events.by_ref().take(n.max(1)) {
-                    let e = self.pending.newer(e);
-                    self.single(gpu, e, false);
+            if n > 1 && count > 0 {
+                if self.put(gpu, &events.as_slice()[..n], count, slots) {
+                    events.nth(n - 1);
+                    batch_limit = (batch_limit * 2).min(MAX_PUTS);
+                    continue;
+                }
+                // A fragmented heap can still fit several smaller runs.
+                // Halve in place before falling back to individual writes.
+                // Skip subdivision when staging ran out of memory.
+                if n > 4 && self.pending.backoff == 0 {
+                    batch_limit = n / 2;
+                    continue;
                 }
             }
+            let cap = self.ranges.capacity;
+            for e in events.by_ref().take(n.max(1)) {
+                let e = self.pending.newer(e);
+                self.single(gpu, e, false);
+            }
+            if self.ranges.capacity != cap || n < batch_limit { batch_limit = MAX_PUTS; }
         }
         let mut budget = RETRY_QUADS;
         for _ in 0..RETRY_EVENTS {
@@ -457,6 +532,13 @@ impl Terrain {
             }
         }
         self.pages.flush(&self.section_data);
+        // Keep optional staging memory out of the way of allocation retries.
+        if self.pending.backoff != 0 { self.pending.staging = Default::default(); }
+        // A second compaction must wait for another frame, independently
+        // of the driver's allocation backoff and the batch subdivision path.
+        if matches!(std::mem::take(&mut self.pending.compaction), compact::Pass::Deferred) && self.pending.backoff == 0 {
+            self.pending.wake();
+        }
         if !changed { return; }
         self.stale = true;
         if self.pending.is_empty() { self.pending.backoff = 0; }

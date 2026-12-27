@@ -11,6 +11,10 @@ use glam::{Quat, Vec2, Vec3, vec2, vec3};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 mod wildlife;
+mod bramblehart;
+mod frostfox;
+mod sailwing;
+mod ribbonray;
 use wildlife::{Gait, bend, ease, limb, pulse};
 
 fn sk(s: Skin) -> u32 {
@@ -44,6 +48,7 @@ pub struct Pose {
     pub pitch: f32,
     /// Blend from a planted stance to flight over a takeoff or landing tick.
     pub air: f32,
+    pub attention: f32,
     pub hunting: bool,
     /// Brace, strike, and delayed follow-through overlap at the joints.
     pub ready: f32,
@@ -64,14 +69,16 @@ impl Pose {
         let speed = velocity.with_y(0.0).length();
         let k = c.kind;
         let track = if speed > 0.001 && !matches!(k, Kind::Arrow | Kind::Barb | Kind::Glimmerfin | Kind::Lanternmoth | Kind::Gloam | Kind::Tuftling) {
-            let (sin, cos) = (c.last_yaw + (c.yaw - c.last_yaw) * alpha).sin_cos();
+            let delta = (c.yaw - c.last_yaw + PI).rem_euclid(TAU) - PI;
+            let (sin, cos) = (c.last_yaw + delta * alpha).sin_cos();
             vec2(-velocity.x * cos - velocity.z * sin, velocity.x * sin - velocity.z * cos) / speed
         } else {
             Vec2::ZERO
         };
         let pitch = match k {
             Kind::Arrow | Kind::Barb => c.pitch,
-            Kind::Glimmerfin => (velocity.y * 0.42).clamp(-0.44, 0.44),
+            Kind::Glimmerfin | Kind::Ribbonray => (velocity.y * 0.42).clamp(-0.44, 0.44),
+            Kind::Sailwing => (velocity.y * 0.18).clamp(-0.48, 0.46),
             Kind::Lanternmoth => (velocity.y * 0.23).clamp(-0.23, 0.23),
             // Hold the incoming angle through the landing tick. The air
             // blend releases it, so folding doesn't restart at touchdown.
@@ -117,6 +124,7 @@ impl Pose {
             pace: (speed / (k.traits().speed as f32).max(0.1)).min(1.3),
             pitch,
             air,
+            attention: ease(c.attention_at(alpha * dt)),
             hunting,
             ready,
             lunge: pulse(t, hit, hold, end),
@@ -127,7 +135,7 @@ impl Pose {
     }
 
     fn rest(&self) -> f32 {
-        (1.0 - ease(self.pace * 3.0)) * (1.0 - self.air) * (1.0 - self.recoil)
+        (1.0 - ease(self.pace * 3.0)) * (1.0 - self.air) * (1.0 - self.recoil) * (1.0 - self.attention)
     }
 }
 
@@ -143,6 +151,10 @@ pub fn draw(s: &mut Stage, k: Kind, p: &Pose) {
         Kind::Thornling => thornling(s, p),
         Kind::Cinderhound => cinderhound(s, p),
         Kind::Colossus => colossus(s, p),
+        Kind::Bramblehart => bramblehart::draw(s, p),
+        Kind::Frostfox => frostfox::draw(s, p),
+        Kind::Sailwing => sailwing::draw(s, p),
+        Kind::Ribbonray => ribbonray::draw(s, p),
         Kind::Arrow | Kind::Barb => missile(s, k, p),
         Kind::Drop | Kind::Falling => {}
     }
@@ -151,7 +163,7 @@ pub fn draw(s: &mut Stage, k: Kind, p: &Pose) {
 // The stage is eye-relative. Omit small accents on distant flocks and
 // schools, retaining the silhouettes, wing beats and luminous markings.
 fn close(s: &Stage) -> bool {
-    s.at.w_axis.truncate().length_squared() < 28.0 * 28.0
+    s.distance_squared() < 28.0 * 28.0
 }
 
 fn mossback(s: &mut Stage, p: &Pose) {

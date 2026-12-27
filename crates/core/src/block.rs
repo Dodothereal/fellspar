@@ -263,14 +263,16 @@ fn model(n: &str, m: Model, t: Tex) -> BlockDef {
 }
 
 macro_rules! blocks {
-    ($($ID:ident => $def:expr),* $(,)?) => {
-        #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
-        #[repr(u16)]
-        enum Index { $($ID),* }
-        /// Numeric ids of the hand-written blocks.
-        pub mod id { $(pub const $ID: u16 = super::Index::$ID as u16;)* }
-        fn written_defs() -> Vec<BlockDef> {
-            vec![$({ let mut d: BlockDef = $def; d.key = stringify!($ID).to_ascii_lowercase(); d }),*]
+    ($group:ident, $first:literal; $($ID:ident => $def:expr),* $(,)?) => {
+        mod $group {
+            use super::*;
+            #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+            #[repr(u16)]
+            enum Index { $($ID),* }
+            $(pub const $ID: u16 = $first + Index::$ID as u16;)*
+            pub(super) fn defs() -> Vec<BlockDef> {
+                vec![$({ let mut d: BlockDef = $def; d.key = stringify!($ID).to_ascii_lowercase(); d }),*]
+            }
         }
     };
 }
@@ -278,6 +280,7 @@ macro_rules! blocks {
 use Tex as T;
 
 blocks! {
+    original, 0;
     AIR => BlockDef::new("Air", Shape::Air, T::Missing).replaceable().hidden(),
 
     // Bedded rock
@@ -449,6 +452,29 @@ blocks! {
     CHIME => BlockDef::new("Chime", Shape::Cube, T::ChimeSide).hard(1.0).tool(Tool::Axe, 0).sound(Sound::Wood),
 }
 
+// Each group starts after the preceding group's generated shapes. IDs
+// 145..=193 are already in use by the original slabs, stairs and rails.
+blocks! {
+    houses, 194;
+    LIME_PLASTER => rock("Lime Plaster", T::LimePlaster, 1.2, 0),
+    TIMBER_FRAME => wood("Timber Frame", T::TimberFrame).ends(T::Joinery),
+    BOUND_BEAM => log("Copperbound Beam", T::BoundBeam, T::BeamEnd),
+    CLAY_ROOF => rock("Clay Roof Tile", T::ClayRoof, 1.6, 0),
+    SLATE_SHINGLE => rock("Slate Shingle", T::SlateShingle, 2.0, 0),
+    RIVER_PAVING => rock("River Paving", T::RiverPaving, 1.8, 0),
+    SUNBELL_MOSAIC => rock("Sunbell Mosaic", T::SunbellMosaic, 1.6, 0),
+    PARQUET => wood("Herringbone Parquet", T::Parquet),
+    WOVEN_RUSHES => BlockDef::new("Woven Rushes", Shape::Cube, T::WovenRushes).hard(0.6).tool(Tool::Sickle, 0).sound(Sound::Sward),
+    LATTICE_GLASS => glass("Lattice Glass", T::LatticeGlass),
+    WICKLIGHT => wood("Wicklight Panel", T::Wicklight).hard(0.8).emit(12, 8, 4),
+    BOOKSHELF => wood("Bookshelf", T::Joinery).front(T::Bookshelf),
+}
+
+/// Numeric ids of the hand-written blocks.
+pub mod id {
+    pub use super::{houses::*, original::*};
+}
+
 /// Blocks that also come as slabs, stairs and rails.
 const CARVABLE: &[(u16, bool)] = &[
     (id::FELLSTONE, false),
@@ -469,6 +495,13 @@ const CARVABLE: &[(u16, bool)] = &[
     (id::FEN_PLANK, true),
     (id::THATCH, false),
     (id::COPPER_PLATE, false),
+];
+
+const HOUSE_CARVABLE: &[(u16, bool)] = &[
+    (id::CLAY_ROOF, false),
+    (id::SLATE_SHINGLE, false),
+    (id::RIVER_PAVING, false),
+    (id::PARQUET, false),
 ];
 
 // Per-block flag bits for hot loops.
@@ -505,12 +538,11 @@ pub fn reg() -> &'static Registry {
 
 impl Registry {
     fn build() -> Registry {
-        let mut defs = written_defs();
-        assert!(defs.len() <= 256, "hand-written blocks must stay byte sized");
+        let mut defs = Vec::new();
         let mut slab = Box::new([0u16; MAX_BLOCKS]);
         let mut stair = Box::new([0u16; MAX_BLOCKS]);
         let mut fence = Box::new([0u16; MAX_BLOCKS]);
-        for &(base, rail) in CARVABLE {
+        let mut carve = |defs: &mut Vec<BlockDef>, (base, rail): (u16, bool)| {
             let b = defs[base as usize].clone();
             let short = b.name.replace(" Planks", "");
             let mut add = |suffix: &str, label: String, shape: Shape, table: &mut [u16; MAX_BLOCKS]| {
@@ -528,6 +560,17 @@ impl Registry {
             add("stair", format!("{short} Stairs"), Shape::Stair, &mut stair);
             if rail {
                 add("rail", format!("{short} Rail"), Shape::Fence, &mut fence);
+            }
+        };
+        for (first, group, carvings) in [
+            (id::AIR, original::defs(), CARVABLE),
+            (id::LIME_PLASTER, houses::defs(), HOUSE_CARVABLE),
+        ] {
+            assert_eq!(defs.len(), first as usize, "block group would renumber existing IDs");
+            defs.extend(group);
+            assert!(defs.len() <= 256, "hand-written blocks must stay byte sized");
+            for &entry in carvings {
+                carve(&mut defs, entry);
             }
         }
         assert!(defs.len() <= MAX_BLOCKS);
@@ -612,6 +655,11 @@ impl Registry {
                 2 => face >= 4,
                 _ => face == 2 || face == 3,
             };
+            // Side UVs run up the wall, floor UVs run along Z. Turn the
+            // copper straps with the beam so each band meets at the edge.
+            if i == id::BOUND_BEAM as usize && !end && (m == 1 || (m == 2 && face < 2)) {
+                return T::BeamAcross as u16;
+            }
             return self.tex[i][if end { 2 } else { 0 }];
         }
         if d.faces_player && face != 2 && face != 3 {
@@ -923,6 +971,35 @@ pub fn cutout_model(s: State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_save_ids_still_name_the_same_blocks() {
+        let keys: Vec<String> = serde_json::from_str(include_str!("../tests/fixtures/v0.1.0/blocks.json")).unwrap();
+        assert_eq!(keys.len(), id::LIME_PLASTER as usize);
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(reg().def(i as u16).key, *key, "block {i}");
+        }
+    }
+
+    #[test]
+    fn beams_and_shelves_turn_with_placement() {
+        let r = reg();
+        for (axis, faces) in [
+            (0, [T::BoundBeam, T::BeamEnd, T::BoundBeam]),
+            (1, [T::BeamEnd, T::BeamAcross, T::BeamAcross]),
+            (2, [T::BeamAcross, T::BoundBeam, T::BeamEnd]),
+        ] {
+            for f in 0..6 {
+                assert_eq!(r.face_tex(with_meta(id::BOUND_BEAM, axis), f), faces[f / 2] as u16);
+            }
+        }
+        for (m, front) in FACING_FACE.into_iter().enumerate() {
+            for f in 0..6 {
+                let expected = if f == front { T::Bookshelf } else { T::Joinery };
+                assert_eq!(r.face_tex(with_meta(id::BOOKSHELF, m as u16), f), expected as u16);
+            }
+        }
+    }
 
     #[test]
     fn keys_are_unique_and_ids_fit() {

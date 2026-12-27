@@ -8,6 +8,32 @@ fn settings() -> Settings {
 }
 
 #[test]
+fn a_zoomed_bow_follows_the_string_through_release_then_lowers() {
+    let mut p = Player::new(DVec3::new(0.5, 120.0, 0.5), Mode::Shape);
+    p.pack.slots[p.held] = Stack::new(it::BOW, 1);
+    let sim = Sim::new(World::new(2026), p);
+    let mut s = Session::assemble(sim, None, "Bow".into(), 2026, &settings(), false);
+    s.zoom(true, 0.2, 3.5);
+    let draw = |s: &Session| {
+        let mut stage = Stage::default();
+        s.draw_hand(&mut stage, &Scene::default(), 1.0);
+        (stage.list.len(), stage.hand_aim)
+    };
+    assert_eq!(draw(&s), (0, 0.0));
+    assert!(s.bow(true, true, 0.9));
+    assert_eq!(draw(&s).1, 1.0);
+    s.bow(false, false, 0.01);
+    assert_eq!(s.sim.draw, 0.0);
+    s.motion.update(0.035, &s.sim.player, true, false);
+    let (boxes, aim) = draw(&s);
+    assert!(boxes > 0 && aim == 1.0);
+    s.motion.update(0.135, &s.sim.player, true, false);
+    assert!((0.01..0.99).contains(&draw(&s).1));
+    s.motion.update(0.08, &s.sim.player, true, false);
+    assert_eq!(draw(&s), (0, 0.0));
+}
+
+#[test]
 fn failed_crossing_preserves_the_world_and_an_interrupted_return_rechecks_the_floor() {
     let dir = std::env::temp_dir().join(format!("fellspar-transit-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -71,9 +97,8 @@ fn unreadable_destination_cannot_strand_the_player_in_a_different_dimension() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn a_destroyed_island_cannot_leave_the_player_in_a_rescue_loop() {
-    let mut world = World::in_dimension(2026, Dimension::Aether);
+fn empty_column(dimension: Dimension) -> World {
+    let mut world = World::in_dimension(2026, dimension);
     let pos = ColPos::new(0, 0);
     let col = Column {
         pos, blocks: std::array::from_fn(|_| Arc::new(Blocks::Uniform(id::AIR))),
@@ -82,6 +107,39 @@ fn a_destroyed_island_cannot_leave_the_player_in_a_rescue_loop() {
     };
     let light = std::array::from_fn(|_| Arc::new(Light::Uniform(15)));
     world.columns.insert(pos, Loaded { col: Arc::new(col), light: Some(Arc::new(light)), rev: 0, edited: 0, unsaved: false, shown: 0 });
+    world
+}
+
+#[test]
+fn a_fast_pick_keeps_moving_between_short_digs_and_stops_in_air() {
+    let mut world = empty_column(Dimension::Surface);
+    for z in 12..=15 { world.set(16, 137, z, id::FELLSTONE); }
+    let mut p = Player::new(DVec3::new(16.5, 136.0, 16.5), Mode::Wander);
+    p.yaw = 0.0;
+    p.pitch = 0.0;
+    p.contact.floor = true;
+    p.pack.slots[0] = Stack::new(it::STARSTEEL_PICK, 1);
+    let mut s = Session::assemble(Sim::new(world, p), None, "Pick".into(), 2026, &settings(), false);
+    let (mut strokes, mut broken) = (0, 0);
+    let dt = 1.0 / 120.0;
+    for i in 0..165 {
+        s.strike(dt, i == 0);
+        for event in &s.sim.events {
+            assert!(!matches!(event, Event::Dug { .. }), "fixture must mine faster than the chip interval");
+            if matches!(event, Event::Broke { .. }) { broken += 1; }
+        }
+        s.hear(&mut None);
+        if s.hands.swing == Some(0.0) { strokes += 1; }
+        s.hands.update(dt, s.sim.player.holding(), false);
+    }
+    assert_eq!(broken, 4);
+    assert!((3..=4).contains(&strokes), "got {strokes} strokes");
+    assert_eq!(s.hands.swing, None);
+}
+
+#[test]
+fn a_destroyed_island_cannot_leave_the_player_in_a_rescue_loop() {
+    let world = empty_column(Dimension::Aether);
     let home = DVec3::new(16.5, 136.0, 16.5);
     let sim = Sim::new(world, Player::new(home, Mode::Wander));
     let mut s = Session::assemble(sim, None, "Void".into(), 2026, &settings(), false);
@@ -188,4 +246,21 @@ fn first_open_of_a_legacy_save_preserves_the_original_through_travel() {
     }
     assert!(!dir.join("backup-v0.1.0-1").exists());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn birds_above_the_lens_remain_visible_to_the_lake() {
+    let eye = DVec3::new(0.5, 1.5, 0.5);
+    let p = Player::new(eye - DVec3::Y * 1.62, Mode::Shape);
+    let mut sim = Sim::new(World::new(2026), p);
+    sim.creatures.push(Creature::new(Kind::Sailwing, eye + DVec3::new(0.0, 8.5, -24.0), 57));
+    let mut set = settings();
+    let s = Session::assemble(sim, None, "Bird".into(), 2026, &set, false);
+    let scene = Scene { eye, pitch: -30.0_f32.to_radians(), ..Default::default() };
+    let mut stage = Stage::default();
+    s.populate(&mut stage, &scene, 16.0 / 9.0, false, &set);
+    assert!(stage.world_end > 0);
+    set.reflections = 1;
+    s.populate(&mut stage, &scene, 16.0 / 9.0, false, &set);
+    assert_eq!(stage.world_end, 0);
 }

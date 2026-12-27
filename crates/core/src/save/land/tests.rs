@@ -217,7 +217,7 @@ fn waiting_on_one_region_does_not_block_unrelated_workers() {
     let guard = busy.lock().unwrap();
     let (send, receive) = mpsc::channel();
     thread::scope(|s| {
-        let flush = s.spawn(|| v.flush(&v.snapshot("After", 1, &sim).unwrap().header));
+        let flush = s.spawn(|| v.flush(&v.snapshot("After", 1, &sim).unwrap().header, None));
         let start = std::time::Instant::now();
         while Arc::strong_count(&busy) < 3 && start.elapsed() < Duration::from_secs(3) {
             thread::yield_now();

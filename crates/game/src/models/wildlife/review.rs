@@ -8,9 +8,8 @@ use fellspar_core::stream::StreamConfig;
 use glam::DVec3;
 
 #[test]
-#[ignore = "requires a GPU and a writable FELLSPAR_HOME"]
+#[ignore = "requires a GPU"]
 fn pose_sheets() {
-    let dir = std::path::PathBuf::from(std::env::var_os("FELLSPAR_HOME").unwrap());
     let (w, h) = (2100, 300);
     let config = StreamConfig { detail: 2.0, horizon: 640.0, workers: 2 };
     let mut st = Studio::new(2026, w, h, config, Quality { shadow_size: 1024, cascades: 2, ..Default::default() });
@@ -24,7 +23,8 @@ fn pose_sheets() {
     let hunters = [Gloam, Shardback, Thornling, Cinderhound, Colossus];
     for (name, kinds) in [
         ("stride", walkers), ("strike", hunters), ("rest", [Mossback, Tuftling, Stiltstrider, Shardback, Cinderhound]),
-        ("air", [Tuftling, Glimmerfin, Lanternmoth, Stiltstrider, Cinderhound]), ("hurt", hunters)
+        ("air", [Tuftling, Glimmerfin, Lanternmoth, Stiltstrider, Cinderhound]), ("hurt", hunters),
+        ("coast", [Bramblehart, Frostfox, Sailwing, Ribbonray, Stiltstrider]),
     ] {
         let mut pixels = Vec::new();
         // Keep the eye on the same level for each row so the front of
@@ -41,6 +41,8 @@ fn pose_sheets() {
                 Shardback => (2.25, 0.88), Cinderhound => (2.36, 1.50), Colossus => (4.72, 2.08),
                 Gloam => (2.68, 1.0), Lanternmoth => (1.08, 1.0), Glimmerfin => (0.85, 1.0),
                 Tuftling => (if name == "air" { 1.42 } else { 0.96 }, 1.0),
+                Bramblehart => (2.65, 1.8), Frostfox => (1.86, 1.22),
+                Sailwing => (2.10, 0.72), Ribbonray => (1.97, 0.80),
                 _ => unreachable!(),
             };
             let y = -0.417;
@@ -58,6 +60,14 @@ fn pose_sheets() {
                 let mut rise = 0.0;
                 match name {
                     "rest" => c.age = t * 8.0,
+                    "coast" if kind.traits().flies || kind.traits().swims => {
+                        c.contact.floor = false;
+                        c.age = 1.2 + t * 0.96;
+                        c.vel.z = -kind.traits().speed;
+                        c.vel.y = (t as f64 * 2.0 - 1.0) * 1.4;
+                        c.stride = t * stride;
+                        rise = 0.36;
+                    }
                     "air" => {
                         c.contact.floor = col == 0 || col == 6;
                         c.vel.y = if c.contact.floor { 0.0 } else { 5.2 * (1.0 - 2.0 * t as f64) };
@@ -89,6 +99,6 @@ fn pose_sheets() {
             for _ in 0..7 { st.frame(&scene); }
             pixels.extend_from_slice(&read_pixels(&st.renderer.gpu, &st.target));
         }
-        crate::save_png(dir.join(format!("wildlife-{name}.png")).to_str().unwrap(), w, h * 5, &pixels);
+        crate::models::preview::check_still(&format!("wildlife-{name}"), w, h * 5, &pixels);
     }
 }

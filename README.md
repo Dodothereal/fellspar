@@ -15,11 +15,11 @@
   <a href="#development">Development</a>
 </p>
 
-![Arriving in a meadow by the sea](docs/images/arrival.jpg)
+![A lamplit boathouse and a rising moon reflected in Coral Shoals](docs/images/boathouse.png)
 
 ## Play
 
-The links below point to the latest published release. The guide and screenshots describe the 0.2.0 source in this checkout.
+These links point to the latest published release. This guide describes the 0.3.0 source in this checkout. See the [build instructions](#build-from-source) to play changes that have yet to ship.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
@@ -28,9 +28,31 @@ The links below point to the latest published release. The guide and screenshots
 
 The Windows build is cross-compiled and unsigned. The Mac app is ad hoc signed and has no Apple notarization. Your operating system may warn on first launch. Check the [release notes and checksums](https://github.com/Dodothereal/fellspar/releases/latest) for testing details.
 
-Choose **New world**. **Wander** starts with an empty satchel. **Shape** gives you flight and a catalogue of building materials. Try seed `2026` for the meadow above. Press **H** for an illustrated guide that pauses the world.
+Choose **New world**. **Wander** starts with an empty satchel. **Shape** gives you flight and a catalogue of building materials. Try seed `2026` to start in a meadow by the sea. Press **H** for an illustrated guide that pauses the world.
 
-The screenshots come from scripted play. The walkthrough uses a stocked hotbar and fixed 60 Hz input. In the live game the counter measures rendered frames.
+The screenshots come from scripted play. The walkthroughs use a stocked hotbar and fixed 60 Hz input. In the live game the counter measures rendered frames.
+
+### Watch the shore
+
+Hold **Z** to bring distant animals into focus. The view moves in smoothly and your mouse slows down for finer control. Release **Z** to return to your usual field of view. You can draw a bow while zoomed in.
+
+Watch for grazing Brambleharts in the meadow. Keep a little distance and listen for their calls. Frostfoxes hunt in snowy country. Follow a Sailwing out over the coast, then dive to look for schools of Ribbonrays. Press **H**, then **9** for field marks and habitats.
+
+<p>
+  <img src="docs/images/brambleharts.png" width="49%" alt="A pair of Brambleharts looking up from the meadow at the sound of the player">
+  <img src="docs/images/frostfox.png" width="49%" alt="A blue and white Frostfox raising its muzzle in a snowy clearing">
+</p>
+
+At the water's edge, **World** reflections show the underside of islands even when they are above the top of the screen. Underwater, look straight up for the sky. A shallow viewing angle shows reflections of the seabed. The two moons move and change phase on different schedules.
+
+<p>
+  <img src="docs/images/shoals.png" width="49%" alt="Suspended islands mirrored in the ripples above a kelp bed">
+  <img src="docs/images/surfacing.png" width="49%" alt="A view up through the surface toward the boathouse at dusk">
+</p>
+
+### Build a lakeside home
+
+Press **H**, then **0** for the building guide. Try copperbound beams with timber frames and lime plaster. Add lattice glass, a bookshelf and a wicklight panel to light the room. Finish with woven rushes, a sunbell mosaic and herringbone parquet. You can also cut parquet, river paving, clay roof tiles and slate shingles into stairs and slabs. All 20 additions are craftable in Wander and available in Shape.
 
 ### A first day in Wander
 
@@ -44,7 +66,10 @@ The screenshots come from scripted play. The walkthrough uses a stocked hotbar a
 
 Plan for darkness before your first night. Place lights around your bench and keep a weapon on the hotbar. Hold Shift to stop at the edge of a ledge when building.
 
-![A lit kiln, workbench and an approaching creature after dark](docs/images/night.jpg)
+<p>
+  <img src="docs/images/night.jpg" width="49%" alt="A lit kiln, workbench and an approaching creature after dark">
+  <img src="docs/images/moonrise.png" width="49%" alt="Two cratered moons rising over the lake">
+</p>
 
 ### Travel
 
@@ -72,28 +97,37 @@ Drag the atlas to pan, scroll to zoom and right-click to place or clear a compas
 | Walk, jump, crouch, sprint | W A S D, Space, Shift, Ctrl or R |
 | Mine or attack, place or use, pick block | Left, right, middle mouse button |
 | Draw and fire a bow | Hold right mouse, then release |
+| Zoom in | Hold Z |
 | Select hotbar slot | Mouse wheel or 1 through 0 |
 | Satchel and crafting | E or Tab |
 | Move a stack, split a stack, quick move | Left-click, right-click, Shift-click |
 | Divide a held stack evenly, leave one per slot | Left-drag, right-drag |
 | Swap an inventory slot with the hotbar | Hover the slot and press 1 through 0 |
 | Atlas and dimension travel | M |
-| Field guide | H, then arrow keys or 1 through 8 |
+| Field guide | H, then arrow keys or 1 through 0 |
 | Drop one, drop stack | Q, Ctrl+Q |
 | Fly in Shape mode | F or double-tap Space |
 | Console and command history | / or T, then Up or Down |
 | Hide interface, diagnostics, full screen | F1, F3, F11 |
 | Pause and settings | Esc |
 
-The top-left FPS counter is on by default. **Settings** lets you hide it, turn off walking sway, change interface size and brightness, and tune rendering quality. Reduce **Full detail** to lighten the load on world generation. Lower **Resolution** or **Shadows** to reduce graphics work.
+### Tune performance and motion
+
+Press **Esc** and open **Settings**. The top-left FPS counter is on by default. **F3** shows more detail.
+
+- **Magnification** sets the strength of the Z lens from 1.5× to 8×. The default is 3.5×. **Hand motion** controls the idle and walking movement of the held item. **Walking sway** controls the camera.
+- **Reflections** defaults to **World**. **Screen** uses scenery already in view. **Sky** is the lightest setting. Lower **Shadows** to reduce graphics work and **Full detail** to generate fewer nearby columns.
+- **Night light** brings up the ambient light on the Surface after sunset. Leave it at zero for the original dark skies or move it to 100% for the brighter nights from 0.2.0. **Brightness** adjusts the entire view.
+- **Frame limit** caps gameplay FPS. **Auto FPS** is off by default. Set a target to let the game adjust the resolution of the 3D view during sustained slowdowns. **Scale** sets the upper limit. Text and menus stay at the window's native resolution. A lower frame cap or synced display refresh limits the target.
+- **Wildlife** sets the natural spawn budget, including a reserve for night creatures. **Particles** adjusts effects such as sparks and rain.
 
 ### Worlds and backups
 
 Worlds and settings live in `%APPDATA%\Fellspar` on Windows and `~/Library/Application Support/Fellspar` on macOS. Set `FELLSPAR_HOME` to use another folder. Under **Worlds**, archiving a world is reversible. Permanent deletion is a separate action in the archive.
 
-When you first open a 0.1.0 world, the game saves a playable copy in `backup-v0.1.0` inside that world before upgrading it. If the name is taken by a different copy, a number is added. A failed backup stops the upgrade. Old saves start on the Surface.
+When you first open a 0.1.0 or 0.2.0 world, the game makes a playable copy in `backup-v0.1.0` or `backup-v0.2.0` inside that world before upgrading it. If the name is taken by a different copy, a number is added. A failed backup stops the upgrade. Browsing the world list leaves the saves alone.
 
-Use 0.2.0 for the upgraded world. Earlier versions cannot preserve the extra dimensions. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds`. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.
+Open the upgraded world with 0.3.0. Earlier versions cannot read the new animals and building materials. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds` before using the older version. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.
 
 <p>
   <img src="docs/images/mirefen.jpg" width="49%" alt="Trees in the Mirefen">
@@ -127,8 +161,10 @@ cargo run --release --locked -- bench
 The playtest drives the game with simulated input and requires a GPU. Run `cargo run --release --locked -- help` for screenshot and audio export commands. To record a fixed-step walkthrough with the actual renderer and stereo mixer, set `FELLSPAR_CAPTURE` to an output folder and run the test below. It uses FFmpeg from your path or `FELLSPAR_FFMPEG`. Omit `FELLSPAR_CAPTURE` to run the test without video encoding.
 
 ```sh
-cargo test --profile fast --locked -p fellspar playtest::walkthrough -- --ignored --nocapture
+cargo test --profile fast --locked -p fellspar playtest::walkthrough -- --ignored --test-threads=1 --nocapture
 ```
+
+Filter on `along_the_tide` for the coastal route. It begins with a natural herd on seed `2026`, then stages encounters with the other animals and builds a boathouse in a temporary world. The game runs each animal's movement, animation and sound. Use `FELLSPAR_STILLS` instead of `FELLSPAR_CAPTURE` for stills without FFmpeg.
 
 Run the rendering, input and audio tests on a machine with a supported GPU using `cargo test --workspace --locked --profile fast -- --ignored --test-threads=1`. Rebuild the artwork in this guide with `fellspar icon assets/logo.png --size 512` and `fellspar icon assets/wordmark.png --wordmark --size 1152`.
 

@@ -3,6 +3,8 @@
 pub mod actors;
 pub mod gpu;
 mod horizon;
+mod reflection;
+mod shadow_clip;
 pub mod sky;
 pub mod terrain;
 pub mod ui;
@@ -15,7 +17,7 @@ use fellspar_core::worldgen::Dimension;
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use gpu::{Gpu, view};
 use std::sync::{Arc, Mutex};
-use terrain::{DrawLists, Frustum, PER_DRAW, Run, Terrain, ViewSet};
+use terrain::{DrawLists, Frustum, PER_DRAW, Reflection, Run, Terrain, ViewSet};
 use wgpu::TextureFormat as Fmt;
 
 const DEPTH: Fmt = Fmt::Depth32Float;
@@ -57,6 +59,10 @@ struct FrameData {
     r0: Vec4,
     rx: Vec4,
     ry: Vec4,
+    reflection: Mat4,
+    inv_reflection: Mat4,
+    mirror_eye: Vec4,
+    hand_reproject: Mat4,
 }
 
 /// Where the camera is and what the air is like.
@@ -79,7 +85,10 @@ pub struct Scene {
     pub flash: f32,
     /// 0 open air, 1 water, 2 emberflow.
     pub submerged: u8,
+    /// Blocks to the top of the fluid column at the interpolated eye.
+    pub immersion: f32,
     pub exposure: f32,
+    pub night_fill: f32,
     pub horizon: f32,
     /// Colour and strength of a full-screen wash, for damage and sleep.
     pub wash: [f32; 4],
@@ -102,7 +111,9 @@ impl Default for Scene {
             snow: 0.0,
             flash: 0.0,
             submerged: 0,
+            immersion: 0.0,
             exposure: 1.0,
+            night_fill: 0.0,
             horizon: 8192.0,
             wash: [0.0; 4],
         }
@@ -110,10 +121,47 @@ impl Default for Scene {
 }
 
 impl Scene {
+    /// Use the eye that will actually be rendered, including bob and
+    /// interpolation. Player physics can be a tick ahead at the waterline.
+    pub fn in_world(mut self, world: &fellspar_core::world::World) -> Self {
+        use fellspar_core::{block::id, physics::fluid_top};
+        let p = self.eye.floor().as_ivec3();
+        self.submerged = 0;
+        self.immersion = 0.0;
+        if let Some((fluid, mut top)) = fluid_top(world, p.x, p.y, p.z).filter(|(_, top)| *top > self.eye.y) {
+            self.submerged = if fluid == id::WATER { 1 } else { 2 };
+            // The liquid is optically opaque beyond this point. Bound the
+            // scan even in an arbitrarily high, player-built water column.
+            if fluid == id::WATER {
+                for y in p.y + 1..=p.y + 128 {
+                    if top < y as f64 { break; }
+                    let Some((id::WATER, next)) = fluid_top(world, p.x, y, p.z) else { break };
+                    top = next;
+                }
+            }
+            self.immersion = (top - self.eye.y) as f32;
+        }
+        self
+    }
+
     pub fn forward(&self) -> Vec3 {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         Vec3::new(sy * cp, sp, -cy * cp)
+    }
+
+    fn view(&self, forward: Vec3) -> Mat4 {
+        let up = Vec3::Y * self.roll.cos() + forward.cross(Vec3::Y).normalize_or_zero() * self.roll.sin();
+        look_along(forward, up)
+    }
+
+    pub fn frustum(&self, aspect: f32) -> Frustum {
+        Frustum::new(&(perspective(self.fov_y, aspect, 0.06) * self.view(self.forward())))
+    }
+
+    pub fn water_frustum(&self, aspect: f32) -> Frustum {
+        let fov = 2.0 * reflection::guard((self.fov_y * 0.5).tan()).atan();
+        Frustum::new(&(perspective(fov, aspect, 0.05) * self.view(self.forward())))
     }
 }
 
@@ -124,34 +172,65 @@ pub struct Quality {
     pub cascades: usize,
     pub taa: bool,
     pub bloom: bool,
+    /// 0 sky only, 1 screen-space, 2 mirrored landscape.
+    pub reflections: u8,
     /// Internal resolution relative to the output.
     pub scale: f32,
 }
 
 impl Default for Quality {
     fn default() -> Self {
-        Quality { shadow_size: 2048, cascades: 4, taa: true, bloom: true, scale: 1.0 }
+        Quality { shadow_size: 2048, cascades: 4, taa: true, bloom: true, reflections: 2, scale: 1.0 }
     }
+}
+
+fn color_target(format: Fmt, blend: Option<wgpu::BlendState>) -> Option<wgpu::ColorTargetState> {
+    Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })
+}
+
+// Keep a copy of the scene for refraction. When temporal smoothing
+// and animated subjects coincide, mark their visible pixels too. Omit
+// the third attachment entirely for still landscapes and light settings.
+type ScenePipelines = [wgpu::RenderPipeline; 2];
+
+fn scene_pipelines(gpu: &Gpu, make: impl Fn(&[Option<wgpu::ColorTargetState>]) -> wgpu::RenderPipeline) -> ScenePipelines {
+    let scene = color_target(gpu.scene_format(), None);
+    let targets = [scene.clone(), scene, color_target(Fmt::R8Unorm, None)];
+    [make(&targets[..2]), make(&targets)]
+}
+
+struct TargetLayouts {
+    water: wgpu::BindGroupLayout,
+    contact: wgpu::BindGroupLayout,
+    post: wgpu::BindGroupLayout,
 }
 
 struct Targets {
     size: (u32, u32),
     finish_flags: u32,
-    hdr: wgpu::Texture,
-    copy: wgpu::Texture,
+    background: wgpu::TextureView,
     depth: wgpu::TextureView,
     hdr_view: wgpu::TextureView,
+    moving: wgpu::TextureView,
     history: [wgpu::TextureView; 2],
     bloom: Vec<wgpu::TextureView>,
     water_bind: wgpu::BindGroup,
-    taa_bind: [wgpu::BindGroup; 2],
+    contact_bind: wgpu::BindGroup,
+    reflected: wgpu::TextureView,
+    window: wgpu::TextureView,
+    reflected_actors: wgpu::TextureView,
+    reflected_depth: wgpu::TextureView,
+    taa_bind: [[wgpu::BindGroup; 2]; 2],
     /// By source: either history buffer, or the raw scene.
     down_bind: [Vec<wgpu::BindGroup>; 3],
     up_bind: Vec<wgpu::BindGroup>,
     final_bind: [wgpu::BindGroup; 3],
 }
 
+type ShadowDraw = (usize, Frustum, Option<shadow_clip::Clip>);
+
 struct Cascade {
+    clip: Option<shadow_clip::Clip>,
     /// Matrix for positions relative to `eye`.
     matrix: Mat4,
     eye: DVec3,
@@ -172,6 +251,7 @@ pub struct GpuTimes {
     pub shadow: f32,
     pub opaque: f32,
     pub blend: f32,
+    pub mirror: f32,
     pub post: f32,
     pub total: f32,
 }
@@ -182,9 +262,9 @@ struct Timing {
     read: wgpu::Buffer,
     busy: Arc<Mutex<Option<bool>>>,
     period: f32,
-    stages: [bool; 5],
+    stages: [bool; STAGES as usize],
 }
-const STAGES: u32 = 5;
+const STAGES: u32 = 6;
 
 /// Keep the scene and its overlay in the same submission. Map profiling
 /// results only after the resolve commands have reached the queue.
@@ -221,13 +301,19 @@ pub struct Renderer {
     far_smp: wgpu::Sampler,
     cascade_layout: wgpu::BindGroupLayout,
     cascades: Vec<Cascade>,
-    water_layout: wgpu::BindGroupLayout,
-    post_layout: wgpu::BindGroupLayout,
-    opaque: wgpu::RenderPipeline,
-    distant: wgpu::RenderPipeline,
-    cutout: wgpu::RenderPipeline,
+    redraws: Vec<ShadowDraw>,
+    #[cfg(test)]
+    unpruned_shadows: bool,
+    target_layouts: TargetLayouts,
+    opaque: ScenePipelines,
+    cutout: ScenePipelines,
     blend: wgpu::RenderPipeline,
-    sky_pipe: wgpu::RenderPipeline,
+    contact: wgpu::RenderPipeline,
+    reflect_land: wgpu::RenderPipeline,
+    window_land: wgpu::RenderPipeline,
+    reflect_sky: wgpu::RenderPipeline,
+    mirror: reflection::Mirror,
+    sky_pipe: ScenePipelines,
     shadow_pipe: wgpu::RenderPipeline,
     shadow_cut: wgpu::RenderPipeline,
     taa: wgpu::RenderPipeline,
@@ -242,6 +328,7 @@ pub struct Renderer {
     /// Frames since history was last reset.
     settled: u32,
     last: Option<(Mat4, DVec3)>,
+    last_grip: Option<(u16, Mat4)>,
 }
 
 fn entry(binding: u32, vis: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
@@ -303,10 +390,19 @@ impl Renderer {
             ],
         );
         let cascade_layout = layout("cascade", &[entry(0, S::VERTEX, uniform())]);
-        let water_layout = layout("water", &[entry(0, S::FRAGMENT, texture(D::D2, false)), entry(1, S::FRAGMENT, texture(D::D2, true)), entry(2, S::FRAGMENT, sampler)]);
+        let water_layout = layout("water", &[
+            entry(0, S::FRAGMENT, texture(D::D2, false)),
+            entry(1, S::FRAGMENT, texture(D::D2, true)),
+            entry(2, S::FRAGMENT, sampler),
+            entry(3, S::FRAGMENT, texture(D::D2, false)),
+            entry(4, S::FRAGMENT, texture(D::D2, false)),
+            entry(5, S::FRAGMENT, texture(D::D2, false)),
+        ]);
+        let contact_layout = layout("ground depth", &[entry(1, S::FRAGMENT, texture(D::D2, true))]);
         let post_layout = layout(
             "post",
-            &[entry(0, S::FRAGMENT, texture(D::D2, false)), entry(1, S::FRAGMENT, sampler), entry(2, S::FRAGMENT, texture(D::D2, false)), entry(3, S::FRAGMENT, texture(D::D2, true))],
+            &[entry(0, S::FRAGMENT, texture(D::D2, false)), entry(1, S::FRAGMENT, sampler), entry(2, S::FRAGMENT, texture(D::D2, false)),
+              entry(3, S::FRAGMENT, texture(D::D2, true)), entry(4, S::FRAGMENT, texture(D::D2, false))],
         );
 
         // Shaders.
@@ -317,8 +413,11 @@ impl Renderer {
         let terrain_mod = gpu.shader("terrain", &[enable, common, &quad, &ground]);
         let shadow_mod = gpu.shader("shadow", &[common, &quad, include_str!("../shaders/shadow.wgsl")]);
         let water = include_str!("../shaders/water.wgsl").replace("ICE_LAYER", &(Tex::Ice as u32).to_string());
-        let water_mod = gpu.shader("water", &[common, &quad, &water]);
-        let sky_mod = gpu.shader("sky", &[common, include_str!("../shaders/sky.wgsl")]);
+        let sky = include_str!("../shaders/sky.wgsl");
+        let water_mod = gpu.shader("water", &[common, &quad, sky, &water, include_str!("../shaders/contacts.wgsl")]);
+        let sky_mod = gpu.shader("sky", &[common, sky]);
+        let mirror = include_str!("../shaders/reflection.wgsl").replace("HALF", number);
+        let mirror_mod = gpu.shader("reflections", &[enable, common, &quad, sky, &mirror]);
         let post_mod = gpu.shader("post", &[common, include_str!("../shaders/post.wgsl")]);
 
         struct Pipe<'a> {
@@ -327,17 +426,16 @@ impl Renderer {
             groups: &'a [Option<&'a wgpu::BindGroupLayout>],
             vs: &'a str,
             fs: Option<&'a str>,
-            color: Option<(Fmt, Option<wgpu::BlendState>)>,
+            targets: &'a [Option<wgpu::ColorTargetState>],
             depth: Option<(wgpu::CompareFunction, bool, wgpu::DepthBiasState)>,
             cull: Option<wgpu::Face>,
         }
-        let make = |p: Pipe| {
+        let make_with_input = |p: Pipe, buffers: &[Option<wgpu::VertexBufferLayout>]| {
             let l = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(p.label), bind_group_layouts: p.groups, immediate_size: 0 });
-            let targets = p.color.map(|(format, blend)| Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL }));
             dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(p.label),
                 layout: Some(&l),
-                vertex: wgpu::VertexState { module: p.module, entry_point: Some(p.vs), compilation_options: Default::default(), buffers: &[] },
+                vertex: wgpu::VertexState { module: p.module, entry_point: Some(p.vs), compilation_options: Default::default(), buffers },
                 primitive: wgpu::PrimitiveState { cull_mode: p.cull, ..Default::default() },
                 depth_stencil: p.depth.map(|(cmp, write, bias)| wgpu::DepthStencilState {
                     format: DEPTH,
@@ -347,11 +445,12 @@ impl Renderer {
                     bias,
                 }),
                 multisample: Default::default(),
-                fragment: p.fs.map(|fs| wgpu::FragmentState { module: p.module, entry_point: Some(fs), compilation_options: Default::default(), targets: targets.as_slice() }),
+                fragment: p.fs.map(|fs| wgpu::FragmentState { module: p.module, entry_point: Some(fs), compilation_options: Default::default(), targets: p.targets }),
                 multiview_mask: None,
                 cache: None,
             })
         };
+        let make = |p: Pipe| make_with_input(p, &[]);
         use wgpu::CompareFunction as C;
         let none = wgpu::DepthBiasState::default();
         let slope = wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 };
@@ -359,24 +458,40 @@ impl Renderer {
         let caster = [Some(&lite_layout), Some(&land_layout), Some(&cascade_layout)];
         let premul = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
         let back = Some(wgpu::Face::Back);
-        let opaque = make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), color: Some((gpu.scene_format(), None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
-        let distant = make(Pipe { label: "distant", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_far"), color: Some((gpu.scene_format(), None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
-        let cutout = make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_cut", fs: Some("fs_cutout"), color: Some((gpu.scene_format(), None)), depth: Some((C::GreaterEqual, true, none)), cull: None });
+        let opaque = scene_pipelines(&gpu, |targets| make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), targets, depth: Some((C::GreaterEqual, true, none)), cull: back }));
+        let cutout = scene_pipelines(&gpu, |targets| make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_cut", fs: Some("fs_cutout"), targets, depth: Some((C::GreaterEqual, true, none)), cull: None }));
+        let contact = make_with_input(Pipe {
+            label: "ground contacts",
+            module: &water_mod,
+            groups: &[Some(&frame_layout), Some(&land_layout), Some(&contact_layout)],
+            vs: "vs_contact",
+            fs: Some("fs_contact"),
+            targets: &[color_target(gpu.scene_format(), Some(premul))],
+            depth: Some((C::LessEqual, false, none)),
+            cull: Some(wgpu::Face::Front),
+        }, &[Some(wgpu::VertexBufferLayout {
+            array_stride: size_of::<actors::Contact>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+        })]);
         let blend = make(Pipe {
             label: "blend",
             module: &water_mod,
             groups: &[Some(&frame_layout), Some(&land_layout), Some(&water_layout)],
             vs: "vs_blend",
             fs: Some("fs_blend"),
-            color: Some((gpu.scene_format(), Some(premul))),
+            targets: &[color_target(gpu.scene_format(), Some(premul))],
             depth: Some((C::GreaterEqual, false, none)),
             cull: None,
         });
-        let sky_pipe = make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), color: Some((gpu.scene_format(), None)), depth: Some((C::GreaterEqual, false, none)), cull: None });
-        let shadow_pipe = make(Pipe { label: "shadow", module: &shadow_mod, groups: &caster, vs: "vs_shadow", fs: None, color: None, depth: Some((C::Less, true, slope)), cull: None });
-        let shadow_cut = make(Pipe { label: "shadow cutout", module: &shadow_mod, groups: &caster, vs: "vs_shadow_cut", fs: Some("fs_shadow_cut"), color: None, depth: Some((C::Less, true, slope)), cull: None });
+        let sky_pipe = scene_pipelines(&gpu, |targets| make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), targets, depth: Some((C::GreaterEqual, false, none)), cull: None }));
+        let reflect_land = make(Pipe { label: "shore", module: &mirror_mod, groups: &world, vs: "vs_reflect", fs: Some("fs_reflect"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
+        let window_land = make(Pipe { label: "Snell window", module: &mirror_mod, groups: &world, vs: "vs_window", fs: Some("fs_window"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
+        let reflect_sky = make(Pipe { label: "reflected sky", module: &mirror_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_reflect_sky"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, false, none)), cull: None });
+        let shadow_pipe = make(Pipe { label: "shadow", module: &shadow_mod, groups: &caster, vs: "vs_shadow", fs: None, targets: &[], depth: Some((C::Less, true, slope)), cull: None });
+        let shadow_cut = make(Pipe { label: "shadow cutout", module: &shadow_mod, groups: &caster, vs: "vs_shadow_cut", fs: Some("fs_shadow_cut"), targets: &[], depth: Some((C::Less, true, slope)), cull: None });
         let post_groups = [Some(&frame_layout), Some(&post_layout)];
-        let post = |label, fs, fmt, blend| make(Pipe { label, module: &post_mod, groups: &post_groups, vs: "vs_full", fs: Some(fs), color: Some((fmt, blend)), depth: None, cull: None });
+        let post = |label, fs, fmt, blend| make(Pipe { label, module: &post_mod, groups: &post_groups, vs: "vs_full", fs: Some(fs), targets: &[color_target(fmt, blend)], depth: None, cull: None });
         let taa = post("taa", "fs_taa", HDR, None);
         let down = post("bloom down", "fs_down", HDR, None);
         let additive = wgpu::BlendState {
@@ -428,14 +543,15 @@ impl Renderer {
         let (shadow_map, cascades) = make_shadows(&gpu, &cascade_layout, quality.shadow_size);
         let frame_bind = bind_frame(&gpu, &frame_layout, &frame_buf, &shadow_map, &shadow_smp, &noise_view, &noise_smp);
         let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, [&tex_smp, &far_smp]);
-        let targets = Targets::new(&gpu, width, height, quality, &water_layout, &post_layout, &linear);
+        let target_layouts = TargetLayouts { water: water_layout, contact: contact_layout, post: post_layout };
+        let targets = Targets::new(&gpu, width, height, quality, &target_layouts, &linear);
         let timing = gpu.timestamps.then(|| Timing {
             set: dev.create_query_set(&wgpu::QuerySetDescriptor { label: Some("stages"), ty: wgpu::QueryType::Timestamp, count: STAGES * 2 }),
             resolve: gpu.buffer("query resolve", 256, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
             read: gpu.buffer("query read", 256, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             busy: Arc::new(Mutex::new(None)),
             period: gpu.queue.get_timestamp_period(),
-            stages: [false; 5],
+            stages: [false; STAGES as usize],
         });
 
         Renderer {
@@ -463,12 +579,18 @@ impl Renderer {
             far_smp,
             cascade_layout,
             cascades,
-            water_layout,
-            post_layout,
+            redraws: Vec::with_capacity(CASCADES),
+            #[cfg(test)]
+            unpruned_shadows: false,
+            target_layouts,
             opaque,
-            distant,
             cutout,
             blend,
+            contact,
+            reflect_land,
+            window_land,
+            reflect_sky,
+            mirror: reflection::Mirror::default(),
             sky_pipe,
             shadow_pipe,
             shadow_cut,
@@ -482,14 +604,24 @@ impl Renderer {
             measure: true,
             settled: 0,
             last: None,
+            last_grip: None,
             gpu,
             pending: [None, None],
         }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.targets = Targets::new(&self.gpu, width, height, self.quality, &self.water_layout, &self.post_layout, &self.linear);
+        self.mirror.invalidate();
+        self.targets = Targets::new(&self.gpu, width, height, self.quality, &self.target_layouts, &self.linear);
         self.settled = 0;
+        self.last_grip = None;
+    }
+
+    /// Resolution changes replace the color and history buffers. The same
+    /// shadow maps still cover the scene at the new resolution.
+    pub fn set_scale(&mut self, scale: f32, width: u32, height: u32) {
+        self.quality.scale = scale;
+        self.resize(width, height);
     }
 
     pub fn set_quality(&mut self, q: Quality, width: u32, height: u32) {
@@ -497,7 +629,8 @@ impl Renderer {
             (self.shadow_map, self.cascades) = make_shadows(&self.gpu, &self.cascade_layout, q.shadow_size);
             self.frame_bind = bind_frame(&self.gpu, &self.frame_layout, &self.frame_buf, &self.shadow_map, &self.shadow_smp, &self.noise_view, &self.noise_smp);
         }
-        let offscreen_changed = self.quality.scale != q.scale || self.quality.bloom != q.bloom || self.quality.taa != q.taa;
+        let offscreen_changed = self.quality.scale != q.scale || self.quality.bloom != q.bloom || self.quality.taa != q.taa
+            || (self.quality.reflections == 2) != (q.reflections == 2);
         self.quality = q;
         if offscreen_changed { self.resize(width, height); }
         self.cut();
@@ -511,7 +644,9 @@ impl Renderer {
 
     /// Forget temporal history after a cut, such as a teleport.
     pub fn cut(&mut self) {
+        self.mirror.invalidate();
         self.settled = 0;
+        self.last_grip = None;
         for c in &mut self.cascades {
             c.fresh = false;
         }
@@ -532,6 +667,7 @@ impl Renderer {
                 }
             }
         }
+        if !events.is_empty() || self.terrain.stats.clipped { self.mirror.changed(); }
         self.terrain.apply(&self.gpu, events);
         self.spent[0] = began.elapsed().as_secs_f32() * 1e3;
         // Camera, with the world kept relative to the eye.
@@ -539,9 +675,17 @@ impl Renderer {
         let cam_block = scene.eye.floor().as_ivec3();
         let cam_frac = (scene.eye - scene.eye.floor()).as_vec3();
         let fwd = scene.forward();
-        let up = Vec3::Y * scene.roll.cos() + fwd.cross(Vec3::Y).normalize_or_zero() * scene.roll.sin();
-        let look = look_along(fwd, up);
-        let proj = perspective(scene.fov_y, w as f32 / h as f32, 0.06);
+        let look = scene.view(fwd);
+        let aspect = w as f32 / h as f32;
+        // Keep the interface in front of the near plane right up to the
+        // crossing. On a wide or rolled lens the top corner reaches the
+        // surface at a shorter view-space depth than the centre ray.
+        let near = if scene.submerged == 1 {
+            let y = look.y_axis;
+            let rise = -y.z + (y.x.abs() * aspect + y.y.abs()) * (0.5 * scene.fov_y).tan();
+            (0.75 * scene.immersion / rise.max(1.0)).clamp(0.00001, 0.06)
+        } else { 0.06 };
+        let proj = perspective(scene.fov_y, aspect, near);
         let steady = proj * look;
         let jit = if self.quality.taa {
             let i = self.frame % 16 + 1;
@@ -560,11 +704,16 @@ impl Renderer {
         // does not change the shadow cast on a given block. Refresh when a
         // texel would drift, the camera approaches an edge, or foliage and
         // creatures have moved. Stagger wider maps during terrain streaming.
-        let sky = sky::in_dimension(scene.dimension, scene.days, scene.rain.max(scene.snow * 0.7));
+        let sky = sky::in_dimension(scene.dimension, scene.days, scene.rain.max(scene.snow * 0.7), scene.night_fill);
         let on = self.quality.shadow_size > 0 && sky.shadow > 0.0 && sky.light.length() > 0.01;
         let count = if on { self.quality.cascades.min(CASCADES) } else { 0 };
-        let mut redraw: Vec<(usize, Frustum)> = Vec::new();
+        let mut redraw = std::mem::take(&mut self.redraws);
+        redraw.clear();
+        let rays = shadow_clip::rays(look, scene.fov_y, w, h);
         for c in 0..count {
+            // The smaller map may have changed independently this frame.
+            let inner = (c == 3).then(|| (self.cascades[2].matrix, self.cascades[2].eye));
+            let inner_at = |eye: DVec3| inner.map(|(m, origin)| m * Mat4::from_translation((eye - origin).as_vec3()));
             let k = &mut self.cascades[c];
             let reach = CASCADE_REACH[c];
             let delta = (scene.eye - k.eye).as_vec3();
@@ -576,13 +725,17 @@ impl Renderer {
             let dynamic = c < 2 && age >= if c == 0 { 1.0 / 65.0 } else { 1.0 / 34.0 };
             // Cuts, large turns and abrupt time-of-day changes must update
             // all affected maps before they can be sampled again.
-            let urgent = !k.fresh || moved > 0.025 || drift > 256.0;
+            let urgent = !k.fresh || moved > 0.025 || drift > 256.0
+                || k.clip.as_ref().is_some_and(|clip| !clip.covers(&rays, delta, inner_at(k.eye)));
             let cadence = [1, 2, 4, 8][c];
-            let due = self.frame % cadence == [0, 1, 2, 6][c] % cadence;
+            // The two widest maps dominate a streaming frame. Never put
+            // their scheduled refreshes on the same frame.
+            let due = self.frame % cadence == [0, 1, 2, 4][c] % cadence;
             if !urgent && !(due && (k.dirty || dynamic || drift > 0.72 || moved > 0.0025)) {
                 continue;
             }
             let m = cascade_matrix(scene.eye, fwd, sky.light_dir, reach, self.quality.shadow_size);
+            k.clip = shadow_clip::Clip::new(c, &rays, sky.light_dir, self.quality.shadow_size, inner_at(scene.eye));
             k.matrix = m;
             k.eye = scene.eye;
             k.fresh = true;
@@ -591,7 +744,10 @@ impl Renderer {
             k.light = sky.light_dir;
             k.forward = fwd;
             self.gpu.queue.write_buffer(&k.buffer, 0, bytemuck::bytes_of(&m));
-            redraw.push((c, Frustum::new(&m)));
+            let clip = k.clip;
+            #[cfg(test)]
+            let clip = if self.unpruned_shadows { None } else { clip };
+            redraw.push((c, Frustum::new(&m), clip));
         }
 
         let v = |a: Vec3, b: f32| a.extend(b);
@@ -599,23 +755,23 @@ impl Renderer {
         let back = look.inverse();
         let ray = |x: f32, y: f32| back.transform_vector3(Vec3::new((x - jit.x) / proj.x_axis.x, (y - jit.y) / proj.y_axis.y, -1.0));
         let corner = ray(-1.0, 1.0);
-        let r0 = v(corner, 0.0);
+        let r0 = v(corner, scene.immersion);
         let rx = v((ray(1.0, 1.0) - corner) / w as f32, 0.0);
         let ry = v((ray(-1.0, -1.0) - corner) / h as f32, 0.0);
         let size = self.quality.shadow_size.max(1) as f32;
-        let data = FrameData {
+        let mut data = FrameData {
             view_proj,
             inv_view_proj,
             reproject,
             shadow: std::array::from_fn(|i| self.cascades[i].matrix * Mat4::from_translation((scene.eye - self.cascades[i].eye).as_vec3())),
             shadow_texel: Vec4::from_array(std::array::from_fn(|i| CASCADE_REACH[i] * 2.0 / size)),
-            cam_block: [cam_block.x, cam_block.y, cam_block.z, 0],
+            cam_block: [cam_block.x, cam_block.y, cam_block.z, self.quality.reflections as i32],
             cam_frac: v(cam_frac, scene.clock),
             sun_dir: v(sky.sun, sky.day),
             light_dir: v(sky.light_dir, if on { sky.shadow } else { 1.0 }),
             light_color: v(sky.light, 0.0),
-            moon_a: v(sky.moon_a, 0.052),
-            moon_b: v(sky.moon_b, 0.023),
+            moon_a: v(sky.moon_a, 0.205),
+            moon_b: v(sky.moon_b, 0.118),
             zenith: v(sky.zenith, 0.0),
             horizon: v(sky.horizon, 0.0),
             glow: v(sky.glow, 0.0),
@@ -633,16 +789,45 @@ impl Renderer {
             r0,
             rx,
             ry,
+            reflection: Mat4::IDENTITY,
+            inv_reflection: Mat4::IDENTITY,
+            mirror_eye: Vec4::ZERO,
+            hand_reproject: Mat4::ZERO,
         };
-        self.gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&data));
 
         // Hands live in view space with a fixed lens, so zooming never warps them.
-        let hand = HandData { proj: Mat4::from_translation(jit) * perspective(62f32.to_radians(), w as f32 / h as f32, 0.05), to_world: look.inverse() };
+        let mut hand = HandData { proj: perspective(62f32.to_radians(), w as f32 / h as f32, 0.05), to_world: look.inverse() }.framed(stage.hand_aim);
+        data.hand_reproject = hand.track(jit, stage, &mut self.last_grip);
+        if stage.grip.is_some() { data.frame_index[3] |= 8; }
+        let tracking = self.quality.taa && stage.world_end > 0;
+        if tracking { data.frame_index[3] |= stage.world_end << 8; }
         self.actors.upload(&self.gpu, stage, &hand);
 
-        let set = ViewSet { cam_block, cam_frac, main: Frustum::new(&steady), shadows: &redraw, light: sky.light_dir };
+        // Shadows cover a wider lens, including the guard band for mirror
+        // waves. Only the rays in the actual image can see a water surface.
+        let reflect = match (self.quality.reflections, scene.submerged) {
+            (2, 0) => Reflection::Above,
+            (2, 1) if scene.immersion < 64.0
+                && corner.y + rx.y.max(0.0) * w as f32 + ry.y.max(0.0) * h as f32 > 0.0 =>
+            {
+                let y = scene.eye.y as f32 + scene.immersion;
+                Reflection::Below((y * 8.0).round() * 0.125)
+            }
+            _ => Reflection::Off,
+        };
+        let set = ViewSet { cam_block, cam_frac, main: Frustum::new(&steady), reflect, shadows: &redraw, light: sky.light_dir };
         let began = std::time::Instant::now();
-        let lists = self.terrain.prepare(&self.gpu, stream, &set);
+        let mut requested = false;
+        let lists = self.terrain.prepare(&self.gpu, stream, &set, |plane| {
+            let view = self.mirror.update(scene, plane, aspect);
+            requested = view.is_some();
+            view
+        });
+        if requested && lists.reflection.is_none() { self.mirror.invalidate(); }
+        self.mirror.uniforms(scene, &mut data, lists.reflection.is_some(), lists.window.is_some());
+        let residents = if lists.local_water && data.cam_block[3] == 2 { stage.world_end } else { 0 };
+        if residents != 0 { data.frame_index[3] |= 4; }
+        self.gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&data));
         if self.land_generation != self.terrain.generation {
             self.land_generation = self.terrain.generation;
             self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, [&self.tex_smp, &self.far_smp]);
@@ -650,14 +835,15 @@ impl Renderer {
 
         self.spent[1] = began.elapsed().as_secs_f32() * 1e3;
         let began = std::time::Instant::now();
-        let frame = self.encode(&lists, &redraw, out);
+        let frame = self.encode(&lists, &redraw, residents, tracking, out);
+        self.redraws = redraw;
         self.spent[2] = began.elapsed().as_secs_f32() * 1e3;
         self.frame = self.frame.wrapping_add(1);
         self.settled = self.settled.saturating_add(1);
         frame
     }
 
-    fn encode(&mut self, lists: &DrawLists, redraw: &[(usize, Frustum)], out: &wgpu::TextureView) -> Frame {
+    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, out: &wgpu::TextureView) -> Frame {
         let g = &self.gpu;
         let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let set = self.timing.as_ref().filter(|t| self.measure && t.busy.lock().unwrap().is_none()).map(|t| &t.set);
@@ -673,15 +859,16 @@ impl Renderer {
             self.terrain.expand(&mut p);
         }
         let t = &self.targets;
-        let quads = |p: &mut wgpu::RenderPass, r: Run| {
+        let draw = |p: &mut wgpu::RenderPass, r: Run, side: u32| {
             let mut at = 0;
             while at < r.count {
                 let n = (r.count - at).min(PER_DRAW);
-                p.draw_indexed(0..n * 6, ((r.start + at) * 4) as i32, 0..1);
+                p.draw_indexed(0..n * 6, ((r.start + at) * 4) as i32, side..side+1);
                 at += n;
             }
         };
-        for (i, &(c, _)) in redraw.iter().enumerate() {
+        let quads = |p: &mut wgpu::RenderPass, r: Run| draw(p, r, 0);
+        for (i, &(c, _, _)) in redraw.iter().enumerate() {
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow"),
                 color_attachments: &[],
@@ -710,10 +897,54 @@ impl Renderer {
         let color = |view, load| {
             Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })
         };
+        // The extra view only draws below water, on a capture frame.
+        // It shares transient depth with the landscape and animal passes.
+        if let Some(land) = lists.window {
+            let mut p = self.capture_pass(&mut enc, "land above the surface", &t.window, rstamp(Some(10), None));
+            p.set_bind_group(1, &self.land_bind, &[]);
+            p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
+            p.set_pipeline(&self.window_land);
+            let dims = t.window.texture().size();
+            let (w, h) = ((dims.width / 2) as f32, (dims.height / 2) as f32);
+            for (side, list) in land.into_iter().enumerate() {
+                if list.count == 0 { continue; }
+                p.set_viewport((side & 1) as f32 * w, (side >> 1) as f32 * h, w, h, 0.0, 1.0);
+                draw(&mut p, list, side as u32);
+            }
+        }
+        if let Some(land) = lists.reflection {
+            let stamp = rstamp(lists.window.is_none().then_some(10), (residents == 0).then_some(11));
+            let mut p = self.capture_pass(&mut enc, "reflected landscape", &t.reflected, stamp);
+            p.set_bind_group(1, &self.land_bind, &[]);
+            p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
+            p.set_pipeline(&self.reflect_land);
+            quads(&mut p, land);
+            p.set_pipeline(&self.reflect_sky);
+            p.draw(0..3, 0..1);
+        }
+        // Moving silhouettes use the current eye every frame. They share
+        // transient depth with the landscape without changing its cache.
+        if residents != 0 {
+            let stamp = rstamp(lists.reflection.is_none().then_some(10), Some(11));
+            let mut p = self.capture_pass(&mut enc, "reflected wildlife", &t.reflected_actors, stamp);
+            self.actors.draw_reflection(&mut p, residents);
+        }
         {
+            let colors = [
+                color(&t.hdr_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK)),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &t.background, depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: if lists.blend.count > 0 { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                    },
+                }),
+                color(&t.moving, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+            ];
+
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("opaque"),
-                color_attachments: &[color(&t.hdr_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK))],
+                color_attachments: &colors[..2 + tracking as usize],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &t.depth,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
@@ -726,18 +957,17 @@ impl Renderer {
             p.set_bind_group(0, &self.frame_bind, &[]);
             p.set_bind_group(1, &self.land_bind, &[]);
             p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
-            p.set_pipeline(&self.opaque);
-            quads(&mut p, lists.opaque);
-            p.set_pipeline(&self.distant);
-            quads(&mut p, lists.far);
-            p.set_pipeline(&self.cutout);
+            p.set_pipeline(&self.opaque[tracking as usize]);
+            debug_assert_eq!(lists.opaque.start + lists.opaque.count, lists.far.start);
+            quads(&mut p, Run { start: lists.opaque.start, count: lists.opaque.count + lists.far.count });
+            p.set_pipeline(&self.cutout[tracking as usize]);
             quads(&mut p, lists.cutout);
-            self.actors.draw(&mut p);
-            p.set_pipeline(&self.sky_pipe);
+            self.actors.draw(&mut p, tracking);
+            p.set_pipeline(&self.sky_pipe[tracking as usize]);
             p.draw(0..3, 0..1);
         }
-        if lists.blend.count > 0 {
-            enc.copy_texture_to_texture(t.hdr.as_image_copy(), t.copy.as_image_copy(), t.hdr.size());
+        let blend = lists.blend.count > 0 || self.actors.contact_count > 0;
+        if blend {
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blend"),
                 color_attachments: &[color(&t.hdr_view, wgpu::LoadOp::Load)],
@@ -748,10 +978,19 @@ impl Renderer {
             });
             p.set_bind_group(0, &self.frame_bind, &[]);
             p.set_bind_group(1, &self.land_bind, &[]);
-            p.set_bind_group(2, &t.water_bind, &[]);
-            p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
-            p.set_pipeline(&self.blend);
-            quads(&mut p, lists.blend);
+            if self.actors.contact_count > 0 {
+                // A dry scene discards its background texture. Don't bind
+                // it here and force a full-size initialization just for feet.
+                p.set_bind_group(2, &t.contact_bind, &[]);
+                p.set_pipeline(&self.contact);
+                self.actors.draw_contacts(&mut p);
+            }
+            if lists.blend.count > 0 {
+                p.set_bind_group(2, &t.water_bind, &[]);
+                p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
+                p.set_pipeline(&self.blend);
+                quads(&mut p, lists.blend);
+            }
         }
         let full = |enc: &mut wgpu::CommandEncoder, label, target, load, pipe: &wgpu::RenderPipeline, bind: &wgpu::BindGroup, stamp| {
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -773,7 +1012,7 @@ impl Renderer {
         // Without smoothing the scene goes straight to the finishing pass.
         let raw = !self.quality.taa;
         if !raw {
-            full(&mut enc, "taa", &t.history[cur], clear, &self.taa, &t.taa_bind[cur], rstamp(Some(8), None));
+            full(&mut enc, "taa", &t.history[cur], clear, &self.taa, &t.taa_bind[tracking as usize][cur], rstamp(Some(8), None));
         }
         let from = if raw { 2 } else { cur };
         if self.quality.bloom {
@@ -793,7 +1032,7 @@ impl Renderer {
             if b.is_none() {
                 enc.resolve_query_set(&tm.set, 0..STAGES * 2, &tm.resolve, 0);
                 enc.copy_buffer_to_buffer(&tm.resolve, 0, &tm.read, 0, (STAGES * 16) as u64);
-                tm.stages = [expand, !redraw.is_empty(), true, lists.blend.count > 0, true];
+                tm.stages = [expand, !redraw.is_empty(), true, blend, true, lists.reflection.is_some() || residents != 0];
                 *b = Some(false);
                 map = true;
             }
@@ -837,8 +1076,8 @@ impl Renderer {
             } else { 0.0 };
             // Skipped passes and invalid samples must not inflate GPU time.
             let ok = |x: f32| if x < 200.0 { x } else { 0.0 };
-            let n = GpuTimes { expand: ok(ms(0)), shadow: ok(ms(2)), opaque: ok(ms(4)), blend: ok(ms(6)), post: ok(ms(8)), total: 0.0 };
-            let total = n.expand + n.shadow + n.opaque + n.blend + n.post;
+            let n = GpuTimes { expand: ok(ms(0)), shadow: ok(ms(2)), opaque: ok(ms(4)), blend: ok(ms(6)), post: ok(ms(8)), mirror: ok(ms(10)), total: 0.0 };
+            let total = n.expand + n.shadow + n.opaque + n.blend + n.mirror + n.post;
             let e = |a: f32, b: f32| a + (b - a) * 0.1;
             let o = self.times;
             self.times = GpuTimes {
@@ -846,6 +1085,7 @@ impl Renderer {
                 shadow: e(o.shadow, n.shadow),
                 opaque: e(o.opaque, n.opaque),
                 blend: e(o.blend, n.blend),
+                mirror: e(o.mirror, n.mirror),
                 post: e(o.post, n.post),
                 total: e(o.total, total),
             };
@@ -909,7 +1149,7 @@ fn make_shadows(gpu: &Gpu, layout: &wgpu::BindGroupLayout, size: u32) -> (wgpu::
             let buffer = gpu.buffer("cascade", 64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
             let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("cascade"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }] });
             let view = map.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1), ..Default::default() });
-            Cascade { matrix: Mat4::IDENTITY, eye: DVec3::ZERO, buffer, bind, view, fresh: false, updated: 0.0, forward: Vec3::ZERO, light: Vec3::ZERO, dirty: true }
+            Cascade { clip: None, matrix: Mat4::IDENTITY, eye: DVec3::ZERO, buffer, bind, view, fresh: false, updated: 0.0, forward: Vec3::ZERO, light: Vec3::ZERO, dirty: true }
         })
         .collect();
     (map, list)
@@ -997,18 +1237,21 @@ fn noise_texture(gpu: &Gpu) -> wgpu::TextureView {
 }
 
 impl Targets {
-    fn new(gpu: &Gpu, width: u32, height: u32, quality: Quality, water: &wgpu::BindGroupLayout, post: &wgpu::BindGroupLayout, smp: &wgpu::Sampler) -> Targets {
+    fn new(gpu: &Gpu, width: u32, height: u32, quality: Quality, layouts: &TargetLayouts, smp: &wgpu::Sampler) -> Targets {
+        let TargetLayouts { water, contact, post } = layouts;
         use wgpu::TextureUsages as U;
         let max_dim = gpu.device.limits().max_texture_dimension_2d as f32;
         let scale = quality.scale.min(max_dim / width.max(height).max(1) as f32);
         let w = ((width as f32 * scale) as u32).max(16);
         let h = ((height as f32 * scale) as u32).max(16);
-        let hdr = gpu.target("hdr", w, h, gpu.scene_format(), U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC);
-        let copy = gpu.target("hdr copy", w, h, gpu.scene_format(), U::TEXTURE_BINDING | U::COPY_DST);
+        let scene = |label| view(&gpu.target(label, w, h, gpu.scene_format(), U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
+        let hdr_view = scene("hdr");
+        let background = scene("refraction");
         let depth = view(&gpu.target("depth", w, h, DEPTH, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
         // Preserve the bind layout with tiny placeholders for disabled
         // effects. An ultrawide or portrait target must never reach 0 x n.
         let (tw, th) = if quality.taa { (w, h) } else { (1, 1) };
+        let moving = view(&gpu.target("moving subjects", tw, th, Fmt::R8Unorm, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
         let history = [0, 1].map(|_| view(&gpu.target("history", tw, th, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)));
         let bloom: Vec<_> = if quality.bloom {
             (1..=BLOOM_LEVELS as u32).take_while(|i| (w.min(h) >> i) >= 8)
@@ -1016,8 +1259,7 @@ impl Targets {
         } else {
             vec![view(&gpu.target("bloom off", 1, 1, HDR, U::TEXTURE_BINDING))]
         };
-        let hdr_view = view(&hdr);
-        let bind = |src: &wgpu::TextureView, aux: &wgpu::TextureView| {
+        let post_bind = |src: &wgpu::TextureView, aux: &wgpu::TextureView, mask: &wgpu::TextureView| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("post"),
                 layout: post,
@@ -1026,29 +1268,46 @@ impl Targets {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(smp) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(aux) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&depth) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(mask) },
                 ],
             })
         };
+        let (rw, rh) = if quality.reflections == 2 { (w.div_ceil(3), h.div_ceil(3)) } else { (1, 1) };
+        let reflected = view(&gpu.target("reflected scene", rw, rh, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
+        let window = view(&gpu.target("land above water", rw, rh, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
+        let reflected_actors = view(&gpu.target("reflected wildlife", rw, rh, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
+        let reflected_depth = view(&gpu.target("reflection depth", rw, rh, DEPTH, U::RENDER_ATTACHMENT));
+        let contact_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ground depth"),
+            layout: contact,
+            entries: &[wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth) }],
+        });
         let water_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("water"),
             layout: water,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view(&copy)) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&background) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(smp) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&reflected) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&reflected_actors) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&window) },
             ],
         });
-        let taa_bind = [bind(&hdr_view, &history[1]), bind(&hdr_view, &history[0])];
-        let spare = view(&copy);
+        // Never bind the optional mask on a frame that did not draw it.
+        let taa_bind = [&hdr_view, &moving].map(|mask| {
+            [post_bind(&hdr_view, &history[1], mask), post_bind(&hdr_view, &history[0], mask)]
+        });
+        let bind = |src: &wgpu::TextureView, aux: &wgpu::TextureView| post_bind(src, aux, &hdr_view);
         let sources = [&history[0], &history[1], &hdr_view];
-        let down_bind = sources.map(|s| (0..bloom.len()).map(|i| bind(if i == 0 { s } else { &bloom[i - 1] }, &spare)).collect());
-        let up_bind = (0..bloom.len().saturating_sub(1)).map(|i| bind(&bloom[i + 1], &spare)).collect();
+        let down_bind = sources.map(|s| (0..bloom.len()).map(|i| bind(if i == 0 { s } else { &bloom[i - 1] }, &hdr_view)).collect());
+        let up_bind = (0..bloom.len().saturating_sub(1)).map(|i| bind(&bloom[i + 1], &hdr_view)).collect();
         let final_bind = sources.map(|s| bind(s, &bloom[0]));
         // Post-processing flags in Frame.frame_index.w. Use the actual
         // target size, including device limits and fractional rounding.
         let sharpen = quality.taa || (w, h) != (width, height);
         let finish_flags = quality.bloom as u32 | ((sharpen as u32) << 1);
-        Targets { size: (w, h), finish_flags, hdr, copy, depth, hdr_view, history, bloom, water_bind, taa_bind, down_bind, up_bind, final_bind }
+        Targets { size: (w, h), finish_flags, background, depth, hdr_view, moving, history, bloom, water_bind, contact_bind, reflected, window, reflected_actors, reflected_depth, taa_bind, down_bind, up_bind, final_bind }
     }
 }
 

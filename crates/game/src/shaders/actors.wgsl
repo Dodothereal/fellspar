@@ -24,19 +24,17 @@ struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) rel: vec3<f32>,
     @location(1) uv: vec2<f32>,
-    @location(2) normal: vec3<f32>,
+    @location(2) @interpolate(flat) normal: vec3<f32>,
     @location(3) @interpolate(flat) id: u32,
     @location(4) @interpolate(flat) layer: u32,
-    @location(5) tangent: vec3<f32>,
+    @location(5) @interpolate(flat) tangent: vec3<f32>,
 };
 
-struct Corner { p: vec3<f32>, n: vec3<f32>, t: vec3<f32>, uv: vec2<f32>, face: u32 };
+struct Corner { p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>, face: u32 };
 
 fn corner(v: u32) -> Corner {
-    let face = v / 6u;
-    // Two triangles: 0 1 2, 2 1 3
-    var idx = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
-    let c = idx[v % 6u];
+    let face = v >> 2u;
+    let c = v & 3u;
     let u = f32(c & 1u);
     let w = f32(c >> 1u);
     let s = select(-1.0, 1.0, (face & 1u) == 0u);
@@ -47,9 +45,9 @@ fn corner(v: u32) -> Corner {
     let a = select(u, w, flip) - 0.5;
     let b = select(w, u, flip) - 0.5;
     switch face >> 1u {
-        case 0u: { o.p = vec3<f32>(s * 0.5, b, a); o.n = vec3<f32>(s, 0.0, 0.0); o.t = vec3<f32>(0.0, 0.0, 1.0); o.uv = vec2<f32>(a, -b); }
-        case 1u: { o.p = vec3<f32>(a, s * 0.5, b); o.n = vec3<f32>(0.0, s, 0.0); o.t = vec3<f32>(1.0, 0.0, 0.0); o.uv = vec2<f32>(a, b); }
-        default: { o.p = vec3<f32>(a, b, s * 0.5); o.n = vec3<f32>(0.0, 0.0, s); o.t = vec3<f32>(1.0, 0.0, 0.0); o.uv = vec2<f32>(a, -b); }
+        case 0u: { o.p = vec3<f32>(s * 0.5, b, a); o.n = vec3<f32>(s, 0.0, 0.0); o.uv = vec2<f32>(a, -b); }
+        case 1u: { o.p = vec3<f32>(a, s * 0.5, b); o.n = vec3<f32>(0.0, s, 0.0); o.uv = vec2<f32>(a, b); }
+        default: { o.p = vec3<f32>(a, b, s * 0.5); o.n = vec3<f32>(0.0, 0.0, s); o.uv = vec2<f32>(a, -b); }
     }
     return o;
 }
@@ -59,36 +57,40 @@ fn layer_of(a: Actor, f: u32) -> u32 {
     return a.layers.y >> ((f - 3u) * 10u) & 1023u;
 }
 
-fn place(a: Actor, c: Corner) -> vec3<f32> {
-    let p = vec4<f32>(c.p, 1.0);
+fn place(a: Actor, point: vec3<f32>) -> vec3<f32> {
+    let p = vec4<f32>(point, 1.0);
     return vec3<f32>(dot(a.r0, p), dot(a.r1, p), dot(a.r2, p));
 }
 
-@vertex
-fn vs_actor(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VOut {
+fn actor_vertex(v: u32, i: u32, reflected: bool) -> VOut {
     let a = actors[i];
-    let c = corner(v);
     var o: VOut;
-    o.rel = place(a, c);
-    // Columns carry the box size, so dividing by length squared undoes stretch.
+    if (a.flags & 1u) != 0u && v < 16u {
+        o.pos = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+        return o;
+    }
+    let c = corner(v);
+    o.rel = place(a, c.p);
+    // Exactly one column contributes to a face normal. Normalization
+    // removes that column's scale, including for non-uniform boxes.
     let x = vec3<f32>(a.r0.x, a.r1.x, a.r2.x);
     let y = vec3<f32>(a.r0.y, a.r1.y, a.r2.y);
     let z = vec3<f32>(a.r0.z, a.r1.z, a.r2.z);
-    let sx = length(x);
-    let sy = length(y);
-    let sz = length(z);
-    o.normal = normalize(x / max(sx * sx, 1e-9) * c.n.x + y / max(sy * sy, 1e-9) * c.n.y + z / max(sz * sz, 1e-9) * c.n.z);
-    o.tangent = normalize(x * c.t.x + y * c.t.y + z * c.t.z + vec3<f32>(1e-6, 0.0, 0.0));
-    var span = vec2<f32>(1.0);
+    o.normal = normalize(x * c.n.x + y * c.n.y + z * c.n.z);
+    let u = select(x, z, c.face < 2u);
+    o.tangent = normalize(u + vec3<f32>(1e-6, 0.0, 0.0));
     if (a.flags & 8u) == 0u {
         // Texture density follows real size instead of stretching.
-        if c.face < 2u { span = vec2<f32>(sz, sy); } else if c.face < 4u { span = vec2<f32>(sx, sz); } else { span = vec2<f32>(sx, sy); }
+        let w = select(y, z, (c.face >> 1u) == 1u);
+        o.uv = a.uv.xy + (c.uv * vec2<f32>(length(u), length(w))) * a.uv.zw;
+    } else {
+        o.uv = a.uv.xy + (c.uv + 0.5) * a.uv.zw;
     }
-    o.uv = a.uv.xy + (c.uv * span) * a.uv.zw;
-    if (a.flags & 8u) != 0u { o.uv = a.uv.xy + (c.uv + 0.5) * a.uv.zw; }
     o.id = i;
     o.layer = layer_of(a, c.face);
-    if (a.flags & 2u) != 0u {
+    if reflected {
+        o.pos = F.reflection * vec4<f32>(o.rel - mirror_origin(), 1.0);
+    } else if (a.flags & 2u) != 0u {
         if (a.flags & 16u) != 0u && c.face < 4u {
             // Project the cut face onto the icon, just inside the last
             // opaque texel. The colour continues around the entire rim.
@@ -104,26 +106,38 @@ fn vs_actor(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> V
     } else {
         o.pos = F.view_proj * vec4<f32>(o.rel, 1.0);
     }
-    if (a.flags & 1u) != 0u && c.face < 4u { o.pos = vec4<f32>(0.0, 0.0, -1.0, 1.0); }
     return o;
+}
+
+@vertex
+fn vs_actor(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VOut {
+    return actor_vertex(v, i, false);
+}
+
+@vertex
+fn vs_mirror_actor(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VOut {
+    return actor_vertex(v, i, true);
 }
 
 struct Hand { hand_proj: mat4x4<f32>, hand_to_world: mat4x4<f32> };
 @group(1) @binding(4) var<uniform> H: Hand;
 
-@fragment
-fn fs_actor(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn actor_color(i: VOut, front: bool, reflected: bool) -> vec4<f32> {
     let col = textureSample(art_tex, art_smp, i.uv, i.layer);
     let sur = textureSample(sur_tex, art_smp, i.uv, i.layer);
     let a = actors[i.id];
     let tint = unpack4x8unorm(a.tint);
     if col.a * tint.a < 0.42 { discard; }
+    if reflected && !mirror_visible(i.rel) { discard; }
     let base = col.rgb * pow(tint.rgb, vec3<f32>(2.2));
-    if (a.flags & 4u) != 0u { return settle(fog(base, i.rel), i.pos.xy); }
+    if (a.flags & 4u) != 0u {
+        if reflected { return vec4<f32>(reflected_fog(base, i.rel, mirror_origin()), i.pos.w); }
+        return settle(fog(base, i.rel), i.pos.xy);
+    }
     var s: Surface;
     s.albedo = base;
-    s.flat_normal = normalize(i.normal) * select(-1.0, 1.0, front);
-    let bit = cross(s.flat_normal, normalize(i.tangent));
+    s.flat_normal = i.normal * select(-1.0, 1.0, front);
+    let bit = cross(s.flat_normal, i.tangent);
     let nm = (sur.xy * 2.0 - 1.0) * 0.8;
     s.normal = normalize(s.flat_normal + i.tangent * nm.x - bit * nm.y);
     s.light = a.light;
@@ -134,6 +148,7 @@ fn fs_actor(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     var c = shade(s, i.rel, i.pos.xy);
     let hurt = f32(a.flags >> 16u & 255u) / 255.0;
     c = mix(c, vec3<f32>(1.0, 0.12, 0.08) * (0.25 + lum1(c)), hurt * 0.65);
+    if reflected { return vec4<f32>(reflected_fog(c, i.rel, mirror_origin()), i.pos.w); }
     if (a.flags & 2u) != 0u {
         // A little sky bounce keeps the near side of the grip legible
         // when the sun is behind it, without illuminating a dark cave.
@@ -143,6 +158,18 @@ fn fs_actor(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     return settle(fog(c, i.rel), i.pos.xy);
 }
 
+@fragment
+fn fs_actor(i: VOut, @builtin(front_facing) front: bool) -> OpaqueOutput {
+    var o = opaque_output(actor_color(i, front, false));
+    o.moving = select(0.0, 1.0, i.id < (F.frame_index.w >> 8u));
+    return o;
+}
+
+@fragment
+fn fs_mirror_actor(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return actor_color(i, front, true);
+}
+
 fn lum1(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 
 struct Cascade { matrix: mat4x4<f32> };
@@ -150,16 +177,26 @@ struct Cascade { matrix: mat4x4<f32> };
 struct SOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) @interpolate(flat) layer: u32 };
 
 @vertex
-fn vs_actor_shadow(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> SOut {
+fn vs_solid_shadow(@builtin(vertex_index) v: u32, @location(0) i: u32) -> @builtin(position) vec4<f32> {
+    let point = vec3<f32>(vec3<u32>(v, v >> 1u, v >> 2u) & vec3<u32>(1u)) - 0.5;
+    var pos = C.matrix * vec4<f32>(place(actors[i], point), 1.0);
+    pos.z = max(pos.z, 0.0);
+    return pos;
+}
+
+@vertex
+fn vs_actor_shadow(@builtin(vertex_index) v: u32, @location(0) i: u32) -> SOut {
     let a = actors[i];
-    let c = corner(v);
     var o: SOut;
-    o.pos = C.matrix * vec4<f32>(place(a, c), 1.0);
+    if (a.flags & 1u) != 0u && v < 16u {
+        o.pos = vec4<f32>(0.0, 0.0, -1.0, 1.0);
+        return o;
+    }
+    let c = corner(v);
+    o.pos = C.matrix * vec4<f32>(place(a, c.p), 1.0);
     o.pos.z = max(o.pos.z, 0.0);
     o.uv = a.uv.xy + (c.uv + select(0.0, 0.5, (a.flags & 8u) != 0u)) * a.uv.zw;
     o.layer = layer_of(a, c.face);
-    // Hands, outlines and flat edges throw no shadow.
-    if (a.flags & 6u) != 0u || ((a.flags & 1u) != 0u && c.face < 4u) { o.pos = vec4<f32>(0.0, 0.0, -1.0, 1.0); }
     return o;
 }
 

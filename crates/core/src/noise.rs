@@ -1,9 +1,9 @@
 //! Gradient noise evaluated in batches.
 //!
-//! The kernels are branch-free loops over fixed-size arrays, which LLVM turns
-//! into NEON or AVX2 without any intrinsics. Coordinates are split into an
-//! integer lattice cell and a small local offset before the `f32` maths, so
-//! precision does not degrade far from the origin.
+//! Inner loops over contiguous samples let LLVM generate NEON or AVX2
+//! without intrinsics. Coordinates are split into an integer lattice cell
+//! and a small local offset before the `f32` maths, so precision does not
+//! degrade far from the origin.
 
 /// Samples processed per kernel call.
 pub const LANES: usize = 16;
@@ -50,11 +50,22 @@ pub fn unit(h: u32) -> f32 {
     (h >> 8) as f32 * (1.0 / 16_777_216.0)
 }
 
+/// The parts of the gradient dot product that are independent of y.
 #[inline(always)]
-fn grad2(h: u32, x: f32, y: f32) -> f32 {
+fn gradient_terms(h: u32, dx: f32) -> (f32, f32) {
     let gx = ((h & 0xFFFF) as i32 - 0x8000) as f32;
     let gy = ((h >> 16) as i32 - 0x8000) as f32;
-    (gx * x + gy * y) * (1.0 / 32768.0)
+    (gx * dx, gy)
+}
+
+#[inline(always)]
+fn dot2((gx_dx, gy): (f32, f32), dy: f32) -> f32 {
+    (gx_dx + gy * dy) * (1.0 / 32768.0)
+}
+
+#[inline(always)]
+fn grad2(h: u32, x: f32, y: f32) -> f32 {
+    dot2(gradient_terms(h, x), y)
 }
 
 #[inline(always)]
@@ -69,20 +80,25 @@ fn grad3(h: u32, x: f32, y: f32, z: f32) -> f32 {
 const AMP2: f32 = 1.9;
 const AMP3: f32 = 1.75;
 
+#[inline(always)]
+fn sample2(seed: u32, cx: i32, cy: i32, x: f32, y: f32) -> f32 {
+    let (fx, fy) = (x.floor(), y.floor());
+    let xi = (cx.wrapping_add(fx as i32)) as u32;
+    let yi = (cy.wrapping_add(fy as i32)) as u32;
+    let (dx, dy) = (x - fx, y - fy);
+    let (u, v) = (fade(dx), fade(dy));
+    let a = grad2(hash2(xi, yi, seed), dx, dy);
+    let b = grad2(hash2(xi.wrapping_add(1), yi, seed), dx - 1.0, dy);
+    let c = grad2(hash2(xi, yi.wrapping_add(1), seed), dx, dy - 1.0);
+    let d = grad2(hash2(xi.wrapping_add(1), yi.wrapping_add(1), seed), dx - 1.0, dy - 1.0);
+    lerp(lerp(a, b, u), lerp(c, d, u), v) * AMP2
+}
+
 /// One octave of 2D noise. `cx`/`cy` are integer cell offsets shared by the batch.
 #[inline]
 pub fn perlin2(seed: u32, cx: i32, cy: i32, x: &[f32; LANES], y: &[f32; LANES], out: &mut [f32; LANES]) {
     for i in 0..LANES {
-        let (fx, fy) = (x[i].floor(), y[i].floor());
-        let xi = (cx.wrapping_add(fx as i32)) as u32;
-        let yi = (cy.wrapping_add(fy as i32)) as u32;
-        let (dx, dy) = (x[i] - fx, y[i] - fy);
-        let (u, v) = (fade(dx), fade(dy));
-        let a = grad2(hash2(xi, yi, seed), dx, dy);
-        let b = grad2(hash2(xi.wrapping_add(1), yi, seed), dx - 1.0, dy);
-        let c = grad2(hash2(xi, yi.wrapping_add(1), seed), dx, dy - 1.0);
-        let d = grad2(hash2(xi.wrapping_add(1), yi.wrapping_add(1), seed), dx - 1.0, dy - 1.0);
-        out[i] = lerp(lerp(a, b, u), lerp(c, d, u), v) * AMP2;
+        out[i] = sample2(seed, cx, cy, x[i], y[i]);
     }
 }
 
@@ -146,6 +162,76 @@ pub struct Grid2 {
     pub nz: usize,
 }
 
+// A surface fits in one strip. Wider grids still use bounded scratch space.
+const STRIP: usize = 64;
+
+/// One lattice row for an unwarped strip. At each sample x, cache the two
+/// horizontal dot-product terms and their vertical gradient components.
+struct LatticeRow {
+    left_x: [f32; STRIP],
+    left_z: [f32; STRIP],
+    right_x: [f32; STRIP],
+    right_z: [f32; STRIP],
+}
+
+impl LatticeRow {
+    const EMPTY: Self = Self { left_x: [0.0; STRIP], left_z: [0.0; STRIP], right_x: [0.0; STRIP], right_z: [0.0; STRIP] };
+
+    fn fill(&mut self, seed: u32, z: u32, x: &[u32; STRIP], dx: &[f32; STRIP], n: usize) {
+        for i in 0..n {
+            (self.left_x[i], self.left_z[i]) = gradient_terms(hash2(x[i], z, seed), dx[i]);
+            (self.right_x[i], self.right_z[i]) = gradient_terms(hash2(x[i].wrapping_add(1), z, seed), dx[i] - 1.0);
+        }
+    }
+
+    #[inline(always)]
+    fn eval(&self, i: usize, u: f32, dz: f32) -> f32 {
+        let a = dot2((self.left_x[i], self.left_z[i]), dz);
+        let b = dot2((self.right_x[i], self.right_z[i]), dz);
+        lerp(a, b, u)
+    }
+}
+
+/// Add one unwarped fBm octave. All rows share x offsets and fades, and
+/// all samples between the same two z lattice lines share their gradients.
+fn add_unwarped_fbm(seed: u32, g: &Grid2, freq: f64, amp: f32, cx: i32, xs: &[f32], out: &mut [f32]) {
+    let n = xs.len();
+    let (mut x, mut dx, mut u) = ([0; STRIP], [0.0; STRIP], [0.0; STRIP]);
+    for i in 0..n {
+        let fx = xs[i].floor();
+        x[i] = cx.wrapping_add(fx as i32) as u32;
+        dx[i] = xs[i] - fx;
+        u[i] = fade(dx[i]);
+    }
+    let (mut a, mut b) = (LatticeRow::EMPTY, LatticeRow::EMPTY);
+    let (mut lo, mut hi) = (&mut a, &mut b);
+    let mut prev = None;
+    for iz in 0..g.nz {
+        let (cz, oz) = split((g.z0 + iz as f64 * g.step) * freq);
+        // split's f32 offset can round up to 1.0. Match sample2 at that edge.
+        let fz = oz.floor();
+        let z = cz.wrapping_add(fz as i32) as u32;
+        let dz = oz - fz;
+        if prev != Some(z) {
+            if prev == Some(z.wrapping_sub(1)) {
+                std::mem::swap(&mut lo, &mut hi);
+            } else {
+                lo.fill(seed, z, &x, &dx, n);
+            }
+            hi.fill(seed, z.wrapping_add(1), &x, &dx, n);
+            prev = Some(z);
+        }
+        let v = fade(dz);
+        let start = iz * g.nx;
+        let row = &mut out[start..start + n];
+        for i in 0..n {
+            let a = lo.eval(i, u[i], dz);
+            let b = hi.eval(i, u[i], dz - 1.0);
+            row[i] += lerp(a, b, v) * AMP2 * amp;
+        }
+    }
+}
+
 /// Parameters for a fractal field.
 #[derive(Clone, Copy, Debug)]
 pub struct Fractal {
@@ -181,9 +267,10 @@ impl Fractal {
         let mut freq = 1.0 / self.wavelength;
         let mut amp = 1.0f32;
         let mut norm = 0.0f32;
-        let mut weight = [1.0f32; 4096];
-        let ridged = self.kind == Kind::Ridged;
-        debug_assert!(!ridged || n <= 4096);
+        // Most fields never use ridge feedback. Avoid a 16 KiB fill for
+        // every small climate grid and every individual placement query.
+        let mut weight = if self.kind == Kind::Ridged { Some([1.0f32; 4096]) } else { None };
+        debug_assert!(weight.is_none() || n <= 4096);
         for o in 0..self.octaves {
             // Drop octaves the grid would alias, but keep the first.
             if o > 0 && 1.0 / freq < g.step * 3.5 {
@@ -193,23 +280,39 @@ impl Fractal {
             let (cx, ox) = split(g.x0 * freq);
             let step = (g.step * freq) as f32;
             let fq = freq as f32;
-            for iz in 0..g.nz {
-                let (cz, oz) = split((g.z0 + iz as f64 * g.step) * freq);
-                let row = iz * g.nx;
-                let mut ix = 0;
-                while ix < g.nx {
-                    let m = LANES.min(g.nx - ix);
-                    let mut xs: [f32; LANES] = std::array::from_fn(|i| ox + (ix + i) as f32 * step);
-                    let mut zs = [oz; LANES];
+
+            for ix in (0..g.nx).step_by(STRIP) {
+                let m = (g.nx - ix).min(STRIP);
+                let mut xs = [0.0; STRIP];
+                let xs = &mut xs[..m];
+                for (i, x) in xs.iter_mut().enumerate() {
+                    *x = ox + (ix + i) as f32 * step;
+                }
+                // Tiny placement queries cannot amortise setting up two rows.
+                if warp.is_none() && self.kind == Kind::Fbm && m >= 8 && g.nz >= 8 {
+                    add_unwarped_fbm(seed, g, freq, amp, cx, xs, &mut out[ix..]);
+                    continue;
+                }
+
+                // Warped points can land in different cells. Evaluate just
+                // the live samples, including the end of odd-width rows.
+                let mut v = [0.0f32; STRIP];
+                let v = &mut v[..m];
+                for iz in 0..g.nz {
+                    let (cz, oz) = split((g.z0 + iz as f64 * g.step) * freq);
+                    let start = iz * g.nx + ix;
                     if let Some((wx, wz)) = warp {
+                        let wx = &wx[start..start + m];
+                        let wz = &wz[start..start + m];
                         for i in 0..m {
-                            xs[i] += wx[row + ix + i] * fq;
-                            zs[i] += wz[row + ix + i] * fq;
+                            v[i] = sample2(seed, cx, cz, xs[i] + wx[i] * fq, oz + wz[i] * fq);
+                        }
+                    } else {
+                        for i in 0..m {
+                            v[i] = sample2(seed, cx, cz, xs[i], oz);
                         }
                     }
-                    let mut v = [0.0f32; LANES];
-                    perlin2(seed, cx, cz, &xs, &zs, &mut v);
-                    let dst = &mut out[row + ix..row + ix + m];
+                    let dst = &mut out[start..start + m];
                     match self.kind {
                         Kind::Fbm => {
                             for i in 0..m {
@@ -222,7 +325,7 @@ impl Fractal {
                             }
                         }
                         Kind::Ridged => {
-                            let w = &mut weight[row + ix..row + ix + m];
+                            let w = &mut weight.as_mut().unwrap()[start..start + m];
                             for i in 0..m {
                                 let r = 1.0 - v[i].abs().min(1.0);
                                 let r = r * r * w[i];
@@ -231,7 +334,6 @@ impl Fractal {
                             }
                         }
                     }
-                    ix += m;
                 }
             }
             norm += amp;
@@ -288,19 +390,14 @@ pub fn grid3(seed: u32, g: &Grid3, wavelength: [f64; 3], octaves: u32, gain: f32
         for iy in 0..ny {
             let (cy, oy) = split((g.origin[1] + iy as f64 * g.step[1]) * f[1]);
             let dst = &mut out[iy * plane..(iy + 1) * plane];
-            let mut at = 0;
-            while at < plane {
-                let m = LANES.min(plane - at);
-                let mut xs = [0.0f32; LANES];
-                let mut zs = [0.0f32; LANES];
-                xs[..m].copy_from_slice(&px[at..at + m]);
-                zs[..m].copy_from_slice(&pz[at..at + m]);
+            // Read the padded coordinate batches directly, including the
+            // final partial batch. Only its valid lanes reach the output.
+            for ((dst, xs), zs) in dst.chunks_mut(LANES).zip(px.as_chunks().0).zip(pz.as_chunks().0) {
                 let mut v = [0.0f32; LANES];
-                perlin3(s, [cx, cy, cz], &xs, &[oy; LANES], &zs, &mut v);
-                for i in 0..m {
-                    dst[at + i] += v[i] * amp;
+                perlin3(s, [cx, cy, cz], xs, &[oy; LANES], zs, &mut v);
+                for (d, n) in dst.iter_mut().zip(v) {
+                    *d += n * amp;
                 }
-                at += m;
             }
         }
         norm += amp;
@@ -352,6 +449,24 @@ mod tests {
         for &(ix, iz) in &[(0, 0), (39, 23), (17, 5), (31, 12)] {
             let single = f.at(99, g.x0 + ix as f64, g.z0 + iz as f64);
             assert!((single - a[iz * 40 + ix]).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn cached_lattice_rows_match_pointwise_noise_exactly() {
+        let f = Fractal::new(105, 128.0, 5);
+        // Exercise both sides of a strip boundary, repeated lattice rows,
+        // rounding up to the next cell, and steps spanning several cells.
+        for (z0, step) in [(-1e-8, 2.0), (-253.5, 32.0), (20_000_000.5, 311.0)] {
+            let g = Grid2 { x0: -20_000_000.5, z0, step, nx: 73, nz: 19 };
+            let mut cached = vec![0.0; g.nx * g.nz];
+            let mut direct = cached.clone();
+            let zero = cached.clone();
+            f.grid(2026, &g, None, &mut cached);
+            f.grid(2026, &g, Some((&zero, &zero)), &mut direct);
+            for (i, (a, b)) in cached.iter().zip(&direct).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{g:?}, sample {i}");
+            }
         }
     }
 

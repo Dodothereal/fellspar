@@ -7,7 +7,7 @@ use crate::block::{id, reg};
 use crate::chunk::*;
 use crate::noise::{Grid3, grid3, mix, smooth, unit};
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Extra surface samples around the column, enough for overhanging trees.
 pub const PAD: usize = flora::REACH as usize;
@@ -20,8 +20,8 @@ const AQUIFER: i32 = -58;
 struct Scratch {
     /// One byte per voxel for the whole column, y slowest.
     raw: Vec<u8>,
-    /// Layers of `raw` that may be non-zero from the previous job.
-    dirty: usize,
+    /// Bytes of `raw` that may be non-zero from the previous job.
+    dirty: std::ops::Range<usize>,
     tunnel_a: Vec<f32>,
     tunnel_b: Vec<f32>,
     cavern: Vec<f32>,
@@ -34,7 +34,7 @@ struct Scratch {
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch {
         raw: vec![0; HEIGHT * CS2],
-        dirty: 0,
+        dirty: 0..0,
         tunnel_a: Vec::new(),
         tunnel_b: Vec::new(),
         cavern: Vec::new(),
@@ -49,13 +49,39 @@ fn layer(y: i32) -> usize {
     ((y - Y_MIN) as usize) * CS2
 }
 
+/// Conservative vertical range of writes at one (x, z), including later
+/// stamps. Overwriting a cell with air never shrinks the range.
+#[derive(Clone, Copy)]
+struct Span {
+    bottom: i32,
+    top: i32,
+}
+
+impl Span {
+    #[inline]
+    fn include(&mut self, y: i32) {
+        self.bottom = self.bottom.min(y);
+        self.top = self.top.max(y + 1);
+    }
+}
+
+impl Scratch {
+    /// The caller immediately fills everything below `base` with solid rock.
+    fn prepare(&mut self, base: i32) {
+        let start = self.dirty.start.max(layer(base));
+        if start < self.dirty.end {
+            self.raw[start..self.dirty.end].fill(0);
+        }
+    }
+}
+
 /// Writes features into the column, clipping everything outside it.
 struct ColumnCanvas<'a> {
     raw: &'a mut [u8],
     glow: &'a mut Vec<u32>,
     x0: i32,
     z0: i32,
-    top: i32,
+    spans: &'a mut [Span; CS2],
 }
 
 impl Canvas for ColumnCanvas<'_> {
@@ -65,13 +91,14 @@ impl Canvas for ColumnCanvas<'_> {
         if (lx | lz) & !31 != 0 || y <= Y_MIN + 4 || y >= Y_MAX - 1 {
             return;
         }
-        let i = layer(y) + ((lz as usize) << 5 | lx as usize);
+        let line = (lz as usize) << 5 | lx as usize;
+        let i = layer(y) + line;
         let old = self.raw[i] as u16;
         if soft && old != id::AIR && !(id::SUN_GRASS..=id::SNOW_COVER).contains(&old) {
             return;
         }
         self.raw[i] = block as u8;
-        self.top = self.top.max(y + 1);
+        self.spans[line].include(y);
         if reg().emit[block as usize] != 0 {
             self.glow.push(pack_local(lx as usize, y, lz as usize));
         }
@@ -166,39 +193,42 @@ pub fn generate(g: &Generator, pos: ColPos) -> Column {
 fn realm_column(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     let (x0, z0) = (pos.x * 32, pos.z * 32);
     let volcanic = g.dimension == Dimension::Cinder;
+    sc.prepare(if volcanic { realms::STRATA_BASE } else { Y_MIN });
     let raw = &mut sc.raw[..];
-    raw[..sc.dirty * CS2].fill(0);
     if volcanic {
         raw[..CS2].fill(id::UNDERBONE as u8);
-        raw[CS2..layer(-80)].fill(id::DARKFELL as u8);
+        raw[CS2..layer(realms::STRATA_BASE)].fill(id::DARKFELL as u8);
     }
 
     let mut glow = Vec::new();
     let mut biome = boxed();
     let low = if volcanic { Y_MIN } else { 0 };
-    let mut top = Y_MIN;
+    let mut spans = [Span { bottom: if volcanic { Y_MIN } else { Y_MAX }, top: Y_MIN }; CS2];
     let r = reg();
     for i in 0..CS2 {
         let (x, z) = (i % CS, i / CS);
         let (wx, wz) = (x0 + x as i32, z0 + z as i32);
         let p = realms::sample(g, wx, wz);
         biome[i] = p.biome as u8;
+        let mut span = spans[i];
         p.paint(g, wx, wz, 1, |y, b| {
             debug_assert!(y >= low);
             debug_assert!(b <= u8::MAX as u16);
             raw[layer(y) + i] = b as u8;
-            top = top.max(y + 1);
+            span.include(y);
             if r.emit[b as usize] != 0 {
                 glow.push(pack_local(x, y, z));
             }
         });
+        spans[i] = span;
     }
     if volcanic {
         seams(g, pos, raw, 0, &mut glow);
     }
-    let mut c = ColumnCanvas { raw, glow: &mut glow, x0, z0, top };
+    let mut c = ColumnCanvas { raw, glow: &mut glow, x0, z0, spans: &mut spans };
     realms::stamp(g, x0, z0, CS as i32, 0, &mut c);
-    top = c.top;
+    let top = spans.iter().map(|s| s.top).max().unwrap();
+    let bottom = spans.iter().map(|s| s.bottom).min().unwrap().min(top);
     // A cavern or court may have removed a previously glowing voxel.
     glow.retain(|&p| r.emit[raw[p as usize] as usize] != 0);
 
@@ -207,26 +237,26 @@ fn realm_column(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     let mut sky = boxed();
     for i in 0..CS2 {
         let solid = |y| r.absorb[raw[layer(y) + i] as usize] != 0;
-        let mut y = top;
-        while y > low && !solid(y - 1) {
+        let Span { bottom, top: mut y } = spans[i];
+        while y > bottom && !solid(y - 1) {
             y -= 1;
         }
-        if y <= low {
+        if y <= bottom {
             y = Y_MIN;
         }
         sky[i] = y as i16;
         if let Some(shade) = &mut shade && y > Y_MIN {
-            let mut roof = low;
+            let mut roof = bottom;
             while roof + 1 < y && !solid(roof) {
                 roof += 1;
             }
             shade[i] = [Y_MIN as i16, roof as i16];
         }
     }
-    sc.dirty = (top - Y_MIN) as usize;
+    sc.dirty = layer(bottom)..layer(top);
     let air = Arc::new(Blocks::Uniform(id::AIR));
     let blocks = std::array::from_fn(|i| {
-        if i * CS >= sc.dirty || Y_MIN + ((i + 1) * CS) as i32 <= low {
+        if i * CS3 >= sc.dirty.end || (i + 1) * CS3 <= sc.dirty.start {
             air.clone()
         } else {
             Arc::new(Blocks::from_bytes(&raw[i * CS3..(i + 1) * CS3]))
@@ -243,8 +273,6 @@ fn realm_column(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
 fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     let (wx0, wz0) = (pos.x * 32, pos.z * 32);
     let s = surface(g.seed, (wx0 - PAD as i32) as f64 + 0.5, (wz0 - PAD as i32) as f64 + 0.5, 1.0, N);
-    let raw = &mut sc.raw[..];
-    raw[..sc.dirty * CS2].fill(0);
     let mut glow: Vec<u32> = Vec::new();
 
     // Ground heights for our own 32×32 footprint.
@@ -261,6 +289,8 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     let (lo, hi) = (lo as i32, hi as i32);
 
     // Solid rock up to the lowest point is two memsets.
+    sc.prepare(lo.max(Y_MIN));
+    let raw = &mut sc.raw[..];
     raw[..layer(lo.clamp(Y_MIN, -116))].fill(id::DARKFELL as u8);
     if lo > -116 {
         let mut edge = [0i16; CS2];
@@ -296,7 +326,6 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     let hi = ih.iter().copied().max().unwrap() as i32;
     // Overhangs may arch over open air, so discount their reach.
     let wall = ih.iter().copied().min().unwrap() - (s.max_rough * 2.0).ceil() as i16;
-    let mut top = hi.max(SEA);
 
     let lattice = Fields {
         a: &mut sc.tunnel_a,
@@ -395,7 +424,8 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     }
 
     // Isles, trees, structures and ground cover.
-    let mut c = ColumnCanvas { raw, glow: &mut glow, x0: wx0, z0: wz0, top };
+    let mut spans = [Span { bottom: Y_MIN, top: hi.max(SEA) }; CS2];
+    let mut c = ColumnCanvas { raw, glow: &mut glow, x0: wx0, z0: wz0, spans: &mut spans };
     if s.has_isles {
         isles(g, &s, &mut c);
     }
@@ -409,13 +439,13 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     });
     ruins::stamp(g, &s, &mut c);
     ground_cover(g, &s, &ih, &mut c);
-    top = c.top;
+    let top = spans.iter().map(|s| s.top).max().unwrap();
 
     // Highest light-blocking cell per (x, z).
     let mut sky: Box<[i16; CS2]> = boxed();
     let absorb = &reg().absorb;
     for i in 0..CS2 {
-        let mut y = top.min(Y_MAX - 1);
+        let mut y = spans[i].top.min(Y_MAX - 1);
         while y >= Y_MIN && absorb[raw[layer(y) + i] as usize] == 0 {
             y -= 1;
         }
@@ -449,7 +479,7 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     }
 
     let used = ((top - Y_MIN) as usize + 1).min(HEIGHT);
-    sc.dirty = used;
+    sc.dirty = 0..used * CS2;
     let air = Arc::new(Blocks::Uniform(id::AIR));
     let blocks = std::array::from_fn(|i| {
         if i * CS >= used { air.clone() } else { Arc::new(Blocks::from_bytes(&raw[i * CS3..(i + 1) * CS3])) }
@@ -603,9 +633,14 @@ fn carve(g: &Generator, pos: ColPos, s: &Surface, f: Fields, raw: &mut [u8], ih:
                 if !tunnel && !cavern {
                     continue;
                 }
-                let av = tri(&ac);
-                let bv = tri(&corners(f.b, li));
-                let cv = tri(&cc);
+                // Interpolation stays within the corner bounds. An excluded
+                // field cannot contribute even when the other one is open.
+                let av = if tunnel { tri(&ac) } else { [0.0; 64] };
+                let bv = if tunnel { tri(&corners(f.b, li)) } else { [0.0; 64] };
+                let cv = if cavern { tri(&cc) } else { [0.0; 64] };
+                // Even the thinnest underwater roof in this cell has full
+                // openness once it has 13 + 9 blocks of cover.
+                let deep = tile_lo - (by + 3) >= 22;
                 let mut hit = false;
                 for y in 0..4 {
                     let wy = by + y as i32;
@@ -614,24 +649,36 @@ fn carve(g: &Generator, pos: ColPos, s: &Surface, f: Fields, raw: &mut [u8], ih:
                         for x in 0..4 {
                             let j = y * 16 + z * 4 + x;
                             let (lx, lz) = (cx * 4 + x, cz * 4 + z);
-                            let h = ih[lz * CS + lx] as i32;
-                            if wy >= h {
-                                continue;
-                            }
-                            let m = s.mouth[s.at(lx + PAD, lz + PAD)];
-                            // Keep a roof on caves except at chosen mouths, and never under water.
-                            let cover = if h < 5 { (h - wy) as f32 - 9.0 } else { (h - wy) as f32 + (m - 0.10).max(0.0) * 90.0 };
-                            let open = smooth(4.0, 13.0, cover);
-                            let r = bore * open;
-                            if !(av[j] * av[j] + bv[j] * bv[j] < r * r || cv[j] > hall + (1.0 - open) * 0.6) {
-                                continue;
+                            let distance = av[j] * av[j] + bv[j] * bv[j];
+                            if deep {
+                                if !(tunnel && distance < bore * bore || cv[j] > hall) {
+                                    continue;
+                                }
+                            } else {
+                                let h = ih[lz * CS + lx] as i32;
+                                if wy >= h {
+                                    continue;
+                                }
+                                let m = s.mouth[s.at(lx + PAD, lz + PAD)];
+                                // Keep a roof on caves except at chosen mouths, and never under water.
+                                let cover = if h < 5 { (h - wy) as f32 - 9.0 } else { (h - wy) as f32 + (m - 0.10).max(0.0) * 90.0 };
+                                let open = smooth(4.0, 13.0, cover);
+                                let r = bore * open;
+                                if !(tunnel && distance < r * r || cv[j] > hall + (1.0 - open) * 0.6) {
+                                    continue;
+                                }
                             }
                             let i = base + lz * CS + lx;
                             // Drowned regions are walled off by a thin uncarved shell.
-                            let wet = m < -0.20 && wy <= AQUIFER;
-                            if wy <= AQUIFER && (m + 0.20).abs() < 0.012 {
-                                continue;
-                            }
+                            let wet = if wy <= AQUIFER && wettest < -0.18 {
+                                let m = s.mouth[s.at(lx + PAD, lz + PAD)];
+                                if (m + 0.20).abs() < 0.012 {
+                                    continue;
+                                }
+                                m < -0.20
+                            } else {
+                                false
+                            };
                             raw[i] = if wy <= EMBER_LEVEL {
                                 if wy == EMBER_LEVEL {
                                     glow.push(pack_local(lx, wy, lz));
@@ -657,10 +704,17 @@ fn carve(g: &Generator, pos: ColPos, s: &Surface, f: Fields, raw: &mut [u8], ih:
 
 /// Moss, fungi, vines and crystals on cave floors and ceilings.
 fn decorate_caves(g: &Generator, pos: ColPos, s: &Surface, carved: &[u32], raw: &mut [u8], ih: &[i16; CS2], glow: &mut Vec<u32>) {
+    // Cave life's depth offset is the same at this height in every world.
+    static DEPTH: LazyLock<[f32; HEIGHT]> =
+        LazyLock::new(|| std::array::from_fn(|i| ((Y_MIN + i as i32) as f32 * 0.021).sin() * 0.16));
+    let depth = &*DEPTH;
     let (wx0, wz0) = (pos.x * 32, pos.z * 32);
     for &c in carved {
         let (cy, cz, cx) = ((c >> 6) as i32, (c >> 3 & 7) as usize, (c & 7) as usize);
         let by = Y_MIN + cy * 4;
+        if by >= -30 || by + 3 < EMBER_LEVEL {
+            continue;
+        }
         for z in 0..4 {
             for x in 0..4 {
                 let (lx, lz) = (cx * 4 + x, cz * 4 + z);
@@ -677,9 +731,12 @@ fn decorate_caves(g: &Generator, pos: ColPos, s: &Surface, carved: &[u32], raw: 
                     }
                     let below = raw[j - CS2] as u16;
                     let above = raw[j + CS2] as u16;
+                    if !is_rock(below) && !is_rock(above) {
+                        continue;
+                    }
                     let h = mix(wx0 + lx as i32, wy, wz0 + lz as i32, g.seed ^ 0xF00D);
                     // `grove` doubles as the cave-life map, offset by depth.
-                    let life = s.grove[k] + ((wy as f32) * 0.021).sin() * 0.16;
+                    let life = s.grove[k] + depth[(wy - Y_MIN) as usize];
                     let mut set = |j: usize, b: u16, y: i32| {
                         raw[j] = b as u8;
                         if reg().emit[b as usize] != 0 {

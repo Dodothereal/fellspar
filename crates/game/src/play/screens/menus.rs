@@ -2,7 +2,9 @@
 
 use crate::mark;
 mod guide;
+mod preferences;
 pub use guide::{GUIDE_PAGES, first_page, guide, turn_page};
+pub use preferences::settings;
 
 use crate::play::settings::Settings;
 use crate::render::gpu::Gpu;
@@ -57,9 +59,16 @@ fn fit<'a>(ui: &Ui, face: Face, size: f32, text: &'a str, width: f32) -> Cow<'a,
     Cow::Owned(format!("{}...", &text[..end]))
 }
 
+fn panel_bounds(size: Vec2, w: f32, h: f32) -> Rect {
+    let mut r = centered(size * 0.5, w, h);
+    // Keep the frame counter clear of menu rims when the world is paused.
+    r.y = r.y.max(52.0);
+    r
+}
+
 fn panel(ui: &mut Ui, w: f32, h: f32) -> Rect {
     ui.rect(Rect::new(0.0, 0.0, ui.size.x, ui.size.y), ink::LINE.a(0.55));
-    let r = centered(ui.size * 0.5, w, h);
+    let r = panel_bounds(ui.size, w, h);
     ui.panel(r);
     r
 }
@@ -160,11 +169,12 @@ pub fn read_failure(ui: &mut Ui, gpu: &Gpu, reason: &str, played: bool) -> Pick 
 }
 
 pub fn pause(ui: &mut Ui, gpu: &Gpu, name: &str) -> Pick {
-    let r = panel(ui, 716.0, 704.0);
+    let r = panel(ui, 736.0, 728.0);
     let mid = r.mid();
     ui.text_mid(gpu, Face::Display, 42.0, vec2(mid.x, r.y + 54.0), ink::TYPE, "Paused");
     let name = fit(ui, Face::Body, 24.0, name, r.w - 80.0);
     ui.text_mid(gpu, Face::Body, 24.0, vec2(mid.x, r.y + 99.0), ink::RUST, &name);
+    rule(ui, r, r.y + 143.0);
     let mut out = Pick::None;
     for (i, (text, pick)) in [("Resume", Pick::Back), ("Settings", Pick::Settings), ("Save and leave", Pick::Leave)].into_iter().enumerate() {
         let b = centered(mid + vec2(0.0, (i as f32 - 1.0) * 78.0), 476.0, 66.0);
@@ -178,15 +188,15 @@ pub fn pause(ui: &mut Ui, gpu: &Gpu, name: &str) -> Pick {
         out = Pick::Guide;
     }
 
-    rule(ui, r, mid.y + 156.0);
+    rule(ui, r, mid.y + 137.0);
     let controls = [
-        [("WASD", "Move"), ("Space", "Jump"), ("F", "Fly in Shape")],
-        [("Left click", "Dig or hit"), ("Right click", "Use or place"), ("E", "Satchel")],
-        [("M", "Atlas"), ("/", "Console"), ("F3", "Stats")],
+        [("WASD", "Move"), ("Space", "Jump"), ("Shift", "Crouch"), ("F", "Fly in Shape")],
+        [("Left click", "Dig or hit"), ("Right click", "Use or place"), ("Hold Z", "Zoom in"), ("E", "Satchel")],
+        [("M", "Atlas"), ("/", "Console"), ("F1", "Hide HUD"), ("F3", "Stats")],
     ];
     for (col, hints) in controls.iter().enumerate() {
         for (row, (key, text)) in hints.iter().enumerate() {
-            let at = vec2(r.x + [32.0, 242.0, 518.0][col], mid.y + 202.0 + row as f32 * 48.0);
+            let at = vec2(r.x + [32.0, 250.0, 532.0][col], mid.y + 178.0 + row as f32 * 47.0);
             let cap = Rect::new(at.x, at.y - 15.0, if col == 1 { 126.0 } else { 72.0 }, 30.0);
             ui.bevel(cap, ink::NIGHT, true);
             ui.text_mid(gpu, Face::Bold, 20.0, cap.mid(), ink::TIDE, key);
@@ -398,103 +408,6 @@ pub fn worlds(ui: &mut Ui, gpu: &Gpu, list: &[(String, String)], scroll: &mut f3
         out = Pick::New;
     }
     out
-}
-
-/// Returns `true` when the player is finished.
-pub fn settings(ui: &mut Ui, gpu: &Gpu, s: &mut Settings, name: &str) -> bool {
-    let r = panel(ui, 1184.0, 800.0);
-    heading(ui, gpu, r, "Settings", name);
-    let mid = r.mid();
-    let row = |col: usize, i: usize| centered(mid + vec2(if col == 0 { -282.0 } else { 282.0 }, -256.0 + i as f32 * 74.0), 544.0, 44.0);
-    for (col, title) in ["Graphics", "Controls, sound and interface"].into_iter().enumerate() {
-        ui.text(gpu, Face::Bold, 20.0, vec2(row(col, 0).x, mid.y - 306.0), ink::RUST, title);
-    }
-    let hints = [
-        [
-            "How far you can see across the landscape.",
-            "Draw every block within this distance.",
-            "Higher quality gives shadows finer edges.",
-            "Lower the render scale to improve frame rate.",
-            "Reduce shimmer on distant blocks.",
-            "Add a glow around bright lights.",
-            "Match the display refresh rate to prevent tearing.",
-            "Fill the display. F11 also switches this mode.",
-        ],
-        [
-            "Widen or narrow the view around you.",
-            "How quickly the mouse turns the camera.",
-            "Move the mouse up to look down.",
-            "Let the camera sway as you walk.",
-            "Adjust the overall sound level.",
-            "Adjust the music separately.",
-            "Resize menus and the in-game display.",
-            "Show the frame rate during play.",
-        ],
-    ];
-    for (col, texts) in hints.iter().enumerate() {
-        for (i, hint) in texts.iter().enumerate() {
-            let b = row(col, i);
-            ui.text(gpu, Face::Body, 20.0, vec2(b.x + 8.0, b.y + b.h + 2.0), ink::NOTE, hint);
-        }
-    }
-
-    let km = s.horizon / 1000.0;
-    if let Some(v) = ui.slider(gpu, row(0, 0), "Horizon", &format!("{km:.1} km"), ((s.horizon / 512.0).log2() / 6.0) as f32) {
-        s.horizon = 512.0 * 2f64.powf((v as f64 * 12.0).round() / 2.0);
-    }
-    if let Some(v) = ui.slider(gpu, row(0, 1), "Full detail", &format!("{:.0} blocks", s.detail * 32.0), ((s.detail - 4.0) / 16.0) as f32) {
-        s.detail = (4.0 + v as f64 * 16.0).round();
-    }
-    if let Some(v) = ui.slider(gpu, row(0, 2), "Shadows", ["Off", "Soft", "Clear", "Fine"][s.shadows as usize], s.shadows as f32 / 3.0) {
-        s.shadows = (v * 3.0).round() as u8;
-    }
-    if let Some(v) = ui.slider(gpu, row(0, 3), "Resolution", &format!("{:.0}%", s.scale * 100.0), s.scale - 0.5) {
-        s.scale = ((0.5 + v) * 20.0).round() / 20.0;
-    }
-    if ui.toggle(gpu, row(0, 4), "Smooth edges", s.smoothing) {
-        s.smoothing = !s.smoothing;
-    }
-    if ui.toggle(gpu, row(0, 5), "Bloom", s.bloom) {
-        s.bloom = !s.bloom;
-    }
-    if ui.toggle(gpu, row(0, 6), "Vertical sync", s.vsync) {
-        s.vsync = !s.vsync;
-    }
-    if ui.toggle(gpu, row(0, 7), "Full screen", s.fullscreen) {
-        s.fullscreen = !s.fullscreen;
-    }
-    if let Some(v) = ui.slider(gpu, row(1, 0), "Field of view", &format!("{:.0}", s.fov), (s.fov - 50.0) / 60.0) {
-        s.fov = (50.0 + v * 60.0).round();
-    }
-    if let Some(v) = ui.slider(gpu, row(1, 1), "Look speed", &format!("{:.2}", s.sensitivity), (s.sensitivity - 0.1) / 2.9) {
-        s.sensitivity = ((0.1 + v * 2.9) * 20.0).round() / 20.0;
-    }
-    if ui.toggle(gpu, row(1, 2), "Invert vertical look", s.invert) {
-        s.invert = !s.invert;
-    }
-    if ui.toggle(gpu, row(1, 3), "Walking sway", s.bob) {
-        s.bob = !s.bob;
-    }
-    if let Some(v) = ui.slider(gpu, row(1, 4), "Volume", &format!("{:.0}%", s.volume * 100.0), s.volume) {
-        s.volume = v;
-    }
-    if let Some(v) = ui.slider(gpu, row(1, 5), "Music", &format!("{:.0}%", s.music * 100.0), s.music) {
-        s.music = v;
-    }
-    if let Some(v) = ui.slider(gpu, row(1, 6), "Interface size", &format!("{:.0}%", s.zoom * 100.0), (s.zoom - 0.7) / 0.8) {
-        s.zoom = ((0.7 + v * 0.8) * 20.0).round() / 20.0;
-    }
-    if ui.toggle(gpu, row(1, 7), "Show FPS", s.show_fps) {
-        s.show_fps = !s.show_fps;
-    }
-    let light = centered(mid + vec2(0.0, 348.0), 544.0, 52.0);
-    if let Some(v) = ui.slider(gpu, light, "Brightness", &format!("{:.0}%", s.brightness * 100.0), (s.brightness.log2() + 1.0) * 0.5) {
-        s.brightness = ((v * 2.0 - 1.0).exp2() * 20.0).round() / 20.0;
-    }
-    if ui.button(gpu, Rect::new(r.x + 38.0, r.y + 720.0, 230.0, 56.0), "Defaults", true) {
-        *s = Settings { fullscreen: s.fullscreen, ..Settings::default() };
-    }
-    action(ui, gpu, Rect::new(r.x + r.w - 278.0, r.y + 720.0, 240.0, 56.0), "Done", true)
 }
 
 #[cfg(test)]

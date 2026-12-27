@@ -110,11 +110,17 @@ impl Rng {
 fn blob(c: &mut impl Canvas, r: &mut Rng, p: [f32; 3], rad: [f32; 3], leaf: u16) {
     let lo = |a: usize| (p[a] - rad[a]).floor() as i32;
     let hi = |a: usize| (p[a] + rad[a]).ceil() as i32;
+    let d2 = |v: i32, a: usize| ((v as f32 - p[a]) / rad[a]).powi(2);
     for y in lo(1)..=hi(1) {
+        let dy = d2(y, 1);
         for z in lo(2)..=hi(2) {
+            let dz = d2(z, 2);
+            // Entirely outside the fuzzy edge, so this row consumes no RNG.
+            if dy + dz >= 1.08 {
+                continue;
+            }
             for x in lo(0)..=hi(0) {
-                let d = |v: i32, a: usize| (v as f32 - p[a]) / rad[a];
-                let q = d(x, 0).powi(2) + d(y, 1).powi(2) + d(z, 2).powi(2);
+                let q = d2(x, 0) + dy + dz;
                 if q < 0.78 || (q < 1.08 && r.f() < 0.55) {
                     c.put(x, y, z, leaf, true);
                 }

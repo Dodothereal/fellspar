@@ -417,6 +417,6 @@ pub fn probe() {
         st.wait();
         let ms = t.elapsed().as_secs_f64() * 1e3 / 150.0;
         let g = st.renderer.times;
-        println!("{name:<34} {ms:6.2} ms   {:.2} M quads drawn, {:.2} M shadow   [shadow {:.2} opaque {:.2} blend {:.2} post {:.2}]   {shadow_frames}/150 frames drew terrain shadows", st.renderer.terrain.stats.quads_drawn as f64 / 1e6, st.renderer.terrain.stats.quads_shadow as f64 / 1e6, g.shadow, g.opaque, g.blend, g.post);
+        println!("{name:<34} {ms:6.2} ms   {:.2} M quads drawn, {:.2} M shadow   [shadow {:.2} opaque {:.2} mirror {:.2} blend {:.2} post {:.2}]   {shadow_frames}/150 frames drew terrain shadows", st.renderer.terrain.stats.quads_drawn as f64 / 1e6, st.renderer.terrain.stats.quads_shadow as f64 / 1e6, g.shadow, g.opaque, g.mirror, g.blend, g.post);
     }
 }

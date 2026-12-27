@@ -65,7 +65,7 @@ impl Disk {
     /// Stream the original packed sections to avoid a second region-sized allocation.
     fn stage(&self, path: &Path) -> io::Result<(u64, SystemTime)> {
         let tmp = path.with_extension("part");
-        let mut out = io::BufWriter::with_capacity(64 * 1024, create_part(&tmp)?);
+        let mut out = io::BufWriter::with_capacity(64 * 1024, create_part(path)?);
         out.write_all(MAGIC)?;
         out.write_all(&(self.columns.len() as i32).to_le_bytes())?;
         for (&(x, z), p) in &self.columns {
@@ -343,7 +343,7 @@ impl Vault {
         disk.stage(&self.path(r))
     }
 
-    pub(super) fn flush(&self, header: &Header) -> io::Result<()> {
+    pub(super) fn flush(&self, header: &Header, upgrade: Option<&DictionaryUpgrade>) -> io::Result<()> {
         let mut keys: Vec<_> = self.land.stale.lock().unwrap().iter().copied().collect();
         keys.sort_unstable();
         // Only affected slots are locked, in coordinate order. Unrelated
@@ -359,7 +359,7 @@ impl Vault {
             regions.push((r, slot.disk.as_ref().unwrap().stamp.is_some()));
             staged.push((slot, next));
         }
-        checkpoint::publish(self, header, regions)?;
+        checkpoint::publish(self, header, regions, upgrade)?;
         let mut dirty = self.land.stale.lock().unwrap();
         for (r, (mut slot, next)) in keys.into_iter().zip(staged) {
             slot.disk.as_mut().unwrap().stamp = Some(next);

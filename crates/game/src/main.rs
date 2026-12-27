@@ -38,6 +38,12 @@ fn opt<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
 fn parade(args: &[String]) {
     use fellspar_core::creature::Kind;
     use glam::{Mat4, Vec3, Vec4};
+    let only: String = opt(args, "--only", String::new());
+    let kinds: Vec<Kind> = Kind::LIVING.into_iter().filter(|k| only.is_empty() || k.traits().name.eq_ignore_ascii_case(&only)).collect();
+    if kinds.is_empty() {
+        eprintln!("unknown creature '{only}'. Choose one of {}", Kind::LIVING.map(|k| k.traits().name).join(", "));
+        std::process::exit(2);
+    }
     let cfg = fellspar_core::stream::StreamConfig { detail: 4.0, horizon: 1500.0, ..Default::default() };
     let (w, h) = (opt(args, "--width", 1600), opt(args, "--height", 900));
     let mut st = headless::Studio::new(2026, w, h, cfg, render::Quality::default());
@@ -45,13 +51,15 @@ fn parade(args: &[String]) {
     st.settle(&scene);
     // High above the ground so nothing gets in the way.
     scene.eye.y = 260.0;
-    let only: String = opt(args, "--only", String::new());
-    let kinds: Vec<Kind> = Kind::LIVING.into_iter().filter(|k| only.is_empty() || format!("{k:?}").eq_ignore_ascii_case(&only)).collect();
     let gap = 2.1;
     let mut x = -(kinds.len() as f32 - 1.0) * gap * 0.5;
-    let back = opt::<f32>(args, "--back", if only.is_empty() { 17.0 } else { 6.0 });
+    let fit = (kinds.len() as f32 * gap + 3.0) * 0.5 * h as f32 / (w as f32 * (scene.fov_y * 0.5).tan());
+    let back = opt::<f32>(args, "--back", if only.is_empty() { fit } else { 6.0 });
     for k in &kinds {
-        let pose = models::Pose { age: 3.3, stride: opt(args, "--stride", 0.5), pace: 0.8, pitch: 0.0, hunting: k.traits().hostile, lunge: 0.0, seed: 0x9E37, ..Default::default() };
+        let pose = models::Pose {
+            age: opt(args, "--age", 3.3), stride: opt(args, "--stride", 0.5), pace: opt(args, "--pace", 0.8),
+            hunting: k.traits().hostile, seed: opt(args, "--seed", 0x9E37), ..Default::default()
+        };
         let extra = if *k == Kind::Colossus { 1.0 } else { 0.0 };
         x += extra;
         st.stage.light = Vec4::new(1.0, 0.0, 0.0, 0.0);
@@ -69,13 +77,15 @@ fn shot(args: &[String]) {
     let cfg = fellspar_core::stream::StreamConfig { detail: opt(args, "--detail", 9.0), horizon: opt(args, "--horizon", 8192.0), ..Default::default() };
     let (w, h) = (opt(args, "--width", 1600), opt(args, "--height", 900));
     let dimension = dimension_named(&opt(args, "--dimension", String::from("surface"))).expect("dimension must be surface, cinderdeep or skyreach");
-    let mut st = headless::Studio::in_dimension(opt(args, "--seed", 2026), dimension, w, h, cfg, render::Quality::default());
+    let quality = render::Quality { reflections: opt::<u8>(args, "--reflections", 2).min(2), ..Default::default() };
+    let mut st = headless::Studio::in_dimension(opt(args, "--seed", 2026), dimension, w, h, cfg, quality);
     let origin = if dimension == Dimension::Surface { DVec3::ZERO } else { st.world.generator.arrival() };
     let base = render::Scene {
         dimension,
         fov_y: opt::<f32>(args, "--fov", 70.0).to_radians(),
         clouds: opt(args, "--clouds", 0.42),
         rain: opt(args, "--rain", 0.0),
+        night_fill: opt::<f32>(args, "--night-light", 0.0).clamp(0.0, 1.0),
         horizon: cfg.horizon as f32,
         clock: 40.0,
         ..Default::default()
@@ -153,15 +163,17 @@ fn main() {
         Some("review") if args.len() > 2 => playtest::review(&args),
         Some("playtest") => std::process::exit(playtest::run(args.get(2).map(Into::into)) as i32),
         Some("help" | "--help" | "-h") => println!(
-            "fellspar                      play\n\
-             fellspar shot <file.png>      render a view with --dimension surface|cinderdeep|skyreach or --tour a list of regions\n\
-             fellspar parade <file.png>    render every creature\n\
-             fellspar sheet <file.png>     render every texture\n\
-             fellspar icon <file.png>      paint the app icon or --wordmark at --size pixels wide\n\
-             fellspar sounds <folder>      write every sound effect and some music as WAV\n\
-             fellspar bench [--json f]     measure speed, or use --only play for all three dimensions\n\
-             fellspar review <folder>      inspect menus and gameplay at --width, --height and --zoom\n\
-             fellspar playtest [folder]    play through the game automatically and check it"
+            "fellspar [--for seconds]      play, optionally closing the window after a set duration
+fellspar shot <file.png>      render a view with --dimension surface|cinderdeep|skyreach or --tour a list of regions
+                              use --reflections 0|1|2 for sky, screen or world and --night-light 0..1 for night brightness
+fellspar parade <file.png>    render all creatures or choose one with --only Bramblehart
+                              set the pose with --age, --stride, --pace, --turn and --seed, and distance with --back
+fellspar sheet <file.png>     render every texture
+fellspar icon <file.png>      paint the app icon or --wordmark at --size pixels wide
+fellspar sounds <folder>      write every sound effect and some music as WAV
+fellspar bench [--json f]     measure speed, or use --only play for all three dimensions
+fellspar review <folder>      inspect menus and gameplay at --width, --height and --zoom
+fellspar playtest [folder]    play through the game automatically and check it"
         ),
         // Anything unfamiliar is a mistake, never a reason to open a window.
         Some(other) if !other.starts_with("--") => {

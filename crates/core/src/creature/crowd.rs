@@ -1,22 +1,27 @@
 //! Per-tick read-only positions for separation and missile collisions.
 
-use super::{Body, Creature, DVec3, World, combat};
+use super::{Body, Creature, DVec3, Kind, Mood, World, angle, combat};
 
 /// Spatial hash of living creatures. Indices always refer to the original herd.
 pub struct Crowd {
     cells: Vec<u32>,
     spots: Vec<Spot>,
     max_half: f64,
+    // Sorted by original index. Keep pose data off the separation path.
+    harts: Vec<(u32, combat::HartPose)>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Spot {
+// Keep this at 32 bytes. Body dimensions already live in the traits table.
+#[derive(Clone, Copy)]
+pub(super) struct Spot {
     x: f64,
     z: f64,
     y: f32,
-    half: f32,
-    tall: f32,
     who: u32,
+    pub yaw: f32,
+    pub kind: Kind,
+    pub alarm: bool,
+    pub moving: bool,
 }
 
 #[inline]
@@ -39,8 +44,12 @@ impl Crowd {
         let key = |p: DVec3| bucket(cell(p.x), cell(p.z), n - 1);
         let living = || all.iter().enumerate().filter(|(_, c)| c.kind.is_living() && !c.dead);
         let mut cells = vec![0u32; n + 1];
-        for (_, c) in living() {
+        let mut harts = Vec::new();
+        for (i, c) in living() {
             cells[key(c.pos)] += 1;
+            if c.kind == Kind::Bramblehart {
+                harts.push((i as u32, combat::HartPose::new(c)));
+            }
         }
         let mut count = 0;
         for end in &mut cells {
@@ -49,22 +58,54 @@ impl Crowd {
         }
         // Fill from each end backwards to leave starts in the same array
         // and preserve herd order within each bucket.
-        let mut spots = vec![Spot::default(); count as usize];
+        let empty = Spot { x: 0.0, z: 0.0, y: 0.0, who: 0, yaw: 0.0, kind: Kind::Mossback, alarm: false, moving: false };
+        let mut spots = vec![empty; count as usize];
         let mut max_half = 0.0f64;
         for (i, c) in living().rev() {
             let b = &mut cells[key(c.pos)];
             *b -= 1;
             let body = c.kind.traits().body;
             max_half = max_half.max(body.half);
-            spots[*b as usize] = Spot { x: c.pos.x, z: c.pos.z, y: c.pos.y as f32, half: body.half as f32, tall: body.height as f32, who: i as u32 };
+            // A companion may see the alarm before the animal finishes
+            // turning. Follow the escape direction, not its old gaze.
+            let yaw = match c.mood {
+                Mood::Panic { from } if from != c.pos => angle((c.pos.x - from.x) as f32, (from.z - c.pos.z) as f32),
+                _ => c.yaw,
+            };
+            spots[*b as usize] = Spot {
+                x: c.pos.x, z: c.pos.z, y: c.pos.y as f32, who: i as u32,
+                yaw, kind: c.kind, moving: c.mood != Mood::Idle,
+                // A short, second-hand fright must not start another stampede.
+                alarm: c.mood == Mood::Hunt || (matches!(c.mood, Mood::Panic { .. }) && c.mull > 1.5),
+            };
         }
-        Crowd { cells, spots, max_half }
+        Crowd { cells, spots, max_half, harts }
     }
 
     #[inline]
     fn at(&self, x: i32, z: i32) -> &[Spot] {
         let b = bucket(x, z, self.cells.len() - 2);
         &self.spots[self.cells[b] as usize..self.cells[b + 1] as usize]
+    }
+
+    /// Sample a bounded neighbourhood from the same snapshot used for shoves.
+    pub(super) fn nearby(&self, p: DVec3, me: usize, radius: f64, mut visit: impl FnMut(&Spot, DVec3)) {
+        if self.spots.len() < 2 {
+            return;
+        }
+        for z in cell(p.z - radius)..=cell(p.z + radius) {
+            for x in cell(p.x - radius)..=cell(p.x + radius) {
+                for s in self.at(x, z).iter().take(8) {
+                    if s.who == me as u32 || cell(s.x) != x || cell(s.z) != z {
+                        continue;
+                    }
+                    let delta = DVec3::new(s.x, s.y as f64, s.z) - p;
+                    if delta.y.abs() < 2.5 && delta.length_squared() < radius * radius {
+                        visit(s, delta);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn shove(&self, p: DVec3, body: Body, me: usize) -> DVec3 {
@@ -80,9 +121,13 @@ impl Crowd {
                 // below must examine every candidate, even in a pile.
                 for s in self.at(x, z).iter().take(12) {
                     let (dx, dz) = ((p.x - s.x) as f32, (p.z - s.z) as f32);
-                    let gap = body.half as f32 + s.half;
                     let d2 = dx * dx + dz * dz;
-                    if d2 >= gap * gap || s.who == me as u32 || s.y >= top || s.y + s.tall <= y {
+                    if d2 >= (reach * reach) as f32 || s.who == me as u32 || s.y >= top {
+                        continue;
+                    }
+                    let other = s.kind.traits().body;
+                    let gap = body.half as f32 + other.half as f32;
+                    if d2 >= gap * gap || s.y + other.height as f32 <= y {
                         continue;
                     }
                     let l = d2.sqrt();
@@ -102,10 +147,18 @@ impl Crowd {
     pub(super) fn hit(&self, w: &World, p: DVec3, d: DVec3) -> Option<(f64, usize)> {
         let mut best = None;
         let mut test = |s: &Spot| {
-            let half = s.half as f64;
             let feet = DVec3::new(s.x, s.y as f64, s.z);
-            let lo = feet - DVec3::new(half, 0.0, half);
-            let hi = feet + DVec3::new(half, s.tall as f64, half);
+            if s.kind == Kind::Bramblehart {
+                let i = self.harts.binary_search_by_key(&s.who, |(who, _)| *who).unwrap();
+                if let Some(t) = self.harts[i].1.entry(w, feet, p, d) {
+                    let candidate = (t, s.who as usize);
+                    if best.is_none_or(|b| candidate < b) {
+                        best = Some(candidate);
+                    }
+                }
+                return;
+            }
+            let (lo, hi) = s.kind.traits().body.bounds(feet);
             let pad = DVec3::new(0.15, 0.1, 0.15);
             let Some(near) = combat::box_entry(p, d, lo - pad, hi + pad) else { return };
             let candidate = (near, s.who as usize);
@@ -116,7 +169,7 @@ impl Crowd {
 
         // Include both ends and the widest possible target. For very long
         // sweeps (or tiny herds), a single linear scan is cheaper.
-        let reach = self.max_half + 0.15;
+        let reach = if self.harts.is_empty() { self.max_half + 0.15 } else { (self.max_half + 0.15).max(combat::HartPose::REACH) };
         let lo = p.min(p + d) - reach;
         let hi = p.max(p + d) + reach;
         if self.spots.len() <= 12 || d.x.abs().max(d.z.abs()) > 8.0 {

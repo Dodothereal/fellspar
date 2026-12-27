@@ -413,9 +413,9 @@ pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
             contact(&mut t, 0.09, Sound::Metal, 0.4);
             t.done(0.65)
         }
-        Cue::Voice(k) => voice(k, 1.0, seed, sr, 0.5),
-        Cue::Wound(k) => voice(k, 1.35, seed, sr, 0.55),
-        Cue::Slain(k) => voice(k, 0.72, seed, sr, 0.6),
+        Cue::Voice(k) => voice(k, Cry::Call, seed, sr),
+        Cue::Wound(k) => voice(k, Cry::Wound, seed, sr),
+        Cue::Slain(k) => voice(k, Cry::Slain, seed, sr),
         Cue::Fade => {
             let mut t = Take::new(1.4, sr, seed);
             let mut f = Svf::default();
@@ -540,11 +540,94 @@ pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
     }
 }
 
-/// Creature calls. `lift` raises pitch and urgency.
-fn voice(k: Kind, lift: f32, seed: u32, sr: f32, peak: f32) -> Vec<f32> {
-    let mut t = Take::new(1.7, sr, seed);
-    let j = t.r.range(0.92, 1.1) * lift;
+#[derive(Clone, Copy)]
+enum Cry {
+    Call,
+    Wound,
+    Slain,
+}
+
+fn voice(k: Kind, cry: Cry, seed: u32, sr: f32) -> Vec<f32> {
+    let (lift, peak) = match cry {
+        Cry::Call => (1.0, 0.5),
+        Cry::Wound => (1.35, 0.55),
+        Cry::Slain => (0.72, 0.6),
+    };
+    let seconds = match k {
+        Kind::Bramblehart | Kind::Frostfox | Kind::Sailwing | Kind::Ribbonray => 0.9,
+        _ => 1.7,
+    };
+    let mut t = Take::new(seconds, sr, seed);
+    let tuning = t.r.range(0.92, 1.1);
+    let j = tuning * lift;
     match k {
+        // A fatal strike also plays the wound. Leave the first instant
+        // of each final cry clear for that short, sharper sound.
+        Kind::Bramblehart => {
+            // A breath through the nose, then a reedy, tremulous bleat.
+            let (at, len, from, to, level) = match cry {
+                Cry::Call => (0.055, 0.46, 185.0, 145.0, 0.29),
+                Cry::Wound => (0.0, 0.15, 320.0, 180.0, 0.48),
+                Cry::Slain => (0.10, 0.55, 190.0, 78.0, 0.39),
+            };
+            let breath = if matches!(cry, Cry::Call) { 0.0 } else { at };
+            t.puff(breath, 0.68, 0.013, 0.042, 1250.0 * tuning, 1.2, 1);
+            let mut phase = 0.0;
+            let flutter = t.r.range(7.0, 10.0);
+            t.add(at, len, |x, _| {
+                let u = x / len;
+                let pulse = sine(x * flutter);
+                let arch = (PI * u).sin();
+                let hz = (from + (to - from) * u + 36.0 * arch + 5.0 * pulse) * tuning;
+                phase += hz / sr;
+                let reed = sine(phase) + 0.56 * sine(phase * 2.0) + arch * 0.38 * sine(phase * 4.0);
+                reed * (0.78 + 0.19 * pulse) * arch * (1.0 - 0.55 * u)
+            });
+            return t.done(level);
+        }
+        Kind::Frostfox => {
+            // A clipped double bark, with a much softer answering yip.
+            let (at, len, from, to, level) = match cry {
+                Cry::Call => (0.0, 0.14, 760.0, 435.0, 0.23),
+                Cry::Wound => (0.0, 0.10, 1010.0, 590.0, 0.37),
+                Cry::Slain => (0.075, 0.42, 670.0, 240.0, 0.32),
+            };
+            let bark = |p| sine(p) + 0.48 * sine(2.0 * p) + 0.21 * sine(3.0 * p);
+            t.puff(at, 0.74, 0.004, 0.021, 1760.0 * tuning, 1.2, 1);
+            t.slide(at, len, 0.78, from * tuning, to * tuning, 0.047, 23.0, bark);
+            if matches!(cry, Cry::Call) {
+                let reply = t.r.range(0.20, 0.31);
+                t.slide(reply, 0.095, 0.41, 630.0 * tuning, 515.0 * tuning, 0.034, 17.0, bark);
+            }
+            return t.done(level);
+        }
+        Kind::Sailwing => {
+            // An upward grace note opens into a long falling whistle.
+            let (at, len, from, to, level) = match cry {
+                Cry::Call => {
+                    t.slide(0.0, 0.098, 0.48, 1320.0 * tuning, 1880.0 * tuning, 0.009, 18.0, sine);
+                    (t.r.range(0.13, 0.18), 0.38, 1960.0, 1190.0, 0.15)
+                }
+                Cry::Wound => (0.0, 0.12, 2160.0, 1350.0, 0.26),
+                Cry::Slain => (0.09, 0.48, 1530.0, 545.0, 0.23),
+            };
+            t.slide(at, len, 0.72, from * tuning, to * tuning, 0.025, 14.0, sine);
+            t.puff(at, 0.28, 0.014, 0.041, 2450.0, 1.0, 1);
+            return t.done(level);
+        }
+        Kind::Ribbonray => {
+            // Two slow, overlapping resonances and a bubble breaking free.
+            let (at, len, from, to, level) = match cry {
+                Cry::Call => (0.0, 0.69, 135.0, 202.0, 0.23),
+                Cry::Wound => (0.0, 0.17, 375.0, 155.0, 0.41),
+                Cry::Slain => (0.11, 0.72, 189.0, 74.0, 0.34),
+            };
+            t.slide(at, len, 0.72, from * tuning, to * tuning, 0.043, 2.4, sine);
+            t.slide(at + len * 0.18, len * 0.86, 0.31, from * tuning * 2.02, to * tuning * 1.95, 0.032, 3.2, sine);
+            t.slide(at + len * 0.65, 0.058, 0.18, 310.0 * tuning, 735.0 * tuning, 0.0, 0.0, sine);
+            t.puff(at, 0.61, 0.032, len * 0.12, 490.0, 1.3, 0);
+            return t.done(level);
+        }
         Kind::Mossback => {
             t.slide(0.0, 0.85, 0.8, 92.0 * j, 66.0 * j, 0.03, 5.5, soft_saw);
             t.slide(0.02, 0.80, 0.3, 184.0 * j, 140.0 * j, 0.03, 5.5, sine);
@@ -628,6 +711,46 @@ fn voice(k: Kind, lift: f32, seed: u32, sr: f32, peak: f32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wildlife_calls_have_separate_registers_and_short_hit_responses() {
+        let bank = every_cue();
+        for sr in [8_000.0, 48_000.0] {
+            for (kind, range) in [
+                (Kind::Ribbonray, 130.0..280.0),
+                (Kind::Bramblehart, 280.0..600.0),
+                (Kind::Frostfox, 600.0..1150.0),
+                (Kind::Sailwing, 1150.0..2200.0),
+            ] {
+                for cue in [Cue::Voice(kind), Cue::Wound(kind), Cue::Slain(kind)] {
+                    assert!(bank.contains(&cue));
+                    for take in 0..takes(cue) {
+                        let samples = render(cue, take, sr);
+                        let energy = samples.iter().map(|s| s * s).sum::<f32>();
+                        let rms = (energy / samples.len() as f32).sqrt();
+                        assert!((0.025..0.22).contains(&rms), "{cue:?} RMS {rms}");
+                        let duration = samples.len() as f32 / sr;
+                        match cue {
+                            Cue::Voice(_) => {
+                                // RMS slope relative to amplitude estimates the register
+                                // without an FFT, including the brighter upper harmonics.
+                                let slope = samples.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f32>();
+                                let hz = (slope / energy).sqrt() * sr / TAU;
+                                assert!(range.contains(&hz), "{kind:?} at {sr} Hz, register {hz}");
+                                assert!(rms < 0.13 && duration < 0.9);
+                            }
+                            Cue::Wound(_) => assert!(duration < 0.3),
+                            Cue::Slain(_) => {
+                                assert!((0.4..0.9).contains(&duration));
+                                assert!(samples[..(sr * 0.06) as usize].iter().all(|x| x.abs() < 0.001));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_sound_is_audible_and_never_clips() {

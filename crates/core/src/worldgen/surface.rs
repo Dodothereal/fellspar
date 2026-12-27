@@ -181,12 +181,16 @@ fn field(f: &Fractal, seed: u32, g: &Grid2, warp: Option<(&[f32], &[f32])>, out:
             *r = a + (c[z1 * cn + ix] - a) * tz;
         }
         let dst = &mut out[iz * g.nx..(iz + 1) * g.nx];
-        for (ix, d) in dst.iter_mut().enumerate() {
-            let x0 = ix / S;
-            let a = row[x0];
-            let b = row[(x0 + 1).min(cn - 1)];
-            *d = a + (b - a) * ((ix % S) as f32 / S as f32);
+        // Interpolate a whole interval at once. The last coarse sample
+        // belongs to the tail on a 4k + 1 grid.
+        let expand = |a: f32, b: f32| std::array::from_fn(|j| a + (b - a) * (j as f32 / S as f32));
+        let (groups, tail) = dst.as_chunks_mut::<S>();
+        for (group, pair) in groups.iter_mut().zip(row.windows(2)) {
+            *group = expand(pair[0], pair[1]);
         }
+        let last = groups.len();
+        let end = expand(row[last], row[(last + 1).min(cn - 1)]);
+        tail.copy_from_slice(&end[..tail.len()]);
     }
 }
 
@@ -263,9 +267,15 @@ pub fn surface(seed: u32, x0: f64, z0: f64, step: f64, n: usize) -> Surface {
         max_rough: 0.0,
     };
 
+    // Separate the piecewise curve and biome branches so the intervening
+    // hills, cliffs and mountain calculations can run in vector lanes.
+    for (h, &c) in s.h.iter_mut().zip(&cont) {
+        *h = curve(LAND, c);
+    }
+
     for i in 0..m {
-        let (c, mt, ar, od) = (cont[i], mount[i], arid[i], odd[i]);
-        let mut h = curve(LAND, c);
+        let (c, mt, od) = (cont[i], mount[i], odd[i]);
+        let mut h = s.h[i];
         let inland = smooth(-0.08, 0.10, c);
         h += hills[i] * (5.0 + 26.0 * inland) * (1.0 - 0.4 * mt);
         h += detail[i] * (1.1 + 5.0 * mt);
@@ -277,6 +287,12 @@ pub fn surface(seed: u32, x0: f64, z0: f64, step: f64, n: usize) -> Surface {
         // Mountain ranges: broad shoulders with sharp ridged crests.
         let r = ((ridge[i] - 0.22) / 0.66).clamp(0.0, 1.15);
         h += mt * (22.0 + 40.0 * r + 285.0 * r * r * mt);
+        s.h[i] = h;
+    }
+
+    for i in 0..m {
+        let (c, mt, ar, od) = (cont[i], mount[i], arid[i], odd[i]);
+        let mut h = s.h[i];
 
         // Arid country splits three ways.
         let w_mesa = ar * smooth(-0.01, 0.05, od);

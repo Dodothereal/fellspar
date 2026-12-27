@@ -65,9 +65,11 @@ impl Voice {
     }
 }
 
-/// Continuous levels, set by the game and read by the audio thread.
+/// The game publishes continuous levels and the mixer reports its clock.
 #[derive(Default)]
 pub struct Dials {
+    /// Output clock for spacing calls, including during offscreen playback.
+    frames: AtomicU32,
     volume: AtomicU32,
     music: AtomicU32,
     wind: AtomicU32,
@@ -111,6 +113,8 @@ pub struct Audio {
     previous: Option<(Cue, usize)>,
     foot: f32,
     rate: f32,
+    sample_rate: f32,
+    last_call: Option<u32>,
 }
 
 impl Audio {
@@ -166,7 +170,10 @@ impl Audio {
                 }
             })
             .ok()?;
-        Some(Audio { _stream: Some(stream), send, bank, dials, roll: 0x5EED, previous: None, foot: 1.0, rate: bank_sr / sr })
+        Some(Audio {
+            _stream: Some(stream), send, bank, dials, roll: 0x5EED, previous: None, foot: 1.0,
+            rate: bank_sr / sr, sample_rate: sr, last_call: None,
+        })
     }
 
     /// Play a sound. Pan runs -1..1 and pitch multiplies speed.
@@ -175,6 +182,19 @@ impl Audio {
             return;
         }
         let Some(takes) = self.bank.get(&c).and_then(OnceLock::get) else { return };
+        // Share one gap across peaceful species before they can fill the
+        // queue. Distant calls leave more space for nearby ones. Enemy
+        // warnings and the feedback from a strike always pass through.
+        let call = if matches!(c, Cue::Voice(k) if !k.traits().hostile) {
+            let now = self.dials.frames.load(Ordering::Relaxed);
+            let gap = if gain < 0.1 { 2.4 } else { 1.1 };
+            if gain < 0.015 || self.last_call.is_some_and(|last| now.wrapping_sub(last) < (gap * self.sample_rate) as u32) {
+                return;
+            }
+            Some(now)
+        } else {
+            None
+        };
         self.roll = self.roll.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let mut index = (self.roll >> 16) as usize % takes.len();
         if self.previous == Some((c, index)) {
@@ -189,14 +209,17 @@ impl Audio {
         };
         let pan = pan.clamp(-1.0, 1.0) * 0.8;
         let gain = gain.min(2.0);
-        let _ = self.send.try_send(Voice {
+        let voice = Voice {
             data: takes[index].clone(),
             at: 0.0,
             rate: self.rate * pitch.clamp(0.25, 4.0),
             left: gain * (0.5 - pan * 0.5).sqrt(),
             right: gain * (0.5 + pan * 0.5).sqrt(),
             fade: None,
-        });
+        };
+        if self.send.try_send(voice).is_ok() && call.is_some() {
+            self.last_call = call;
+        }
     }
 
     pub fn levels(&self, volume: f32, music: f32, hush: bool) {
@@ -312,6 +335,7 @@ impl Mixer {
         let air = Air { wind: get(&d.wind), rain: get(&d.rain), cave: get(&d.cave), under: get(&d.under), crickets: get(&d.crickets) };
         let levels = [get(&d.volume), get(&d.music), 1.0 - get(&d.hush)];
         let channels = channels.max(1);
+        d.frames.fetch_add(out.len().div_ceil(channels) as u32, Ordering::Relaxed);
         for block in out.chunks_mut(BLOCK * channels) {
             let mut buffer = [[0.0; 2]; BLOCK];
             let frames = &mut buffer[..block.len().div_ceil(channels)];

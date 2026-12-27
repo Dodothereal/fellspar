@@ -1,6 +1,8 @@
 //! An audiovisual integration test. By default this only needs a graphics
 //! device. Set FELLSPAR_CAPTURE to a directory to record the same inputs
 //! as 1080p60 video with game audio using a local FFmpeg installation.
+mod tide;
+
 use super::*;
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
@@ -98,7 +100,7 @@ impl<F: FnMut(&mut [f32])> Walk<F> {
         self.frames(32);
     }
 
-    fn finish(mut self, scratch: &Path) {
+    fn finish(mut self, scratch: &Path, file: &str) {
         let frames = self.samples.len() / 1600;
         assert!(frames > 1200 && self.samples.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
         let peak = self.samples.iter().map(|x| x.abs()).fold(0.0, f32::max);
@@ -113,7 +115,7 @@ impl<F: FnMut(&mut [f32])> Walk<F> {
                 .out
                 .as_ref()
                 .unwrap()
-                .join("Fellspar-walkthrough.mp4");
+                .join(file);
             let status = encoder()
                 .arg("-i")
                 .arg(scratch.join("video.mp4"))
@@ -138,9 +140,7 @@ impl<F: FnMut(&mut [f32])> Walk<F> {
     }
 }
 
-#[test]
-#[ignore = "requires a GPU and exercises the full game and stereo mixer"]
-fn day_on_the_trail() {
+fn prepare() -> (PathBuf, Walk<impl FnMut(&mut [f32])>) {
     let capture = std::env::var_os("FELLSPAR_CAPTURE").map(PathBuf::from);
     let root = std::env::temp_dir().join(format!(
         "fellspar-walk-{}-{}",
@@ -156,7 +156,8 @@ fn day_on_the_trail() {
     } else {
         (960, 540)
     };
-    let mut t = Tester::new(&root, capture.clone(), size, Settings::default());
+    let stills = capture.clone().or_else(|| std::env::var_os("FELLSPAR_STILLS").map(PathBuf::from));
+    let mut t = Tester::new(&root, stills, size, Settings::default());
     let (audio, mix) = crate::audio::Audio::offscreen();
     t.game.audio = Some(audio);
     assert!(t.until(5000, |g| g.session.stream.settled()));
@@ -187,12 +188,19 @@ fn day_on_the_trail() {
             .spawn()
             .expect("start FFmpeg")
     });
-    let mut w = Walk {
+    let w = Walk {
         t,
         mix,
         video,
         samples: Vec::new(),
     };
+    (root, w)
+}
+
+#[test]
+#[ignore = "requires a GPU and exercises the full game and stereo mixer"]
+fn day_on_the_trail() {
+    let (root, mut w) = prepare();
     w.frames(75);
     w.t.shot("title");
     w.t.game.create("Larkmere", "2026", Mode::Wander).unwrap();
@@ -296,6 +304,6 @@ fn day_on_the_trail() {
     w.frames(44);
     let p = &w.t.game.session.sim.player;
     assert!(!p.dead && p.contact.floor && p.pos.z < start.z - 10.0);
-    w.finish(&root);
+    w.finish(&root, "Fellspar-walkthrough.mp4");
     std::fs::remove_dir_all(&root).unwrap();
 }

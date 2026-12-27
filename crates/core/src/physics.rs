@@ -151,6 +151,7 @@ pub fn raycast(w: &World, from: DVec3, dir: DVec3, reach: f64, fluids: bool) -> 
 enum Ray {
     Pick { fluids: bool },
     Sight,
+    PlayerSight { underwater: bool },
 }
 
 fn cast(w: &World, from: DVec3, dir: DVec3, reach: f64, ray: Ray) -> Option<Hit> {
@@ -215,12 +216,22 @@ fn cast(w: &World, from: DVec3, dir: DVec3, reach: f64, ray: Ray) -> Option<Hit>
         match shape {
             Shape::Air => {}
             Shape::Fluid => {
-                if matches!(ray, Ray::Pick { fluids: true }) && meta_of(s) == 0 {
+                let blocks = match ray {
+                    Ray::Pick { fluids } => fluids && meta_of(s) == 0,
+                    Ray::Sight => false,
+                    Ray::PlayerSight { underwater } => !underwater || id_of(s) != id::WATER,
+                };
+                if blocks {
                     let height = surface_height(s, id_of(s), w.get(c.x, c.y + 1, c.z));
                     test(base, base + DVec3::new(1.0, height, 1.0));
                 }
             }
-            _ if matches!(ray, Ray::Sight) && (!r.solid(s) || matches!(shape, Shape::Leaves | Shape::Glass)) => {}
+            // Water plants occupy a full water cell even though the plant itself is a cutout.
+            Shape::Cross if matches!(ray, Ray::PlayerSight { underwater: false }) && crate::mesh::submerged(id_of(s)) => {
+                test(base, base + 1.0);
+            }
+            Shape::Leaves if matches!(ray, Ray::Sight) => {}
+            _ if !matches!(ray, Ray::Pick { .. }) && (!r.solid(s) || shape == Shape::Glass) => {}
             Shape::Cube | Shape::Leaves | Shape::Glass => test(base, base + 1.0),
             Shape::Cross => test(base + DVec3::new(0.15, 0.0, 0.15), base + DVec3::new(0.85, 0.85, 0.85)),
             Shape::Pad => test(base, base + DVec3::new(1.0, 0.15, 1.0)),
@@ -252,6 +263,15 @@ pub fn sight(w: &World, a: DVec3, b: DVec3) -> bool {
     let d = b - a;
     let len = d.length();
     len < 0.01 || cast(w, a, d, len, Ray::Sight).is_none()
+}
+
+/// Conservative visibility for wildlife surveys. Leaves obscure the view,
+/// and water hides a school until the player's eyes are submerged.
+pub fn player_sight(w: &World, eye: DVec3, target: DVec3) -> bool {
+    let c = eye.floor().as_ivec3();
+    let underwater = fluid_top(w, c.x, c.y, c.z).is_some_and(|(f, top)| f == id::WATER && eye.y < top);
+    let d = target - eye;
+    cast(w, eye, d, d.length(), Ray::PlayerSight { underwater }).is_none()
 }
 
 /// Something one can climb is touching the body.

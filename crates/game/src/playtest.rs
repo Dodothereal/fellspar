@@ -148,17 +148,80 @@ pub fn run(out: Option<PathBuf>) -> usize {
     let there = t.until(8000, |g| g.screen == Screen::Play);
     println!("     world ready in {:.2} s", began.elapsed().as_secs_f32());
     t.check("the world loads and play begins", there);
-    t.game.session.sim.rules.spawns = false;
     t.frames(90);
     t.check("the seed was used", t.game.session.seed == 2026 && t.game.session.name == "Larkmere");
     let p = &t.game.session.sim.player;
     let standing = p.contact.floor && !fellspar_core::player::BODY.stuck(&t.game.session.sim.world, p.pos);
     t.check("the wanderer stands on solid ground", standing);
     t.shot("03-arrival");
+    // Let the real population system run first. The rest of the tour uses
+    // a fixed cast so that attacks cannot interrupt inventory operations.
+    let s = &t.game.session;
+    let eye = s.sim.player.eye();
+    let look = s.sim.player.look();
+    let mut visible = Vec::new();
+    for c in &s.sim.creatures {
+        let traits = c.kind.traits();
+        let to = c.pos + DVec3::Y * traits.body.height * 0.65;
+        if c.kind.is_living() && !traits.hostile && eye.distance_squared(to) < 36.0 * 36.0
+            && (to - eye).normalize_or_zero().dot(look) > 0.80 && fellspar_core::physics::player_sight(&s.sim.world, eye, to)
+        {
+            visible.push(c.kind);
+        }
+    }
+    println!("     wildlife at spawn: {visible:?}");
+    t.check("wildlife is visible ahead on arrival", !visible.is_empty());
+    t.game.session.sim.rules.spawns = false;
+
+    let lens = |g: &Game| (g.session.camera(0.0, &g.settings).fov_y * 0.5).tan();
+    let normal = lens(&t.game);
+    t.game.input.key(K::KeyZ, true);
+    t.frames(3);
+    let moving = lens(&t.game);
+    t.frames(16);
+    let zoomed = lens(&t.game);
+    t.check("holding Z eases into the selected magnification", normal > moving && moving > zoomed
+        && (normal / zoomed - t.game.settings.magnification).abs() < 0.01);
+    t.shot("03c-zoom");
+    t.game.session.sim.creatures.clear();
+    t.game.input.key(K::KeyZ, false);
+    t.frames(12);
+    t.check("releasing Z restores the previous lens", (normal - lens(&t.game)).abs() < 0.0001);
+    t.game.input.key(K::KeyZ, true);
+    t.frames(12);
+    t.game.lost_focus();
+    t.check("focus loss cancels a held zoom", t.game.screen == Screen::Pause && !t.game.input.down(K::KeyZ)
+        && (normal - lens(&t.game)).abs() < 0.0001);
+    t.game.input.key(K::KeyZ, true);
+    t.game.input.button(1, true);
+    t.press(K::Escape);
+    t.check("resuming with Escape drops keys and mouse buttons pressed while paused",
+        t.game.screen == Screen::Play && !t.game.input.down(K::KeyZ) && !t.game.input.buttons[1]
+        && (normal - lens(&t.game)).abs() < 0.0001);
+    t.game.input.key(K::KeyZ, false);
+    t.game.input.button(1, false);
+    let budget = t.game.settings.wildlife;
+    t.game.settings.wildlife = 0;
+    t.game.session.sim.rules.spawns = true;
+    t.game.command("/call Tuftling 5");
+    t.frames(68);
+    let animals = &t.game.session.sim.creatures;
+    t.check("a zero wildlife budget leaves manually summoned animals in place",
+        animals.iter().filter(|c| c.kind == Kind::Tuftling && c.summoned).count() == 5
+        && !animals.iter().any(|c| c.kind.is_living() && !c.summoned));
+    t.game.settings.wildlife = budget;
+    t.game.session.sim.rules.spawns = false;
+    t.game.session.sim.creatures.clear();
     t.press(K::KeyH);
     let before_guide = t.game.session.sim.tick;
     t.shot("03b-guide");
     t.press(K::ArrowRight);
+    t.press(K::Digit9);
+    t.check("9 opens the wildlife guide", t.game.guide_page() == Some(8));
+    t.shot("03d-wildlife");
+    t.press(K::Digit0);
+    t.check("0 opens the building materials guide", t.game.guide_page() == Some(9));
+    t.shot("03e-materials");
     t.press(K::Digit4);
     t.frames(10);
     t.check("reading the guide pauses the world", t.game.screen == Screen::Guide(false) && t.game.session.sim.tick == before_guide);
@@ -168,6 +231,21 @@ pub fn run(out: Option<PathBuf>) -> usize {
     t.frames(24);
     t.shot("03a-diagnostics");
     t.press(K::F3);
+
+    let scale = t.game.settings.scale;
+    let ui_scale = t.game.ui.scale;
+    t.game.settings.auto_fps = 60;
+    for _ in 0..36 { t.frame(1.0 / 35.0); }
+    let adapted = t.game.renderer.quality.scale;
+    t.check("Auto FPS scales the scene independently of the HUD and saved preference",
+        adapted < scale && t.game.ui.scale == ui_scale && t.game.settings.scale == scale);
+    t.press(K::Escape);
+    for _ in 0..33 { t.frame(1.0 / 24.0); }
+    t.check("paused frames do not lower resolution", t.game.renderer.quality.scale == adapted);
+    t.press(K::Escape);
+    t.game.settings.auto_fps = 0;
+    t.frames(2);
+    t.check("turning off Auto FPS restores full selected detail", t.game.renderer.quality.scale == scale);
 
     // Moving.
     let from = t.game.session.sim.player.pos;
@@ -326,8 +404,13 @@ pub fn run(out: Option<PathBuf>) -> usize {
     t.click(mid.x + 282.0, mid.y + 262.0);
     t.check("FPS can be restored", t.game.settings.show_fps);
     t.click(mid.x + 185.0, mid.y + 348.0);
+    t.check("night light adjusts independently of brightness",
+        t.game.settings.night_fill > 0.8 && t.game.settings.brightness == 1.0);
+    t.click(mid.x + 12.0, mid.y + 348.0);
+    t.check("night light returns to the original contrast", t.game.settings.night_fill == 0.0);
+    t.click(mid.x - 26.0, mid.y + 348.0);
     t.check("brightness adjusts", t.game.settings.brightness > 1.4);
-    t.click(mid.x, mid.y + 348.0);
+    t.click(mid.x - 116.5, mid.y + 348.0);
     t.check("brightness returns to neutral", t.game.settings.brightness == 1.0);
     t.press(K::Escape);
     t.check("settings persist", Settings::load(&root) == t.game.settings);
@@ -674,6 +757,7 @@ impl Tester {
         self.check("holding use stops eating when full", p.holding().n == 1 && p.hunger == 20.0);
         self.press(K::Digit6);
         self.frames(18);
+        self.game.input.key(K::KeyZ, true);
         self.game.input.button(1, true);
         self.frames(55);
         self.shot("19d-aim");
@@ -681,6 +765,7 @@ impl Tester {
         self.game.input.button(1, false);
         self.frames(2);
         self.shot("19e-loose");
+        self.game.input.key(K::KeyZ, false);
         let sim = &self.game.session.sim;
         self.check("release fires one arrow and clears the draw",
             sim.draw == 0.0 && sim.player.pack.slots[10].is_empty() && sim.creatures.iter().any(|c| c.kind == Kind::Arrow));

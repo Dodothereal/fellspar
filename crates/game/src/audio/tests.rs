@@ -1,5 +1,6 @@
 //! Signal checks exercise the actual callback path with no host or audio device.
 use super::*;
+use fellspar_core::creature::Kind;
 
 impl Audio {
     /// Drive the same stereo callback from an offscreen game clock. Preload
@@ -14,9 +15,42 @@ impl Audio {
             let takes: Vec<Arc<[f32]>> = (0..synth::takes(cue)).map(|k| synth::render(cue, k, sr).into()).collect();
             (cue, OnceLock::from(takes))
         }).collect());
-        let audio = Self { _stream: None, send, bank, dials, roll: 0x5EED, previous: None, foot: 1.0, rate: 1.0 };
+        let audio = Self {
+            _stream: None, send, bank, dials, roll: 0x5EED, previous: None, foot: 1.0,
+            rate: 1.0, sample_rate: sr, last_call: None,
+        };
         (audio, move |out| mixer.fill(out, 2))
     }
+}
+
+#[test]
+fn herds_leave_room_for_nearby_calls_and_combat() {
+    let (mut audio, mut mix) = Audio::offscreen();
+    // Observe the queue directly while the real callback drives the clock.
+    let (send, recv) = sync_channel(PENDING);
+    audio.send = send;
+    audio.dials.frames.store(u32::MAX - 48_000, Ordering::Relaxed);
+    audio.play(Cue::Voice(Kind::Ribbonray), 0.008, 0.0, 1.0);
+    assert!(recv.try_recv().is_err());
+    for _ in 0..100 {
+        for kind in Kind::LIVING.into_iter().filter(|k| !k.traits().hostile) {
+            audio.play(Cue::Voice(kind), 0.25, 0.0, 1.0);
+        }
+    }
+    assert_eq!(recv.try_iter().count(), 1);
+    for cue in [Cue::Voice(Kind::Gloam), Cue::Wound(Kind::Frostfox), Cue::Slain(Kind::Frostfox), Cue::Tap] {
+        audio.play(cue, 1.0, 0.0, 1.0);
+    }
+    assert_eq!(recv.try_iter().count(), 4);
+    let mut buffer = vec![0.0; 48_000 * 2];
+    mix(&mut buffer);
+    audio.play(Cue::Voice(Kind::Bramblehart), 0.6, 0.0, 1.0);
+    assert!(recv.try_recv().is_err());
+    mix(&mut buffer);
+    audio.play(Cue::Voice(Kind::Sailwing), 0.05, 0.0, 1.0);
+    assert!(recv.try_recv().is_err());
+    audio.play(Cue::Voice(Kind::Bramblehart), 0.6, 0.0, 1.0);
+    assert!(recv.try_recv().is_ok());
 }
 
 fn offline(sr: f32) -> (Mixer, SyncSender<Voice>) {

@@ -111,8 +111,15 @@ fn rendered_controls_and_fallback_text() {
         assert!(ui.fallback_font(*face, 'ü').is_some());
         assert!(ui.fallback_font(*face, 'G').is_none());
         let at = vec2(640.0, 90.0 + i as f32 * 60.0);
+        let expected = ui.width(*face, 36.0, sample);
         let w = ui.text(&gpu, *face, 36.0, at, ink::TYPE, sample);
+        assert_eq!(w, expected);
         assert_eq!(w, ui.width(*face, 36.0, sample));
+        let before = ui.items.quads.len();
+        let clip = ui.push_clip(Rect::new(0.0, 0.0, 1.0, 1.0));
+        assert_eq!(w, ui.text(&gpu, *face, 36.0, at + Vec2::ONE, ink::LINE, sample));
+        assert_eq!(ui.items.quads.len(), before, "cached glyphs still honour the new clip");
+        ui.pop_clip(clip);
     }
     let sample = "Fellspar   Satchel   World   Settings   Make 5   Shadows    0123456789";
     for (i, px) in

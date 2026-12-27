@@ -134,6 +134,22 @@ fn build() -> Vec<Recipe> {
     add(Building, Bench, id::MARBLE_POLISHED, 2, &[(&[id::MARBLE], 2), (&[it::SUNMETAL_BAR], 1)]);
     add(Building, Bench, id::CINDER_BRICK, 4, &[(&[id::CINDERROCK], 4)]);
     add(Building, Bench, id::THATCH, 2, &[(&[it::BARLEY_SHEAF, it::FIBRE], 4)]);
+
+    // House walls, roofing and paving. The two roof coverings and both
+    // floorboards and pavers can also be cut into steps and half blocks.
+    add(Building, Bench, id::LIME_PLASTER, 4, &[(&[id::CHALK], 1), (&[id::SAND, id::OCHRE_SAND], 3)]);
+    add(Building, Bench, id::TIMBER_FRAME, 4, &[(&[id::LIME_PLASTER], 2), (PLANKS, 2)]);
+    add(Building, Bench, id::BOUND_BEAM, 4, &[(PLANKS, 4), (&[it::COPPER_BAR], 1)]);
+    add(Building, Bench, id::CLAY_ROOF, 4, &[(&[id::OCHRE_BRICK], 4)]);
+    add(Building, Bench, id::SLATE_SHINGLE, 4, &[(&[id::BASALT, id::RUBBLE], 4), (&[it::COAL], 1)]);
+    add(Building, Bench, id::RIVER_PAVING, 4, &[(&[id::SCREE, id::RUBBLE], 3), (&[id::SAND, id::OCHRE_SAND], 1)]);
+    add(Building, Bench, id::SUNBELL_MOSAIC, 4, &[(&[id::LIME_PLASTER], 4), (&[id::SUNBELL], 1), (&[id::SKYFLAX], 1)]);
+    add(Building, Bench, id::PARQUET, 4, &[(PLANKS, 4)]);
+    add(Building, Bench, id::WOVEN_RUSHES, 2, &[(&[it::FIBRE], 4)]);
+    add(Building, Bench, id::LATTICE_GLASS, 4, &[(&[id::GLASS], 4), (&[it::COPPER_BAR], 1)]);
+    add(Home, Bench, id::WICKLIGHT, 2, &[(PLANKS, 2), (&[it::FIBRE], 2), (&[id::WICK], 2)]);
+    add(Home, Bench, id::BOOKSHELF, 1, &[(PLANKS, 4), (&[it::FIBRE], 3), (&[it::CORD], 1)]);
+
     for (i, d) in reg().defs.iter().enumerate() {
         if d.base == 0 {
             continue;

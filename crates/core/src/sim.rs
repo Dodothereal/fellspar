@@ -1,11 +1,12 @@
 //! The running world: time, weather, machines, growth and everything alive.
 
+mod population;
 mod realm;
 pub use realm::Realm;
 
 use crate::block::{self, FACE_DIR, Model, Shape, State, id, id_of, meta_of, reg, with_meta};
 use crate::chunk::*;
-use crate::creature::{Creature, Deed, FlowField, Kind, Scene, birth_seed, step_all, who_lives_here};
+use crate::creature::{Creature, Deed, FlowField, Kind, Scene, birth_seed, step_all};
 use crate::fluid;
 use crate::inventory::Inventory;
 use crate::item::{self, Stack, Use, it};
@@ -222,7 +223,9 @@ impl Sim {
         self.grow();
         self.run_machines();
         self.live();
-        if self.rules.spawns && self.tick.is_multiple_of(10) {
+        // A tick-zero save may already have residents or uncollected loot.
+        // Only give an empty world the extra arrival pass.
+        if self.rules.spawns && (self.tick.is_multiple_of(10) || (self.tick == 1 && self.creatures.is_empty())) {
             self.populate();
         }
         if self.player.endure(DT as f32) {
@@ -703,71 +706,6 @@ impl Sim {
         c.dead
     }
 
-    /// Bring in new life out of sight and let distant life go.
-    fn populate(&mut self) {
-        let me = self.player.pos;
-        let reach = 112.0;
-        self.creatures.retain(|c| !c.kind.is_living() || c.kind == Kind::Colossus || c.pos.distance_squared(me) < (reach + 24.0) * (reach + 24.0));
-        let (mut foes, mut calm) = (0, 0);
-        for c in &self.creatures {
-            if c.kind.is_living() {
-                if c.kind.traits().hostile { foes += 1 } else { calm += 1 }
-            }
-        }
-        for _ in 0..3 {
-            let (a, d) = (self.roll() as f64 * std::f64::consts::TAU, 26.0 + self.roll() as f64 * (reach - 30.0));
-            let (x, z) = ((me.x + a.cos() * d).floor() as i32, (me.z + a.sin() * d).floor() as i32);
-            if !self.world.ready(x, z) {
-                continue;
-            }
-            let top = self.world.sky_at(x, z);
-            if top < Y_MIN + 6 {
-                continue;
-            }
-            // Half the tries look underground near the player's own depth.
-            let y = if self.roll() < 0.5 { top } else { (me.y as i32 + (self.roll() * 40.0) as i32 - 20).clamp(Y_MIN + 6, top) };
-            let Some(y) = self.footing(x, y, z) else { continue };
-            let l = self.world.light_at(x, y, z);
-            let glow = (l >> 4 & 15).max(l >> 8 & 15).max(l >> 12);
-            let water = crate::mesh::fluid_in(self.world.get(x, y, z)) == Some(id::WATER);
-            let h = (self.roll() * 65536.0) as u32;
-            let kind = match self.dimension() {
-                Dimension::Surface => {
-                    let Some(k) = who_lives_here(self.world.biome_at(x, z), y, l & 15, glow, self.night(), water, h) else { continue };
-                    k
-                }
-                Dimension::Cinder if water || glow > 11 => continue,
-                Dimension::Cinder => match h % 8 {
-                    0..=2 => Kind::Cinderhound,
-                    3..=4 => Kind::Shardback,
-                    _ => Kind::Lanternmoth,
-                },
-                Dimension::Aether if water => Kind::Glimmerfin,
-                Dimension::Aether if self.night() && h.is_multiple_of(3) => Kind::Gloam,
-                Dimension::Aether if h.is_multiple_of(5) => Kind::Tuftling,
-                Dimension::Aether => Kind::Lanternmoth,
-            };
-            let hostile = kind.traits().hostile;
-            if (hostile && (foes >= self.rules.crowd / 2 || self.player.mode == Mode::Shape)) || (!hostile && calm >= self.rules.crowd / 2) {
-                continue;
-            }
-            let flock = match kind {
-                Kind::Tuftling | Kind::Glimmerfin => 4 + h % 4,
-                Kind::Cinderhound => 2 + h % 3,
-                Kind::Mossback | Kind::Stiltstrider => 1 + h % 3,
-                _ => 1,
-            };
-            for k in 0..flock {
-                let j = mix(x, k as i32, z, h);
-                let p = DVec3::new(x as f64 + 0.5 + (j & 7) as f64 * 0.4 - 1.4, y as f64, z as f64 + 0.5 + (j >> 3 & 7) as f64 * 0.4 - 1.4);
-                if !kind.traits().body.stuck(&self.world, p) {
-                    self.creatures.push(Creature::new(kind, p, birth_seed(p, self.tick + k as u64)));
-                }
-            }
-            if hostile { foes += flock as usize } else { calm += flock as usize }
-        }
-    }
-
     /// Nearest standable (or swimmable) cell at or below `y`.
     fn footing(&self, x: i32, y: i32, z: i32) -> Option<i32> {
         let r = reg();
@@ -837,26 +775,16 @@ impl Sim {
     }
 
     fn creature_at(&self, block: Option<&Hit>) -> Option<usize> {
-        let (eye, dir) = (self.player.eye(), self.player.look());
         let limit = block.map_or(4.2, |h| h.distance.min(4.2));
+        let (eye, d) = (self.player.eye(), self.player.look() * limit);
         let mut best: Option<(f64, usize)> = None;
         for (i, c) in self.creatures.iter().enumerate() {
             if c.dead || !c.kind.is_living() {
                 continue;
             }
-            let b = c.kind.traits().body;
-            let (lo, hi) = b.bounds(c.pos);
-            let (lo, hi) = (lo - 0.12, hi + 0.12);
-            let (mut near, mut far) = (0.0f64, limit);
-            for a in 0..3 {
-                let (mut t0, mut t1) = ((lo[a] - eye[a]) / dir[a], (hi[a] - eye[a]) / dir[a]);
-                if t0 > t1 {
-                    std::mem::swap(&mut t0, &mut t1);
-                }
-                near = near.max(t0);
-                far = far.min(t1);
-            }
-            if near <= far && best.is_none_or(|b| near < b.0) {
+            if let Some(near) = c.melee_entry(&self.world, eye, d)
+                && best.is_none_or(|b| near < b.0)
+            {
                 best = Some((near, i));
             }
         }
@@ -1505,6 +1433,47 @@ mod tests {
         let d = at - s.player.eye();
         s.player.yaw = d.x.atan2(-d.z) as f32;
         s.player.pitch = (d.y / d.length()).asin() as f32;
+    }
+
+    #[test]
+    fn bramblehart_aim_and_strike_follow_the_neck_and_muzzle() {
+        let mut s = sim();
+        let feet = DVec3::new(13.5, 0.0, 11.5);
+        let mut hart = Creature::new(Kind::Bramblehart, feet, 0);
+        hart.contact.floor = true;
+        s.creatures.push(hart);
+        // Broadside shots, perpendicular to a hart facing -Z. Measure
+        // forward from its feet, including points beyond its movement box.
+        let sight = |s: &mut Sim, forward: f64, height: f64| {
+            s.player.pos.z = feet.z - forward;
+            aim(s, feet + DVec3::new(0.0, height, -forward));
+            s.target_creature()
+        };
+        assert_eq!(sight(&mut s, 0.66, 1.42), Some(0)); // neck
+        assert_eq!(sight(&mut s, 1.10, 1.65), Some(0)); // nose
+        assert_eq!(sight(&mut s, 0.70, 2.20), None); // antler fork
+        assert_eq!(sight(&mut s, -0.95, 1.70), None);
+        s.creatures[0].yaw = std::f32::consts::PI;
+        assert_eq!(sight(&mut s, 1.10, 1.65), None);
+        assert_eq!(sight(&mut s, -1.10, 1.65), Some(0));
+
+        s.creatures[0].yaw = 0.0;
+        s.creatures[0].age = 3.875; // halfway down, muzzle at maximum reach
+        assert_eq!(sight(&mut s, 1.48, 0.90), Some(0));
+        assert_eq!(sight(&mut s, 1.10, 1.65), None);
+        s.creatures[0].age = 5.0;
+        s.creatures[0].vel = DVec3::NEG_Z * Kind::Bramblehart.traits().speed;
+        assert_eq!(sight(&mut s, 1.28, 1.50), Some(0)); // running suppresses grazing
+        assert_eq!(sight(&mut s, 1.19, 0.10), None);
+        s.creatures[0].vel = DVec3::ZERO;
+        assert_eq!(sight(&mut s, 0.2, 1.70), None); // above the back
+        assert_eq!(sight(&mut s, 1.10, 1.65), None);
+        assert_eq!(sight(&mut s, 1.19, 0.10), Some(0));
+        s.world.set(12, 0, 10, id::GLASS);
+        assert_eq!(s.target_creature(), None);
+        s.world.set(12, 0, 10, id::AIR);
+        s.strike(0.016, true);
+        assert!(s.creatures[0].health < Kind::Bramblehart.traits().health);
     }
 
     #[test]

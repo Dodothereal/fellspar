@@ -31,16 +31,24 @@ struct Frame {
     weather: vec4<f32>,
     // x rain, y snow, z lightning, w shadow cascades in use
     storm: vec4<f32>,
-    // Noise phase, history age, dimension, finish flags (bloom 1, sharpen 2).
+    // Noise phase, history age, dimension, flags (bloom 1, sharpen 2, reflected actors 4,
+    // hand 8, view through water 16), then the world actor count in bits 8..31.
     frame_index: vec4<u32>,
     // xy sub-pixel offset in texture coordinates, z same eye, w same view
     jitter: vec4<f32>,
     // Full-screen tint: rgb and strength
     wash: vec4<f32>,
-    // Line of sight through pixel (x, y), one block deep: r0 + rx * x + ry * y
+    // Line of sight through pixel (x, y), one block deep: r0 + rx * x + ry * y.
+    // r0.w holds the vertical distance from the eye to the fluid surface.
     r0: vec4<f32>,
     rx: vec4<f32>,
     ry: vec4<f32>,
+    // Rotation and projection of the cached landscape below the water.
+    reflection: mat4x4<f32>,
+    inv_reflection: mat4x4<f32>,
+    // Reflected eye relative to the real eye, and world-space water level.
+    mirror_eye: vec4<f32>,
+    hand_reproject: mat4x4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> F: Frame;
@@ -63,6 +71,18 @@ fn rel_of(p: vec4<f32>) -> vec3<f32> {
 fn dither(p: vec2<f32>) -> f32 {
     let q = p + 5.588238 * f32(F.frame_index.x % 64u);
     return fract(52.9829189 * fract(dot(q, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// Only the opaque pass has a second target. Keep the unblended color
+// intact while the water shader refracts it into the main scene.
+struct OpaqueOutput {
+    @location(0) scene: vec4<f32>,
+    @location(1) background: vec4<f32>,
+    @location(2) moving: f32,
+};
+
+fn opaque_output(color: vec4<f32>) -> OpaqueOutput {
+    return OpaqueOutput(color, color, 0.0);
 }
 
 // The scene format keeps five or six bits per channel. Noise of one step, which
@@ -122,43 +142,68 @@ fn sample_shadow(c: i32, uv: vec2<f32>, z: f32) -> f32 {
     return textureSampleCompareLevel(shadow_map, shadow_cmp, uv, c, z);
 }
 
+// Keep the matrix index constant at each call site. A dynamic loop can
+// force all four matrices into private storage for each shaded pixel.
+fn project_shadow(rel: vec3<f32>, n: vec3<f32>, c: i32) -> vec3<f32> {
+    let texel = F.shadow_texel[c];
+    return (F.shadow[c] * vec4<f32>(rel + n * texel * 1.6 + F.light_dir.xyz * texel * 0.6, 1.0)).xyz;
+}
+
+fn outside_map(p: vec3<f32>, limit: f32) -> bool {
+    return max(abs(p.x), abs(p.y)) >= limit || p.z <= 0.0 || p.z >= 1.0;
+}
+
 fn sun_shadow(rel: vec3<f32>, n: vec3<f32>, px: vec2<f32>) -> f32 {
     if F.light_dir.w <= 0.0 { return 0.0; }
     let count = i32(F.storm.w);
+    if count == 0 { return 1.0; }
     let noise = dither(px);
-    for (var c = 0; c < count; c++) {
-        let texel = F.shadow_texel[c];
-        let p = F.shadow[c] * vec4<f32>(rel + n * texel * 1.6 + F.light_dir.xyz * texel * 0.6, 1.0);
-        // Dither the hand-over between cascades.
-        let edge = max(abs(p.x), abs(p.y)) + noise * 0.08;
-        if edge < 0.97 && p.z > 0.0 && p.z < 1.0 {
-            let uv = p.xy * vec2<f32>(0.5, -0.5) + 0.5;
-            let dim = 1.0 / f32(textureDimensions(shadow_map).x);
-            let a = noise * 6.2831853;
-            let r = vec2<f32>(cos(a), sin(a)) * dim * 1.35;
-            let q = vec2<f32>(-r.y, r.x);
-            var s = sample_shadow(c, uv + r * 0.35, p.z);
-            s += sample_shadow(c, uv - r, p.z);
-            s += sample_shadow(c, uv + q, p.z);
-            s += sample_shadow(c, uv - q * 0.7, p.z);
-            return mix(1.0, s * 0.25, F.light_dir.w);
+    // Dither the hand-over between cascades.
+    let edge = 0.97 - noise * 0.08;
+    var p = project_shadow(rel, n, 0);
+    var c = 0;
+    if outside_map(p, edge) {
+        if count <= 1 { return 1.0; }
+        p = project_shadow(rel, n, 1);
+        c = 1;
+        if outside_map(p, edge) {
+            if count <= 2 { return 1.0; }
+            p = project_shadow(rel, n, 2);
+            c = 2;
+            if outside_map(p, edge) {
+                if count <= 3 { return 1.0; }
+                p = project_shadow(rel, n, 3);
+                c = 3;
+                if outside_map(p, edge) { return 1.0; }
+            }
         }
     }
-    return 1.0;
+    let uv = p.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let dim = 1.0 / f32(textureDimensions(shadow_map).x);
+    let a = noise * 6.2831853;
+    let r = vec2<f32>(cos(a), sin(a)) * dim * 1.35;
+    let q = vec2<f32>(-r.y, r.x);
+    var s = sample_shadow(c, uv + r * 0.35, p.z);
+    s += sample_shadow(c, uv - r, p.z);
+    s += sample_shadow(c, uv + q, p.z);
+    s += sample_shadow(c, uv - q * 0.7, p.z);
+    return mix(1.0, s * 0.25, F.light_dir.w);
 }
 
 // One tap from the widest cascades, for land where softness cannot be seen.
 fn far_shadow(rel: vec3<f32>, n: vec3<f32>) -> f32 {
     if F.light_dir.w <= 0.0 { return 0.0; }
     let count = i32(F.storm.w);
-    for (var c = min(2, count); c < count; c++) {
-        let texel = F.shadow_texel[c];
-        let p = F.shadow[c] * vec4<f32>(rel + n * texel * 1.6 + F.light_dir.xyz * texel * 0.6, 1.0);
-        if max(abs(p.x), abs(p.y)) < 0.96 && p.z > 0.0 && p.z < 1.0 {
-            return mix(1.0, sample_shadow(c, p.xy * vec2<f32>(0.5, -0.5) + 0.5, p.z), F.light_dir.w);
-        }
+    if count <= 2 { return 1.0; }
+    var p = project_shadow(rel, n, 2);
+    var c = 2;
+    if outside_map(p, 0.96) {
+        if count <= 3 { return 1.0; }
+        p = project_shadow(rel, n, 3);
+        c = 3;
+        if outside_map(p, 0.96) { return 1.0; }
     }
-    return 1.0;
+    return mix(1.0, sample_shadow(c, p.xy * vec2<f32>(0.5, -0.5) + 0.5, p.z), F.light_dir.w);
 }
 
 // Light nibbles (sun, r, g, b as 0..1) to brightness.
@@ -216,16 +261,20 @@ fn shade(s: Surface, rel: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
     return c;
 }
 
+fn water_fog(c: vec3<f32>, path: f32, drop: f32) -> vec3<f32> {
+    let deep = clamp((F.r0.w - drop * 0.5) * 0.016, 0.0, 0.92);
+    let tint = mix(vec3<f32>(0.03, 0.22, 0.26), vec3<f32>(0.005, 0.03, 0.06), deep) * (F.ambient_up.rgb * 0.7 + 0.02);
+    return mix(tint, c, exp(-path * vec3<f32>(0.19, 0.059, 0.043)));
+}
+
 fn fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     let d = length(rel);
     let dir = rel / max(d, 0.001);
     if F.weather.z > 1.5 {
         return mix(vec3<f32>(1.6, 0.36, 0.04), c, exp(-d * 1.1));
     }
-    if F.weather.z > 0.5 {
-        let deep = clamp((8.0 - world_y(rel)) * 0.012, 0.0, 0.8);
-        let tint = mix(vec3<f32>(0.03, 0.22, 0.26), vec3<f32>(0.005, 0.03, 0.06), deep) * (F.ambient_up.rgb * 0.7 + 0.02);
-        return mix(tint, c * vec3<f32>(0.55, 0.92, 0.95), exp(-d * vec3<f32>(0.085, 0.040, 0.036)));
+    if F.weather.z > 0.5 && rel.y <= F.r0.w {
+        return water_fog(c, d, rel.y);
     }
     // Haze thins with altitude.
     let y0 = f32(F.cam_block.y) + F.cam_frac.y;
@@ -244,5 +293,34 @@ fn fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     f += (1.0 - f) * select(0.28, 0.94, islands) * valley / (1.0 + valley);
     f = max(f, smoothstep(F.fog.y * 0.80, F.fog.y * 0.985, d));
     let haze = atmosphere(normalize(vec3<f32>(dir.x, max(dir.y, 0.015), dir.z)));
-    return mix(c, haze, clamp(f, 0.0, 1.0));
+    let lit = mix(c, haze, clamp(f, 0.0, 1.0));
+    if F.weather.z > 0.5 {
+        // Objects in air are sampled through the Snell window in the
+        // water pass. Absorb only along the steeper, submerged ray.
+        let rise = sqrt(1.0 - (1.0 - sq(dir.y)) * sq(3.0 / 4.0));
+        return water_fog(lit, F.r0.w / rise, F.r0.w);
+    }
+    return lit;
+}
+
+fn mirror_origin() -> vec3<f32> {
+    return vec3<f32>(0.0, 2.0 * (F.mirror_eye.w - world_y(vec3<f32>(0.0))), 0.0);
+}
+
+fn mirror_visible(rel: vec3<f32>) -> bool {
+    let height = world_y(rel) - F.mirror_eye.w;
+    return select(height, -height, F.weather.z > 0.5) >= -0.002;
+}
+
+fn reflected_fog(color: vec3<f32>, rel: vec3<f32>, eye: vec3<f32>) -> vec3<f32> {
+    let path = rel - eye;
+    if F.weather.z > 0.5 {
+        // Both legs of the ray lie in water. Integrate the average depth
+        // along the two segments, which meet at the bright surface.
+        let start = F.r0.w;
+        let end = max(0.0, start - rel.y);
+        let rise = rel.y + 2.0 * start * end / max(0.001, start + end);
+        return water_fog(color, length(path), rise);
+    }
+    return fog(color, path);
 }

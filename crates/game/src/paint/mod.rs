@@ -45,7 +45,9 @@ pub fn material(t: Tex) -> Material {
         Marble | CoalSeam | CopperSeam | IronSeam | FellsparSeam | SunmetalSeam | StarsteelSeam => 0.055,
         LanternLeaf | DuskLeaf | CinderLeaf | RimeLeaf | FenLeaf => 0.16,
         SunGrass | DuskGrass | EmberGrass | TealGrass => 0.12,
-        FellBrick | ChalkBrick | OchreBrick | DarkBrick | BasaltBrick | Rubble | MossyBrick => 0.04,
+        FellBrick | ChalkBrick | OchreBrick | DarkBrick | BasaltBrick | Rubble | MossyBrick
+        | ClayRoof | SlateShingle | RiverPaving => 0.04,
+        LimePlaster | WovenRushes => 0.025,
         _ => 0.0,
     };
     Material { scale, sway, sheer, vary }

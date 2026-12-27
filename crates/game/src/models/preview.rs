@@ -8,10 +8,23 @@ use fellspar_core::item::{FIRST_ITEM, it};
 use fellspar_core::stream::StreamConfig;
 use glam::{DVec3, Mat4, Vec2, Vec3, vec2, vec3};
 
+/// Always verify the readback. Saving review images is optional so that
+/// the GPU suite also runs in a clean checkout without a writable game home.
+pub(super) fn check_still(name: &str, w: u32, h: u32, pixels: &[u8]) {
+    let (rgba, remainder) = pixels.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    assert_eq!(rgba.len(), w as usize * h as usize);
+    assert!(rgba.iter().any(|p| p[..3] != rgba[0][..3]), "{name} is a uniform image");
+    if let Some(dir) = std::env::var_os("FELLSPAR_STILLS").or_else(|| std::env::var_os("FELLSPAR_HOME")) {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::save_png(dir.join(format!("{name}.png")).to_str().unwrap(), w, h, pixels);
+    }
+}
+
 #[test]
-#[ignore = "requires a GPU and an output directory in FELLSPAR_HOME"]
+#[ignore = "requires a GPU"]
 fn hand_stills() {
-    let dir = std::path::PathBuf::from(std::env::var_os("FELLSPAR_HOME").unwrap());
     let (w, h) = (std::env::var("HAND_WIDTH").map_or(1280, |w| w.parse().unwrap()), 720);
     let config = StreamConfig { detail: 2.0, horizon: 640.0, workers: 2 };
     let mut st = Studio::new(2026, w, h, config, Quality { shadow_size: 1024, cascades: 2, ..Default::default() });
@@ -30,6 +43,9 @@ fn hand_stills() {
         ("bow", it::BOW, 0.0, 0.0),
         ("half", it::BOW, 0.0, 0.45),
         ("draw", it::BOW, 0.0, 1.0),
+        ("release", it::BOW, 0.0, 0.0),
+        ("arrow", it::ARROW, 0.0, 0.0),
+        ("haft", it::HAFT, 0.0, 0.0),
         ("food", it::BARLEY_LOAF, 0.0, 0.0),
         ("bite", it::BARLEY_LOAF, 0.0, 0.0),
         ("shard", it::FELLSPAR, 0.0, 0.0),
@@ -46,7 +62,13 @@ fn hand_stills() {
         ("lift", it::IRON_PICK, 0.16, 0.0),
         ("mine", it::IRON_PICK, 0.40, 0.0),
         ("recover", it::IRON_PICK, 0.58, 0.0),
+        ("guard", it::FELLSPAR_BLADE, 0.16, 0.0),
+        ("cut", it::FELLSPAR_BLADE, 0.30, 0.0),
         ("slash", it::FELLSPAR_BLADE, 0.40, 0.0),
+        ("return", it::FELLSPAR_BLADE, 0.56, 0.0),
+        ("dig", it::IRON_SPADE, 0.40, 0.0),
+        ("fell", it::COPPER_AXE, 0.40, 0.0),
+        ("reap", it::STARSTEEL_SICKLE, 0.40, 0.0),
         ("place", id::SUN_SWARD, 0.39, 0.0),
         ("drink", it::TONIC, 0.0, 0.0),
         ("nock", it::BOW, 0.0, 0.20),
@@ -66,6 +88,9 @@ fn hand_stills() {
         if matches!(name, "bite" | "drink") {
             pose.consume = 0.48;
         }
+        if name == "release" {
+            pose.follow = 1.0;
+        }
         if name == "raise" {
             pose.raise = 0.80;
         }
@@ -82,7 +107,7 @@ fn hand_stills() {
             st.frame(&scene);
         }
         let px = read_pixels(&st.renderer.gpu, &st.target);
-        crate::save_png(dir.join(format!("hand-{name}.png")).to_str().unwrap(), w, h, &px);
+        check_still(&format!("hand-{name}"), w, h, &px);
     }
 }
 
@@ -99,6 +124,7 @@ fn catalogue_has_solid_grips_and_no_near_plane_cuts() {
         stage.flags = actors::HAND;
         hand(&mut stage, held, held != 0, &pose);
         assert!(!stage.list.is_empty());
+        assert_eq!(stage.grip.map(|g| g.0), Some(held), "missing motion transform");
         assert_eq!(stage.at, glam::Mat4::IDENTITY);
         for actor in &stage.list {
             assert_eq!(actor.flags & (actors::HAND | actors::CARD), actors::HAND, "{held}");
@@ -147,33 +173,39 @@ fn bounds(a: &actors::Actor, proj: Mat4) -> (Vec2, Vec2) {
 }
 
 fn stage(held: u16, p: &HandPose) -> actors::Stage {
-    let mut s = actors::Stage::default();
-    s.flags = actors::HAND;
+    let mut s = actors::Stage { flags: actors::HAND, ..Default::default() };
     hand(&mut s, held, held != 0, p);
     s
 }
 
+// Each hand begins with its palm. The sleeve follows it and the
+// equipment, if any, is emitted before the hand.
+fn palm_index(s: &actors::Stage) -> usize {
+    s.list.iter().position(|a| a.tint == actors::rgb(0xEFA27D)).expect("missing hand")
+}
+
 #[test]
-fn empty_arm_is_one_tapered_silhouette_and_equipment_replaces_it() {
-    let rest = pose(0.0, 0.0);
-    let empty = stage(0, &rest);
-    let [arm] = empty.list.as_slice() else { panic!("expected exactly one solid arm") };
+fn the_same_arm_supports_every_item_and_extends_out_of_frame() {
     let proj = projection(16.0 / 9.0, 0.0);
-    let tip = proj.project_point3(point(arm, Vec3::Y * 0.5));
-    let frame = vec2(0.5 + 0.5 * tip.x, 0.5 - 0.5 * tip.y);
-    assert!(frame.distance(vec2(0.76, 0.735)) < 0.025, "{frame:?}");
-    let base = proj.project_point3(point(arm, -Vec3::Y * 0.5));
-    assert!(base.y < -1.0 && base.x > tip.x && base.z > tip.z * 1.5);
-    for id in fellspar_core::item::catalogue() {
-        let equipped = stage(id, &rest);
-        assert!(equipped.list.iter().all(|a| a.layers != arm.layers), "arm with {id}");
+    for id in std::iter::once(0).chain(fellspar_core::item::catalogue()) {
+        let s = stage(id, &pose(0.0, 0.0));
+        let palm = palm_index(&s);
+        assert_eq!(palm == 0, id == 0, "missing load {id}");
+        let hand = proj.project_point3(point(&s.list[palm], Vec3::ZERO));
+        let arm = s.list.iter().find(|a| a.tint == actors::rgb(0x39747B)).unwrap();
+        let base = proj.project_point3(point(arm, Vec3::Z * 0.5));
+        assert!(base.y < -1.0 && base.x > hand.x && base.z > hand.z * 1.5);
+        if id == 0 {
+            let frame = vec2(0.5 + 0.5 * hand.x, 0.5 - 0.5 * hand.y);
+            assert!(frame.distance(vec2(0.76, 0.735)) < 0.035, "{frame:?}");
+        }
     }
 }
 
 #[test]
 fn grip_stays_in_frame_while_walking() {
     for aspect in [1.0, 4.0 / 3.0, 16.0 / 9.0, 21.0 / 9.0, 32.0 / 9.0] {
-        for held in [0, it::IRON_PICK, it::BOW, it::BARLEY_LOAF, id::LANTERN_LOG] {
+        for held in [0, it::IRON_PICK, it::IRON_BLADE, it::BOW, it::BARLEY_LOAF, id::LANTERN_LOG] {
             for side in [-1.0, 1.0] {
                 for step in 0..=20 {
                     let t = step as f32 / 20.0;
@@ -181,9 +213,7 @@ fn grip_stays_in_frame_while_walking() {
                     p.bob = vec2(0.02 * side, -0.022);
                     p.sway = vec2(0.07 * side, -0.07);
                     let s = stage(held, &p);
-                    // The empty prism continues offscreen. Track its far end,
-                    // or the actual handle / object when something is equipped.
-                    let grip = point(&s.list[0], if held == 0 { Vec3::Y * 0.5 } else { Vec3::ZERO });
+                    let grip = point(&s.list[palm_index(&s)], Vec3::ZERO);
                     let ndc = projection(aspect, s.hand_aim).project_point3(grip);
                     assert!(ndc.x.abs() < 0.94 && ndc.y.abs() < 0.94, "{held} {t} {aspect} {ndc}");
                 }
@@ -193,7 +223,36 @@ fn grip_stays_in_frame_while_walking() {
 }
 
 #[test]
-fn tools_keep_their_working_end_visible_and_their_handle_below_frame() {
+fn temporal_tracking_follows_the_blade_edge_and_pick_head_through_a_swing() {
+    let jitter = vec3(0.00031, -0.0015, 0.0);
+    for aspect in [0.85, 4.0 / 3.0, 16.0 / 9.0, 2.4] {
+        let proj = projection(aspect, 0.0);
+        let lens = actors::HandData { proj, to_world: Mat4::IDENTITY };
+        let mut previous = None;
+        for held in [it::FELLSPAR_BLADE, it::IRON_PICK] {
+            let mut last = stage(held, &pose(0.0, 0.0));
+            let mut view = lens;
+            assert_eq!(view.track(-jitter, &last, &mut previous), Mat4::ZERO, "item switch reused a grip");
+            for frame in 1..=16 {
+                let now = stage(held, &pose(frame as f32 * 0.05, 0.0));
+                let mut view = lens;
+                let track = view.track(jitter, &now, &mut previous);
+                for i in 0..palm_index(&now) {
+                    let tip = Vec3::splat(0.5);
+                    let current = view.proj.project_point3(point(&now.list[i], tip));
+                    let depth = current.z * 0.08 + 0.92;
+                    let projected = track.project_point3(current.with_z((depth - 0.92) * 12.5));
+                    let expected = proj.project_point3(point(&last.list[i], tip));
+                    assert!(projected.distance(expected) < 0.0001, "{held} frame {frame} part {i}");
+                }
+                last = now;
+            }
+        }
+    }
+}
+
+#[test]
+fn tools_keep_their_working_end_visible_and_their_handle_in_the_hand() {
     let proj = projection(16.0 / 9.0, 0.0);
     for held in [it::IRON_PICK, it::COPPER_AXE, it::FELLSPAR_BLADE, it::IRON_SPADE, it::STARSTEEL_SICKLE] {
         let s = stage(held, &pose(0.0, 0.0));
@@ -205,10 +264,39 @@ fn tools_keep_their_working_end_visible_and_their_handle_below_frame() {
             p.sway = vec2(-0.07, 0.07);
             let s = stage(held, &p);
             let handle = &s.list[0];
-            let base = proj.project_point3(point(handle, -Vec3::Y * 0.5));
-            let head = proj.project_point3(point(handle, Vec3::Y * 0.5));
-            assert!(base.y < -1.0 && base.x > head.x, "butt {held} {t} {base:?}");
-            assert!(head.y > -0.80 && head.x.abs() < 0.88, "socket {held} {t} {head:?}");
+            let base = point(handle, -Vec3::Y * 0.5);
+            let shaft = point(handle, Vec3::Y * 0.5) - base;
+            let grip = palm_index(&s);
+            let palm = point(&s.list[grip], Vec3::ZERO);
+            let u = (palm - base).dot(shaft) / shaft.length_squared();
+            assert!((0.15..0.85).contains(&u), "grasp {held} {t} {u}");
+            assert!(palm.distance(base + u * shaft) < 0.07, "detached handle {held} {t}");
+            let head = s.list[..grip].iter().map(|a| point(a, Vec3::ZERO))
+                .max_by(|a, b| a.dot(shaft).total_cmp(&b.dot(shaft))).unwrap();
+            let ndc = proj.project_point3(head).truncate();
+            assert!(ndc.abs().max_element() < 0.88, "head {held} {t} {ndc}");
+        }
+    }
+}
+
+#[test]
+fn the_blade_cuts_across_the_body_while_the_pick_strikes_forward() {
+    let at = |held, t| {
+        let s = stage(held, &pose(t, 0.0));
+        let handle = &s.list[0];
+        let axis = (point(handle, Vec3::Y) - point(handle, Vec3::ZERO)).normalize();
+        let palm = point(&s.list[palm_index(&s)], Vec3::ZERO);
+        palm + axis * (if held == it::IRON_PICK { 32.0 } else { 50.0 } / 64.0)
+    };
+    for tool in [it::IRON_BLADE, it::IRON_PICK] {
+        let rest = at(tool, 0.0);
+        let lift = at(tool, 0.155);
+        let strike = at(tool, 0.4);
+        assert!(lift.y > rest.y && strike.y < rest.y - 0.20);
+        if tool == it::IRON_PICK {
+            assert!(strike.z < rest.z - 0.30 && strike.x > 0.0);
+        } else {
+            assert!(strike.x < -0.15);
         }
     }
 }
@@ -223,21 +311,24 @@ fn actions_leave_the_crosshair_clear() {
         it::IRON_SPADE,
         it::STARSTEEL_SICKLE,
         it::BOW,
+        it::HAFT,
+        it::ARROW,
+        id::WICK,
         it::BARLEY_LOAF,
         it::TONIC,
         it::FELLSPAR,
         id::SUN_SWARD,
     ] {
-        for step in 0..=50 {
-            let t = step as f32 / 50.0;
+        for step in 0..=100 {
+            let t = step as f32 / 100.0;
             let mut p = match held {
                 it::BOW => pose(0.0, t),
                 it::BARLEY_LOAF | it::TONIC => HandPose { consume: t, ..pose(0.0, 0.0) },
                 _ => pose(t, 0.0),
             };
-            for side in [-1.0, 1.0] {
+            for side in [-1.0, 0.0, 1.0] {
                 p.sway = vec2(0.07 * side, 0.07);
-                p.bob = vec2(0.03 * side, 0.0);
+                p.bob = vec2(0.04 * side, 0.032);
                 let s = stage(held, &p);
                 for aspect in [1.0, 1.65, 16.0 / 9.0, 32.0 / 9.0] {
                     let proj = projection(aspect, s.hand_aim);
@@ -297,5 +388,37 @@ fn bow_keeps_the_arrow_on_the_string_and_settles_at_full_draw() {
     let moving = stage(it::BOW, &walking);
     for (a, b) in still.list.iter().zip(&moving.list) {
         assert_eq!(a.rows, b.rows);
+    }
+}
+
+#[test]
+fn the_string_clears_the_wrist_as_the_bow_is_raised() {
+    for step in 0..=100 {
+        let t = step as f32 / 100.0;
+        for pose in [
+            pose(0.0, t),
+            HandPose { sway: vec2(0.07, 0.07), bob: vec2(0.04, 0.04), ..pose(0.0, t) },
+            HandPose { follow: t, ..pose(0.0, 0.0) },
+            HandPose { sway: vec2(0.07, 0.07), bob: vec2(0.04, 0.04), follow: t, ..pose(0.0, 0.0) },
+            pose(t, 0.0),
+        ] {
+            let s = stage(it::BOW, &pose);
+            let arm = &s.list[palm_index(&s)..];
+            for string in s.list.iter().filter(|a| a.tint == actors::rgb(0xFFEAC3)) {
+                // In the local space of each box, test the whole string
+                // against all three pairs of parallel faces.
+                for part in arm {
+                    let [x, y, z] = part.rows;
+                    let local = Mat4::from_cols(x, y, z, glam::Vec4::W).transpose().inverse();
+                    let a = local.transform_point3(point(string, -Vec3::Y * 0.5));
+                    let b = local.transform_point3(point(string, Vec3::Y * 0.5));
+                    let lo = (-0.5 - a) / (b - a);
+                    let hi = (0.5 - a) / (b - a);
+                    let enter = lo.min(hi).max_element().max(0.0);
+                    let leave = lo.max(hi).min_element().min(1.0);
+                    assert!(enter > leave, "string cuts arm t={t} draw={} swing={} sway={} {:x}", pose.draw, pose.swing, pose.sway, part.tint);
+                }
+            }
+        }
     }
 }

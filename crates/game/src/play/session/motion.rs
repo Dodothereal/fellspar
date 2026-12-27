@@ -3,6 +3,34 @@
 use super::{HandPose, Player, Stack, Vec2, vec2};
 use std::f32::consts::PI;
 
+/// Z changes focal length. Moving through log magnification keeps the last
+/// part of a long zoom as smooth as the first, even on a quick reversal.
+#[derive(Default)]
+pub(super) struct Zoom {
+    travel: f32,
+}
+
+impl Zoom {
+    pub fn advance(&mut self, held: bool, dt: f32) {
+        let rate = if held { 1.0 / 0.165 } else { -1.0 / 0.13 };
+        self.travel = (self.travel + dt * rate).clamp(0.0, 1.0);
+    }
+
+    pub fn amount(&self) -> f32 {
+        self.travel * self.travel * (3.0 - 2.0 * self.travel)
+    }
+
+    /// Scale both the mouse travel and the tangent of the half angle.
+    pub fn scale(&self, magnification: f32) -> f32 {
+        if self.travel == 0.0 { 1.0 } else { magnification.powf(-self.amount()) }
+    }
+
+    pub fn fov(&self, base: f32, magnification: f32) -> f32 {
+        if self.travel == 0.0 { return base; }
+        2.0 * ((base * 0.5).tan() * self.scale(magnification)).atan()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Motion {
     steps: f32,
@@ -179,6 +207,31 @@ mod tests {
     use super::*;
     use fellspar_core::{item::it, player::Mode};
     use glam::DVec3;
+
+    #[test]
+    fn zoom_has_consistent_magnification_and_reverses_without_snapping() {
+        for hz in [30, 60, 120, 144, 240] {
+            let dt = 1.0 / hz as f32;
+            let mut z = Zoom::default();
+            z.advance(true, dt);
+            assert!(z.scale(4.0) < 1.0 && z.scale(4.0) > 0.25);
+            for _ in 0..hz / 4 { z.advance(true, dt); }
+            for fov in [50f32, 74.0, 110.0] {
+                let base = fov.to_radians();
+                for power in [1.5, 3.5, 8.0] {
+                    let ratio = (0.5 * base).tan() / (0.5 * z.fov(base, power)).tan();
+                    assert!((ratio - power).abs() < 1e-5);
+                    assert!((ratio * z.scale(power) - 1.0).abs() < 1e-5);
+                }
+            }
+            z.advance(false, 0.065);
+            assert!((z.scale(4.0) - 0.5).abs() < 1e-5);
+            z.advance(true, 0.004);
+            assert!((0.45..0.5).contains(&z.scale(4.0)));
+            for _ in 0..hz / 4 { z.advance(false, dt); }
+            assert_eq!(z.fov(1.11, 8.0), 1.11);
+        }
+    }
 
     #[test]
     fn step_phase_crosses_sprint_changes_and_wraps_without_a_pop() {

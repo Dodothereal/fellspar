@@ -48,6 +48,7 @@ pub struct Session {
     shake: f32,
     exposure: f32,
     lens: f32,
+    zoom: motion::Zoom,
     wash: [f32; 4],
     /// One line of text and the seconds it has left.
     pub note: Option<(String, f32)>,
@@ -108,6 +109,7 @@ fn find_start(g: &Generator) -> DVec3 {
 impl Session {
     fn assemble(mut sim: Sim, vault: Option<Arc<Vault>>, name: String, seed: u64, set: &Settings, landing: bool) -> Session {
         sim.landing |= landing;
+        sim.rules.crowd = set.wildlife as usize;
         let source: CheckedEditSource = match &vault {
             Some(v) => {
                 let v = v.clone();
@@ -134,6 +136,7 @@ impl Session {
             shake: 0.0,
             exposure: 1.0,
             lens: 1.0,
+            zoom: motion::Zoom::default(),
             wash: [0.0; 4],
             note: None,
             feed: Vec::new(),
@@ -173,12 +176,12 @@ impl Session {
 
     pub fn open(dir: &Path, set: &Settings) -> io::Result<Session> {
         let (guard, h, vault) = Vault::open_world(dir)?;
-        let upgraded = h.legacy();
+        let backup = h.backup_version();
         let vault = Arc::new(vault);
         let (name, seed) = (h.name.clone(), h.seed);
         let mut s = Self::assemble(Vault::restore(h), Some(vault.clone()), name, seed, set, false);
         s.world_lock = Some(Arc::new(guard));
-        if upgraded { s.say("A 0.1.0 backup is in your world folder."); }
+        if let Some(version) = backup { s.say(format!("A {version} backup is in your world folder.")); }
         s.index_land(vault);
         Ok(s)
     }
@@ -453,6 +456,8 @@ impl Session {
 
     /// Advance the world by one frame.
     pub fn update(&mut self, dt: f64, want: Intent, audio: &mut Option<Audio>, set: &Settings) {
+        self.sim.rules.crowd = set.wildlife as usize;
+        self.particles.set_density(set.particles);
         let mut footstep = false;
         let p = &mut self.sim.player;
         if !p.dead {
@@ -506,6 +511,7 @@ impl Session {
 
     /// Turn simulation events into sound, particles and messages.
     fn hear(&mut self, audio: &mut Option<Audio>) {
+        if self.sim.events.is_empty() { return; }
         let eye = self.sim.player.eye();
         let right = {
             let y = self.sim.player.yaw as f64;
@@ -525,7 +531,8 @@ impl Session {
             }
         };
         let mid = |p: (i32, i32, i32)| DVec3::new(p.0 as f64 + 0.5, p.1 as f64 + 0.5, p.2 as f64 + 0.5);
-        for e in std::mem::take(&mut self.sim.events) {
+        let mut events = std::mem::take(&mut self.sim.events);
+        for e in events.drain(..) {
             match e {
                 Event::Broke { at, state } => {
                     play(Cue::Break(reg().def(state).sound), Some(mid(at)), 1.0, 1.0);
@@ -538,9 +545,6 @@ impl Session {
                 Event::Dug { at, face, state } => {
                     play(Cue::Dig(reg().def(state).sound), Some(mid(at)), 1.0, 1.0);
                     self.particles.chips([at.0, at.1, at.2], face, state, 4);
-                    if self.hands.swing.is_none_or(|s| s > 0.75) {
-                        self.hands.swing = Some(0.0);
-                    }
                 }
                 Event::Step { .. } => {}
                 Event::Landed { drop } => {
@@ -649,6 +653,8 @@ impl Session {
                 Event::Say(s) => self.note = Some((s.into(), 4.5)),
             }
         }
+        // Effects like death can enqueue fresh events for the next tick.
+        if self.sim.events.is_empty() { self.sim.events = events; }
     }
 
     /// Smooth values that only matter to the eye and ear.
@@ -745,6 +751,28 @@ impl Session {
         self.motion.turn(radians);
     }
 
+    /// Fast picks can break a succession of blocks before any of them
+    /// emits the first chip sound. Continue the stroke while the tool
+    /// is working, including instant harvests. A held miss stays still.
+    pub fn strike(&mut self, dt: f32, fresh: bool) {
+        let start = self.sim.events.len();
+        self.sim.strike(dt, fresh);
+        if !fresh && self.sim.player.mode == Mode::Wander && self.hands.swing.is_none_or(|s| s >= 0.8)
+            && (self.sim.mining.is_some() || self.sim.events[start..].iter().any(|e| matches!(e, Event::Broke { .. })))
+        {
+            self.hands.swing = Some(0.0);
+        }
+    }
+
+    pub fn zoom(&mut self, held: bool, dt: f32, power: f32) -> f32 {
+        self.zoom.advance(held, dt);
+        self.zoom.scale(power)
+    }
+
+    pub fn release_zoom(&mut self) {
+        self.zoom = motion::Zoom::default();
+    }
+
     pub fn camera(&self, clock: f32, set: &Settings) -> Scene {
         let p = &self.sim.player;
         let k = (self.move_left / MOVE_DT).clamp(0.0, 1.0);
@@ -752,7 +780,7 @@ impl Session {
         let mut roll = 0.0;
         let (mut yaw, mut pitch) = (p.yaw, p.pitch);
         if set.bob && !p.flying {
-            let shift = self.motion.eye(k as f32);
+            let shift = self.motion.eye(k as f32) * self.zoom.scale(set.magnification);
             let right = DVec3::new((p.yaw as f64).cos(), 0.0, (p.yaw as f64).sin());
             eye += right * shift.x as f64 + DVec3::Y * shift.y as f64;
             roll += shift.x * 0.076;
@@ -786,7 +814,7 @@ impl Session {
             yaw,
             pitch,
             roll,
-            fov_y: (set.fov * self.lens).to_radians(),
+            fov_y: self.zoom.fov((set.fov * self.lens).to_radians(), set.magnification),
             clock,
             days: self.sim.days,
             wind: w.wind,
@@ -794,50 +822,58 @@ impl Session {
             rain: if cold { 0.0 } else { wet },
             snow: if cold { wet } else { 0.0 },
             flash: self.flash * self.flash,
-            submerged: match p.eyes_in {
-                Some(id::WATER) => 1,
-                Some(id::EMBERFLOW) => 2,
-                _ => 0,
-            },
             exposure: self.exposure * set.brightness,
+            night_fill: set.night_fill,
             horizon: set.horizon as f32,
             wash,
-        }
+            ..Default::default()
+        }.in_world(&self.sim.world)
     }
 
     /// Everything that is not terrain.
-    pub fn populate(&self, stage: &mut Stage, scene: &Scene, show_hand: bool) {
+    pub fn populate(&self, stage: &mut Stage, scene: &Scene, aspect: f32, show_hand: bool, settings: &Settings) {
         stage.clear();
+        stage.lens_scale2 = ((scene.fov_y * 0.5).tan() / 37.0_f32.to_radians().tan()).min(1.0).powi(2);
         let w = &self.sim.world;
         let eye = scene.eye;
-        let look = scene.forward();
+        let frustum = scene.frustum(aspect);
+        let mirror = (settings.reflections == 2 && scene.submerged != 2).then(|| scene.water_frustum(aspect));
         let alpha = (self.tick_left / DT).clamp(0.0, 1.0);
         let cam = Quat::from_rotation_y(-scene.yaw) * Quat::from_rotation_x(scene.pitch);
 
         for c in &self.sim.creatures {
             let pos = c.last.lerp(c.pos, alpha);
             let rel = (pos - eye).as_vec3();
-            let size = c.kind.traits().body.height as f32 + 1.0;
-            let far = rel.length();
-            // Behind the camera or too small to matter
-            if far > 150.0 || (far > size * 2.0 && rel.dot(look) < -size) || (!c.kind.is_living() && far > 70.0) {
+            let far2 = rel.length_squared();
+            if far2 > 150.0 * 150.0 || (!c.kind.is_living() && far2 > 70.0 * 70.0) {
                 continue;
             }
-            let at = (pos + DVec3::Y * c.kind.traits().body.height * 0.6).floor().as_ivec3();
+            // Keep nearby shadow casters, including just behind the eye.
+            // At a distance skip all the joints outside the view. Allow
+            // for the widest wingbeat, antlers, tails and projectile trails.
+            let height = c.kind.traits().body.height;
+            let centre = rel + Vec3::Y * height as f32 * 0.5;
+            let half = 2.4 + height as f32 * 0.5;
+            if far2 > 18.0 * 18.0 && !frustum.touches(centre, half)
+                && !mirror.is_some_and(|f| f.can_reflect(centre, half, scene.submerged == 1)) {
+                continue;
+            }
+            let at = (pos + DVec3::Y * height * 0.6).floor().as_ivec3();
             stage.light = light(w.light_at(at.x, at.y, at.z));
-            self.draw_creature(stage, c, rel, alpha as f32);
+            self.draw_creature(stage, c, rel, alpha as f32, settings.shadows > 0);
         }
+        stage.world_end = stage.list.len() as u32;
         stage.flags = 0;
         stage.at = Mat4::IDENTITY;
         self.particles.draw(stage, w, eye, cam);
         self.particles.weather(stage, w, eye, scene.clock, [scene.rain, scene.snow], cam);
         if show_hand {
             self.draw_target(stage, eye);
-            self.draw_hand(stage, scene);
+            self.draw_hand(stage, scene, settings.hand_motion);
         }
     }
 
-    fn draw_creature(&self, s: &mut Stage, c: &Creature, rel: Vec3, alpha: f32) {
+    fn draw_creature(&self, s: &mut Stage, c: &Creature, rel: Vec3, alpha: f32, shadows: bool) {
         let turn = |a: f32, b: f32| a + ((b - a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI) * alpha;
         let yaw = turn(c.last_yaw, c.yaw);
         match c.kind {
@@ -861,7 +897,9 @@ impl Session {
                     s.flags = ((c.hurt / 0.45).min(1.0) * 255.0) as u32 * 0x1_0000;
                 }
                 s.at = m;
+                let first = s.list.len();
                 models::draw(s, c.kind, &Pose::of(c, alpha));
+                if shadows { s.ground_shade(c.kind, rel, yaw, first); }
                 s.flags = 0;
             }
         }
@@ -874,12 +912,12 @@ impl Session {
         let state = self.sim.world.get(b[0], b[1], b[2]);
         let rel = (DVec3::new(b[0] as f64, b[1] as f64, b[2] as f64) - eye).as_vec3();
         let joins = fellspar_core::physics::joins(&self.sim.world, b[0], b[1], b[2], state);
-        let mut boxes: Vec<(Vec3, Vec3)> = block::cuboids(state, joins).as_slice().iter().map(|c| (Vec3::from_array(c.min.map(|v| v as f32 / 8.0)), Vec3::from_array(c.max.map(|v| v as f32 / 8.0)))).collect();
-        if boxes.is_empty() {
-            boxes.push((vec3(0.15, 0.0, 0.15), vec3(0.85, 0.85, 0.85)));
-        }
-        let lo = boxes.iter().fold(Vec3::ONE, |a, b| a.min(b.0));
-        let hi = boxes.iter().fold(Vec3::ZERO, |a, b| a.max(b.1));
+        let shape = block::cuboids(state, joins);
+        let boxes = || shape.as_slice().iter().map(|c| {
+            let point = |p: [i8; 3]| Vec3::from_array(p.map(|v| v as f32 / 8.0));
+            (point(c.min), point(c.max))
+        }).chain(shape.as_slice().is_empty().then_some((vec3(0.15, 0.0, 0.15), vec3(0.85, 0.85, 0.85))));
+        let (lo, hi) = boxes().fold((Vec3::ONE, Vec3::ZERO), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
         s.at = Mat4::from_translation(rel);
         let plain = skin_layer(Skin::Plain);
         let far = (rel + (lo + hi) * 0.5).length();
@@ -900,14 +938,14 @@ impl Session {
             let w = &self.sim.world;
             let d = block::FACE_DIR[h.face];
             s.light = light(w.light_at(b[0] + d[0], b[1] + d[1], b[2] + d[2]));
-            for (l, h) in boxes {
+            for (l, h) in boxes() {
                 s.push((l + h) * 0.5, (h - l) + 0.006, all_faces(Tex::Crack0 as u32 + stage), !0, Vec4::new(0.0, 0.0, 1.0, 1.0), WHOLE);
             }
         }
         s.at = Mat4::IDENTITY;
     }
 
-    fn draw_hand(&self, s: &mut Stage, scene: &Scene) {
+    fn draw_hand(&self, s: &mut Stage, scene: &Scene, hand_motion: f32) {
         let p = &self.sim.player;
         if p.dead {
             return;
@@ -921,7 +959,12 @@ impl Session {
         s.flags = crate::render::actors::HAND;
         s.at = Mat4::IDENTITY;
         let k = (self.move_left / MOVE_DT).clamp(0.0, 1.0) as f32;
-        let pose = self.hands.pose(&self.motion, k, self.sim.draw);
+        let mut pose = self.hands.pose(&self.motion, k, self.sim.draw);
+        // Keep the bow in sight through the shot and its follow-through.
+        let aim = if self.hands.held.id == it::BOW { pose.draw.max(pose.follow) } else { 0.0 };
+        pose.raise *= 1.0 - self.zoom.amount() * (1.0 - (aim * 3.0).min(1.0));
+        pose.sway *= hand_motion;
+        pose.bob *= hand_motion;
         models::hand(s, self.hands.held.id, !self.hands.held.is_empty(), &pose);
         s.flags = 0;
     }

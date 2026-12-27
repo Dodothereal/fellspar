@@ -7,6 +7,27 @@ use crate::world::{Loaded, World};
 use crate::worldgen::{column::generate, far, ruins};
 use std::sync::Arc;
 
+#[test]
+fn bounded_sky_and_shade_scans_match_full_columns() {
+    // Alternate dimensions on the same thread, including bridges, the mine,
+    // overhanging leaves and the open space below a satellite.
+    for (cx, cz) in [(0, -2), (1, 0), (-1, -3), (3, 0), (1, -2), (26, -19)] {
+        for d in Dimension::ALL {
+            let c = generate(&Generator::in_dimension(2026, d), ColPos::new(cx, cz));
+            for i in 0..CS2 {
+                let (x, z) = (i % CS, i / CS);
+                let sky = c.scan_sky(x, z);
+                assert_eq!(c.sky[i], sky);
+                if d == Dimension::Aether {
+                    let roof = (0..sky as i32).find(|&y| reg().absorb[id_of(c.get(x, y, z)) as usize] != 0);
+                    let expected = roof.map_or([0, 0], |y| [Y_MIN as i16, y as i16]);
+                    assert_eq!(c.shade.as_ref().map_or([0, 0], |s| s[i]), expected);
+                }
+            }
+        }
+    }
+}
+
 fn load(w: &mut World, x: i32, z: i32) {
     let pos = ColPos::of_block(x, z);
     w.columns.entry(pos).or_insert_with(|| Loaded {

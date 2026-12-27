@@ -15,6 +15,13 @@ fn run(s: &mut Streamer, w: &mut World, x: f64, z: f64) {
 
 /// Every drawn node covers its own ground exactly once.
 fn check_cover(s: &Streamer) {
+    // The incremental walk must match a fresh traversal in draw order.
+    let mut full = Vec::new();
+    let mut gaps = Vec::new();
+    for &root in &s.roots {
+        s.cover(root, &mut full, &mut gaps);
+    }
+    assert_eq!(s.drawn, full);
     let seen: FxHashSet<_> = s.drawn.iter().copied().collect();
     assert_eq!(seen.len(), s.drawn.len());
     assert_eq!(s.stand_ins, s.ready.difference(&s.wanted).copied().collect());
@@ -28,6 +35,135 @@ fn check_cover(s: &Streamer) {
     }
     let q = s.shared.queue.lock().unwrap();
     assert_eq!(s.in_flight, q.pending.len() + q.running.iter().flatten().count() + q.done.len());
+}
+
+#[test]
+fn aprons_match_exact_neighbourhoods_across_grid_and_horizon_boundaries() {
+    let mut w = World::new(8);
+    let mut s = Streamer::new(StreamConfig { workers: 0, ..Default::default() }, w.generator.clone(), Arc::new(|_| 0));
+    for (detail, horizon) in [(0.5, 32.), (1., 160.), (3.25, 100.), (9., 8192.), (20., 512.), (20., 32768.), (0., 160.)] {
+        for (x, z) in [(0., 0.), (-32., 16.), (63.999, -64.001), (-7560.2, 2007.8)] {
+            s.configure(detail, horizon);
+            s.update(&mut w, x, z);
+            for (apron, pad) in [(&s.want_lit, 1), (&s.want_blocks, 2)] {
+                let mut expected = FxHashSet::default();
+                for n in s.wanted.iter().filter(|n| n.level == 0) {
+                    for dz in -pad..=pad {
+                        for dx in -pad..=pad {
+                            expected.insert(ColPos::new(n.x + dx, n.z + dz));
+                        }
+                    }
+                }
+                assert_eq!(apron.iter().collect::<FxHashSet<_>>(), expected);
+                assert!(expected.iter().all(|p| apron.contains(p)));
+            }
+            assert_eq!(s.stage.len(), s.want_blocks.iter().count());
+            check_cover(&s);
+        }
+    }
+}
+
+fn far_result(n: Node, count: usize) -> Done {
+    let quads = vec![crate::mesh::Quad { a: 0, b: 0, light: [0; 2] }; count];
+    Done::Far(n, vec![(0, SectionMesh { quads, ..Default::default() })], 0)
+}
+
+#[test]
+fn upload_bursts_leave_meshes_in_order_without_delaying_reads_or_cancellation() {
+    let node = |x| Node { level: 1, x, z: 0 };
+    let far = |x, count| far_result(node(x), count);
+    let wanted = |n: Node| n.x < 4;
+    let p = ColPos::new(0, 0);
+    let done = vec![far(0, 40_000), far(1, 30_000), far(2, 500), far(9, 100), Done::ReadFailed(p, "read failed".into()), far(3, 200_000)];
+    let mut q = Queue { quads: done.iter().map(Done::quads).sum(), done, ..Default::default() };
+    assert!(q.full());
+    let batch = q.take_frame(1.0, wanted);
+    assert!(matches!(batch.as_slice(), [Done::Far(a, ..), Done::Far(gone, ..), Done::ReadFailed(..)] if *a == node(0) && *gone == node(9)));
+    assert_eq!(q.quads, 230_500);
+    assert!(!q.full());
+    let batch = q.take_frame(1.0, wanted);
+    assert!(matches!(batch.as_slice(), [Done::Far(a, ..), Done::Far(b, ..)] if *a == node(1) && *b == node(2)));
+    assert_eq!(q.quads, 200_000);
+    assert_eq!(q.take_frame(1.0, wanted).len(), 1, "an oversized mesh must still advance");
+    assert_eq!(q.quads, 0);
+    assert!(q.done.is_empty());
+}
+
+#[test]
+fn edits_and_replans_invalidate_deferred_results_before_upload() {
+    let mut w = World::new(8);
+    let cfg = StreamConfig { detail: 0., horizon: 32_768., workers: 0 };
+    let mut s = Streamer::new(cfg, w.generator.clone(), Arc::new(|_| 0));
+    let node = |x| Node { level: MAX_LEVEL as u8, x, z: 0 };
+    let change = |s: &mut Streamer, x, height| {
+        s.show_changes(ColPos::new(x << MAX_LEVEL, 0), Skyline { top: [height; CS2], block: [1; CS2] });
+    };
+    // Complete a far-only view, then finish four refreshes together.
+    s.update(&mut w, 0., 0.);
+    {
+        let mut q = s.shared.queue.lock().unwrap();
+        q.pending.clear();
+        q.done.extend(s.wanted.iter().map(|&n| Done::Far(n, Vec::new(), 0)));
+    }
+    s.update(&mut w, 0., 0.);
+    assert!(s.settled());
+    for x in [0, 1, 2, 8] { change(&mut s, x, 100); }
+    {
+        let mut q = s.shared.queue.lock().unwrap();
+        assert_eq!(q.pending.len(), 4);
+        q.pending.clear();
+        q.done.extend([0, 1, 2, 8].map(|x| far_result(node(x), 40_000)));
+        q.quads = q.done.iter().map(Done::quads).sum();
+    }
+    s.events.clear();
+    s.update(&mut w, 0., 0.);
+    assert!(matches!(s.events.as_slice(), [SceneEvent::Put(n, _)] if *n == node(0)));
+    assert_eq!(s.in_flight, 3);
+    check_cover(&s);
+    // The second edit invalidates tile 2. A small move loses tile 8.
+    change(&mut s, 2, 200);
+    s.events.clear();
+    s.update(&mut w, -16., 0.);
+    check_cover(&s);
+    let puts: Vec<_> = s.events.iter().filter_map(|e| if let SceneEvent::Put(n, _) = e { Some(*n) } else { None }).collect();
+    assert_eq!(puts, [node(1)]);
+    assert!(!s.ready.contains(&node(8)));
+    let q = s.shared.queue.lock().unwrap();
+    assert_eq!(q.quads, 0);
+    assert!(q.done.is_empty());
+    assert_eq!(q.pending.iter().filter(|e| e.job.request() == Request::Mesh(node(2))).count(), 1);
+}
+
+#[test]
+fn partial_replacements_keep_the_draw_list_stable_until_the_branch_can_switch() {
+    let w = World::new(8);
+    let mut s = Streamer::new(StreamConfig { workers: 0, ..Default::default() }, w.generator.clone(), Arc::new(|_| 0));
+    let parent = Node { level: 2, x: -1, z: 1 };
+    let children = parent.children();
+    let finer = children[1].children();
+    let stable = Node { x: 0, ..parent };
+    s.roots.extend([parent, stable]);
+    s.interior.extend([parent, children[1]]);
+    s.wanted.extend([children[0], children[2], children[3], stable]);
+    s.wanted.extend(finer);
+    s.ready.extend([parent, stable]);
+    s.stand_ins.insert(parent);
+    s.choose_drawn(true);
+    let version = s.drawn_version;
+    for &n in &[children[3], finer[0], finer[1], children[0], finer[2], children[2]] {
+        s.ready.insert(n);
+        s.choose_drawn(false);
+        assert_eq!(s.drawn, [parent, stable]);
+        assert_eq!(s.drawn_version, version);
+        check_cover(&s);
+    }
+    s.ready.insert(finer[3]);
+    s.choose_drawn(false);
+    assert_eq!(s.drawn_version, version + 1);
+    assert_eq!(s.ready, s.wanted);
+    assert!(s.gaps.is_empty());
+    assert!(matches!(s.events.as_slice(), [SceneEvent::Drop(n)] if *n == parent));
+    check_cover(&s);
 }
 
 /// Rasterize the small test horizon into full-detail column coordinates.
@@ -70,7 +206,7 @@ fn teleport_cancels_running_generation_even_when_returning_to_the_same_column() 
     run(&mut s, &mut w, 0.0, 0.0);
     check_cover(&s);
     assert_eq!(w.columns[&blocked].edited, 0);
-    assert_eq!(w.columns.len(), s.want_blocks.len());
+    assert_eq!(w.columns.len(), s.want_blocks.iter().count());
     assert_eq!(s.progress(), 1.0);
 }
 
@@ -95,8 +231,8 @@ fn paused_stream_bounds_results_and_discards_them_on_teleport() {
     s.configure(1.0, 160.0);
     run(&mut s, &mut w, -100_000.0, -20_000.0);
     check_cover(&s);
-    assert_eq!(s.stage.len(), s.want_blocks.len());
-    assert_eq!(w.columns.len(), s.want_blocks.len());
+    assert_eq!(s.stage.len(), s.want_blocks.iter().count());
+    assert_eq!(w.columns.len(), s.want_blocks.iter().count());
     assert!(w.columns.keys().all(|p| s.want_blocks.contains(p)));
     assert!(s.unloaded.is_empty());
     let shared = Arc::downgrade(&s.shared);

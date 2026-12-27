@@ -61,4 +61,7 @@ textures! {
     LogicTop, LogicTopOn, LogicSide, PusherSide, PusherFace, PusherBack, ChimeSide, EchoTop, EchoTopOn,
     // Damage overlay stages
     Crack0, Crack1, Crack2, Crack3, Crack4, Crack5, Crack6, Crack7,
+    // House walls, roofing, paving and fittings
+    LimePlaster, TimberFrame, Joinery, BoundBeam, BeamAcross, BeamEnd, ClayRoof, SlateShingle,
+    RiverPaving, SunbellMosaic, Parquet, WovenRushes, LatticeGlass, Wicklight, Bookshelf,
 }

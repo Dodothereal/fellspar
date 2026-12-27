@@ -4,6 +4,8 @@
 use super::brush::{Art, Px, hex};
 use fellspar_core::tex::Tex;
 
+mod finishes;
+mod joinery;
 mod materials;
 mod resonance;
 mod stone;
@@ -20,6 +22,22 @@ pub fn paint(t: Tex) -> Option<Art> {
         BasaltPillar => stone::pillar(),
         BasaltPillarEnd => stone::capital(),
         MarbleTile | MarblePolished => stone::marble(t == MarbleTile),
+
+        LimePlaster => detail(finishes::plaster),
+        ClayRoof => detail(finishes::pantiles),
+        SlateShingle => detail(finishes::slate),
+        RiverPaving => detail(finishes::paving),
+        SunbellMosaic => detail(finishes::mosaic),
+        LatticeGlass => detail(finishes::glass),
+        TimberFrame => detail(joinery::frame),
+        Joinery => detail(joinery::panel),
+        BoundBeam => detail(joinery::beam),
+        BeamAcross => detail(|x, y| joinery::beam(y, x)),
+        BeamEnd => detail(joinery::end_grain),
+        Parquet => detail(joinery::parquet),
+        WovenRushes => detail(joinery::rushes),
+        Wicklight => detail(joinery::wicklight),
+        Bookshelf => detail(joinery::books),
 
         LanternPlank | DuskPlank | CinderPlank | RimePlank | FenPlank => materials::planks(t),
         Glass => materials::glass(0xB6E9F0, 0x5790AA, 0.10),
@@ -160,10 +178,30 @@ mod tests {
             let a = paint(t).unwrap().alpha;
             assert!(a.contains(&0.0) && a.contains(&1.0), "{t:?}");
         }
-        for t in [Glass, GlassAmber, GlassTeal, GlassRose] {
+        for t in [Glass, GlassAmber, GlassTeal, GlassRose, LatticeGlass] {
             let a = paint(t).unwrap().alpha;
             assert!(a.iter().all(|&v| v > 0.0 && v < 1.0), "{t:?}");
         }
+    }
+
+    #[test]
+    fn house_finishes_have_distinct_layers_and_materials() {
+        // Quads and actors both store texture layers in ten bits.
+        assert!(super::super::layer_count() <= 1024);
+        let mut images = std::collections::HashSet::new();
+        for &t in &Tex::ALL[LimePlaster as usize..=Bookshelf as usize] {
+            let a = paint(t).unwrap();
+            assert!(images.insert(a.bake().0), "duplicate {t:?}");
+            if t != LatticeGlass {
+                assert!(a.alpha.iter().all(|&v| v == 1.0), "hole in {t:?}");
+            }
+            assert_eq!(a.glow.iter().any(|&v| v > 0.0), t == Wicklight, "{t:?}");
+        }
+        let light = paint(Wicklight).unwrap();
+        assert!(light.glow[SIZE / 2 * SIZE + SIZE / 2] > 0.9);
+        assert!(light.glow[..SIZE].iter().all(|&v| v == 0.0));
+        let glass = paint(LatticeGlass).unwrap();
+        assert!(glass.alpha.iter().any(|&v| v < 0.3) && glass.alpha.iter().any(|&v| v > 0.9));
     }
 
     #[test]
@@ -202,7 +240,9 @@ mod tests {
 
     #[test]
     fn building_faces_have_interior_relief_and_keep_contrast_at_eight_pixels() {
-        for t in [LanternPlank, DuskPlank, FellBrick, ChalkBrick, BasaltBrick, BasaltPillar, BasaltPillarEnd, CopperPatina, IronPlate] {
+        let existing = [LanternPlank, DuskPlank, FellBrick, ChalkBrick, BasaltBrick, BasaltPillar, BasaltPillarEnd, CopperPatina, IronPlate];
+        let houses = &Tex::ALL[LimePlaster as usize..=Bookshelf as usize];
+        for &t in existing.iter().chain(houses) {
             let a = paint(t).unwrap();
             let layer = bake(&a);
             // Exclude the perimeter. A flat face with a raised frame still

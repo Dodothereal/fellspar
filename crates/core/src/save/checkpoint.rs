@@ -41,10 +41,14 @@ impl WorldLock {
 }
 
 pub(super) fn regular(path: &Path) -> io::Result<bool> {
+    Ok(regular_file(path)?.is_some())
+}
+
+pub(super) fn regular_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => Ok(true),
+        Ok(m) if m.is_file() => Ok(Some(m)),
         Ok(_) => Err(bad(&format!("expected a regular file at {}", path.display()))),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -85,16 +89,32 @@ pub(super) fn land_directory(root: &Path, dimension: Dimension, create: bool) ->
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
-    checkpoint: u64,
+    checkpoint: Generation,
     dimension: Dimension,
+    #[serde(default)]
+    dictionary: bool,
+    #[serde(default)]
+    new_dictionary: bool,
     // Coordinates and whether there was a previous file. No paths from disk.
     regions: Vec<((i32, i32), bool)>,
 }
 
-const JOURNAL: &str = ".checkpoint.json";
+impl Journal {
+    // Install the expanded dictionary before any region can use its IDs.
+    // Both replacement and creation roll back just like a region.
+    fn files(&self, dir: &Path) -> impl Iterator<Item = (PathBuf, bool)> {
+        let table = self.dictionary.then(|| (dir.join("blocks.json"), !self.new_dictionary));
+        let land = dir.join("land");
+        table.into_iter().chain(self.regions.iter().map(move |&((x, z), existed)| {
+            (land.join(format!("{x}_{z}.fsr")), existed)
+        }))
+    }
+}
+
+pub(super) const JOURNAL: &str = ".checkpoint.json";
 
 fn staged(path: &Path, data: &[u8]) -> io::Result<()> {
-    let mut f = create_part(&path.with_extension("part"))?;
+    let mut f = create_part(path)?;
     f.write_all(data)?;
     f.sync_data()
 }
@@ -107,9 +127,8 @@ pub(super) fn recover(root: &Path) -> io::Result<()> {
     let pending: Journal = serde_json::from_slice(&fs::read(&journal)?)?;
     let head = root.join("world.json");
     let committed = regular(&head)? && Vault::header(root)?.checkpoint == pending.checkpoint;
-    let land = land_directory(root, pending.dimension, false)?;
-    for &((x, z), existed) in &pending.regions {
-        let path = land.join(format!("{x}_{z}.fsr"));
+    land_directory(root, pending.dimension, false)?;
+    for (path, existed) in pending.files(&directory(root, pending.dimension)) {
         let backup = path.with_extension("previous");
         let has_previous = regular(&backup)?;
         if committed {
@@ -130,23 +149,37 @@ pub(super) fn recover(root: &Path) -> io::Result<()> {
 /// All compression, validation and large writes finish before publication.
 /// The journal stays in place until either the new header is authoritative
 /// or all the old region files have been restored, even on a second failure.
-pub(super) fn publish(v: &Vault, header: &Header, regions: Vec<((i32, i32), bool)>) -> io::Result<()> {
+pub(super) fn publish(
+    v: &Vault,
+    header: &Header,
+    regions: Vec<((i32, i32), bool)>,
+    upgrade: Option<&DictionaryUpgrade>,
+) -> io::Result<()> {
     let head = v.root.join("world.json");
     let part = head.with_extension("part");
-    regular(&head)?;
     staged(&head, &serde_json::to_vec(header)?)?;
-    if regions.is_empty() { return fs::rename(part, head); }
+    if regions.is_empty() && upgrade.is_none() { return fs::rename(part, head); }
+    if let Some(upgrade) = upgrade {
+        let path = v.dir.join("blocks.json");
+        let original = regular(&path)?.then(|| fs::read(&path)).transpose()?;
+        if original != upgrade.original {
+            return Err(bad("blocks.json changed since load"));
+        }
+        staged(&path, &upgrade.expanded)?;
+    }
 
     let journal = v.root.join(JOURNAL);
-    let pending = Journal { checkpoint: header.checkpoint, dimension: v.dimension, regions };
-    for &(r, _) in &pending.regions {
-        if regular(&v.path(r).with_extension("previous"))? { return Err(bad("unexpected backup region")); }
+    let pending = Journal {
+        checkpoint: header.checkpoint, dimension: v.dimension, dictionary: upgrade.is_some(),
+        new_dictionary: upgrade.is_some_and(|u| u.original.is_none()), regions,
+    };
+    for (path, _) in pending.files(&v.dir) {
+        if regular(&path.with_extension("previous"))? { return Err(bad("unexpected previous save file")); }
     }
     staged(&journal, &serde_json::to_vec(&pending)?)?;
     fs::rename(journal.with_extension("part"), &journal)?;
     let publish = || -> io::Result<()> {
-        for &(r, existed) in &pending.regions {
-            let path = v.path(r);
+        for (path, existed) in pending.files(&v.dir) {
             if existed { fs::rename(&path, path.with_extension("previous"))?; }
             fs::rename(path.with_extension("part"), path)?;
         }
@@ -158,8 +191,8 @@ pub(super) fn publish(v: &Vault, header: &Header, regions: Vec<((i32, i32), bool
     }
     // A cleanup error cannot undo a successful header rename. The next
     // save or open will finish housekeeping before reusing the backup names.
-    for &(k, existed) in &pending.regions {
-        if existed && fs::remove_file(v.path(k).with_extension("previous")).is_err() { return Ok(()); }
+    for (path, existed) in pending.files(&v.dir) {
+        if existed && fs::remove_file(path.with_extension("previous")).is_err() { return Ok(()); }
     }
     let _ = fs::remove_file(journal);
     Ok(())
@@ -173,9 +206,9 @@ mod tests {
 
     #[test]
     fn opening_after_an_interruption_recovers_exactly_one_complete_generation() {
-        // Simulate process death at each rename boundary, covering both
-        // replacement of an existing region and creation of a new one.
-        for stage in 0..=4 {
+        // Simulate process death at each rename boundary for a dictionary,
+        // an existing region and a new region.
+        for stage in 0..=6 {
             let root = std::env::temp_dir().join(format!("fellspar-checkpoint-{stage}-{}", std::process::id()));
             fs::create_dir(&root).unwrap();
             let guard = WorldLock::acquire(&root).unwrap();
@@ -185,21 +218,33 @@ mod tests {
             v.save("Before", 5, &mut s).unwrap();
             let first = v.path((-1, 0));
             let second = v.path((2, 0));
+            let table = v.dir.join("blocks.json");
+            let expanded = fs::read(&table).unwrap();
+            let old = br#"["air","fellstone"]"#;
+            fs::write(&table, old).unwrap();
+            staged(&table, &expanded).unwrap();
             fs::write(&first, b"old land").unwrap();
             let header = v.snapshot("After", 5, &s).unwrap().header;
-            let tx = Journal { checkpoint: header.checkpoint, dimension: v.dimension, regions: vec![((-1, 0), true), ((2, 0), false)] };
+            let tx = Journal {
+                checkpoint: header.checkpoint, dimension: v.dimension, dictionary: true, new_dictionary: false,
+                regions: vec![((-1, 0), true), ((2, 0), false)],
+            };
             staged(&root.join("world.json"), &serde_json::to_vec(&header).unwrap()).unwrap();
             fs::write(root.join(JOURNAL), serde_json::to_vec(&tx).unwrap()).unwrap();
-            if stage >= 1 { fs::rename(&first, first.with_extension("previous")).unwrap(); }
-            if stage >= 2 { fs::write(&first, b"new land").unwrap(); }
-            if stage >= 3 { fs::write(&second, b"another region").unwrap(); }
-            if stage >= 4 { fs::rename(root.join("world.part"), root.join("world.json")).unwrap(); }
+            if stage >= 1 { fs::rename(&table, table.with_extension("previous")).unwrap(); }
+            if stage >= 2 { fs::rename(table.with_extension("part"), &table).unwrap(); }
+            if stage >= 3 { fs::rename(&first, first.with_extension("previous")).unwrap(); }
+            if stage >= 4 { fs::write(&first, b"new land").unwrap(); }
+            if stage >= 5 { fs::write(&second, b"another region").unwrap(); }
+            if stage >= 6 { fs::rename(root.join("world.part"), root.join("world.json")).unwrap(); }
             drop(guard);
 
             let guard = WorldLock::acquire(&root).unwrap();
             recover(&root).unwrap();
-            let committed = stage == 4;
+            let committed = stage == 6;
             assert_eq!(Vault::header(&root).unwrap().name, if committed { "After" } else { "Before" });
+            assert_eq!(fs::read(&table).unwrap(), if committed { expanded.as_slice() } else { old });
+            assert!(!table.with_extension("previous").exists());
             assert_eq!(fs::read(&first).unwrap(), if committed { b"new land" } else { b"old land" });
             assert_eq!(second.exists(), committed);
             assert!(!root.join(JOURNAL).exists() && !first.with_extension("previous").exists());
@@ -222,7 +267,7 @@ mod tests {
         fs::write(old.with_extension("part"), b"replacement").unwrap();
         fs::write(new.with_extension("part"), b"new").unwrap();
         // The last staged file was lost, after the other two were ready.
-        assert!(publish(&v, &h, vec![((1, 2), true), ((3, 4), false), ((5, 6), false)]).is_err());
+        assert!(publish(&v, &h, vec![((1, 2), true), ((3, 4), false), ((5, 6), false)], None).is_err());
         assert_eq!(fs::read(old).unwrap(), b"original");
         assert!(!new.exists());
         assert_eq!(Vault::header(&root).unwrap().name, "Before");

@@ -12,8 +12,8 @@ fn beam(s: &mut Stage, a: Vec3, b: Vec3, width: f32, depth: f32, color: u32) {
 }
 
 pub(super) fn bow(s: &mut Stage, draw: f32) {
-    part(s, [-2, -6, -2], [4, 17, 4], 0x653636);
-    for y in [-6, 9] {
+    part(s, [-2, -12, -2], [4, 23, 4], 0x653636);
+    for y in [-12, 9] {
         part(s, [-3, y, -3], [6, 2, 6], 0xE2A34F);
     }
 
@@ -51,12 +51,13 @@ pub(super) fn bow(s: &mut Stage, draw: f32) {
     }
     if draw > 0.0 {
         // Lift the arrow into the string before the limbs start to bend.
-        let feed = vec3(-2.8, 2.5 - 48.0 * (1.0 - enter), nock.z);
+        let outside = 9.0 * ease((1.0 - enter) / 0.20);
+        let feed = vec3(-2.8 - outside, 2.5 - 48.0 * (1.0 - enter), nock.z);
         s.joint(feed * PX, Quat::IDENTITY, arrow);
     }
 }
 
-fn arrow(s: &mut Stage) {
+pub(super) fn arrow(s: &mut Stage) {
     s.cube(vec3(0.0, 0.0, -24.0) * PX, vec3(1.2, 1.2, 48.0) * PX, sk(Skin::Plain), rgb(0xD2904D));
     part(s, [-1, -1, -50], [2, 2, 2], 0x563443);
     part(s, [-2, -2, -52], [4, 4, 2], 0x465678);
