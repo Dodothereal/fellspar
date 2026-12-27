@@ -20,7 +20,7 @@ Frames are drawn off screen without a cap. In a window with the display's refres
 
 ## Against published figures for Minecraft: Java Edition
 
-Minecraft was not run for this comparison. These are other people's measurements on other hardware, and the two games do different work, so read the ratios as orders of magnitude.
+These published measurements used different machines, game rules and workloads. The ratios below describe the reported numbers only. They cannot establish a speedup over Minecraft on the same hardware.
 
 | | Published | Fellspar on M2 | Ratio |
 |---|---|---|---|
@@ -30,9 +30,8 @@ Minecraft was not run for this comparison. These are other people's measurements
 | Time per creature per tick | [28.5 ms for 5,000 zombies with AI](https://minecraftservertips.com/reduce-mob-lag-entity-counts) | 0.52 ms for 10,000 | about 109x (87x at 100,000) |
 | Frame rate at the same 256-block view, 1080p | [156 frames/s](https://github.com/noahdunnagan/mcopt), Mac mini M4 | 382 frames/s with extras off, 185 with everything on | 2.4x and 1.2x |
 
-What to keep in mind:
+### Limits of the comparison
 
-- **A hundred times is reached for generating land, for how much of it is drawn, and roughly for creatures. It is not reached for frame rate, and cannot be on this hardware.** A hundred times 156 is 15,600 frames a second. An almost empty 1080p view of the sky already takes 0.7 ms on this GPU, which caps it near 1,400.
 - Land beyond about 288 blocks is drawn with progressively larger voxels, not at full detail.
 - Fellspar's terrain rules are simpler than Minecraft's, and its creatures think less.
 - The published generation tests ran inside a full server, which also stores what it generates. Fellspar saves only what players change, because the rest can be generated again.
