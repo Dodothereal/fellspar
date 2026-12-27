@@ -380,7 +380,7 @@ impl ApplicationHandler for App {
             return;
         }
         let Some(l) = &mut self.live else { return };
-        if !l.focused || l.occluded {
+        if !keep_drawing(l.focused, l.occluded, self.limit) {
             if let Some((limit, start)) = self.limit.zip(self.started) {
                 let remaining = limit - start.elapsed().as_secs_f32();
                 if remaining > 0.0 {
@@ -403,6 +403,25 @@ impl ApplicationHandler for App {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.finish();
+    }
+}
+
+/// A timed window smoke test can launch without keyboard focus. Let it
+/// exercise presentation without taking focus or accepting background
+/// input. A hidden surface should always sleep until it becomes visible.
+fn keep_drawing(focused: bool, hidden: bool, limit: Option<f32>) -> bool {
+    !hidden && (focused || limit.is_some())
+}
+
+#[test]
+fn a_visible_timed_test_can_draw_without_taking_focus() {
+    assert!(keep_drawing(true, false, None));
+    assert!(!keep_drawing(false, false, None));
+    assert!(keep_drawing(false, false, Some(3.0)));
+    for focused in [false, true] {
+        for limit in [None, Some(3.0)] {
+            assert!(!keep_drawing(focused, true, limit));
+        }
     }
 }
 
