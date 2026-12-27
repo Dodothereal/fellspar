@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/Dodothereal/fellspar/releases/latest">Downloads</a> &nbsp; / &nbsp;
   <a href="#controls">Controls</a> &nbsp; / &nbsp;
-  <a href="docs/PERFORMANCE.md">Benchmarks</a> &nbsp; / &nbsp;
+  <a href="docs/PERFORMANCE-0.3.md">Benchmarks</a> &nbsp; / &nbsp;
   <a href="#development">Development</a>
 </p>
 
@@ -136,7 +136,7 @@ Open the upgraded world with 0.3.0. Earlier versions cannot read the new animals
 
 ## Performance
 
-The [performance notes](docs/PERFORMANCE.md) cover frame times, world loading and the cost of walking through all three dimensions. The [measured results](docs/benchmark-m2.json) use a release build on Apple Silicon. In a window, vertical sync can limit frame rate to the display refresh rate.
+The [Apple M2 benchmarks](docs/PERFORMANCE-0.3.md) compare 0.3.0 with 0.2.0 at 1080p. The [full runs](docs/benchmarks/m2-horizons.csv) cover terrain generation, memory, frame rates and stalls. Two sets of walking tests, [session A](docs/benchmarks/m2-horizons-walk.csv) and [session B](docs/benchmarks/m2-horizons-walk-b.csv), cover play in all three dimensions with wildlife and the HUD. In a window, vertical sync can limit frame rate to the display refresh rate.
 
 ## Build from source
 
