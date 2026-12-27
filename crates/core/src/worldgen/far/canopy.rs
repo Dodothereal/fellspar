@@ -70,6 +70,31 @@ fn draw(h: &mut u32) -> u32 {
     *h
 }
 
+/// Match the two draws at the start of flora::grow's Rime branch.
+pub(super) fn rime(x: u8, z: u8, base: i32, hash: u32) -> super::RimeTree {
+    let mut h = hash | 1;
+    let height = 11 + ((draw(&mut h) >> 8) % 9) as u8;
+    let stem = 2 + ((draw(&mut h) >> 8) & 1) as u8;
+    super::RimeTree { x, z, base: base as i16, height, stem }
+}
+
+/// Check the final layers, including ruins and refined island undersides.
+/// Keep the ground beneath each trunk intact when meshing it separately.
+pub(super) fn check_support(f: &mut super::FarColumn) {
+    if f.rime.is_empty() { return; }
+    let dy = 1 << f.layer_level;
+    let reg = reg();
+    f.rime.retain(|t| {
+        let y = (t.base as i32 >> f.layer_level) - f.sy0 * 32;
+        let end = y + (t.height as i32 + dy - 1) / dy;
+        if y < 0 || end > f.sections as i32 * 32 { return false; }
+        let cell = |v: u8| (v as usize >> f.level) + 1;
+        let k = cell(t.x) + FW * cell(t.z);
+        let at = |i: i32| f.blocks[i as usize * FW2 + k] as u16;
+        reg.solid(at(y)) && !is_tree(at(y)) && (y + 1..=end).all(|i| at(i) == id::AIR)
+    });
+}
+
 impl FarCanvas<'_> {
     /// Draw connected horizontal sections of the tree. Radii are in world
     /// blocks, with the original sub-voxel root offset retained, so two trees

@@ -98,8 +98,21 @@ pub const fn vertical_level(level: u32) -> u32 {
     if level >= 4 { level - 1 } else { level }
 }
 
+/// The footprint of a Rime tree is narrower than a single L3 cell.
+/// X and Z are local world blocks, the base is an absolute altitude.
+#[derive(Clone, Copy, Debug)]
+pub struct RimeTree {
+    pub x: u8,
+    pub z: u8,
+    pub base: i16,
+    pub height: u8,
+    pub stem: u8,
+}
+
 /// A padded stack of coarse voxels ready for meshing.
 pub struct FarColumn {
+    /// Fine silhouettes drawn separately from the solid ground below.
+    pub rime: Vec<RimeTree>,
     pub level: u32,
     /// Each layer is `1 << layer_level` world blocks tall.
     pub layer_level: u32,
@@ -405,6 +418,7 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
         }
     }
 
+    let mut rime = Vec::new();
     if trees {
         let mut c = FarCanvas { blocks: &mut blocks, level, ox: cx * 32 - 1, oy: y0, oz: cz * 32 - 1, ny: ny as i32, foliage: Vec::new() };
         // The entire origin lattice, including the halo, can be underwater.
@@ -418,6 +432,13 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
                     if let Some((_, top)) = relief::island(&s, i, base, layer_height) {
                         c.tree(if h & 2 == 0 { Tree::Lantern } else { Tree::Dusk }, x, top, z, h);
                     }
+                } else if t == Tree::Rime && built.is_empty() {
+                    // A tile owns its roots. Trim overhangs at its boundary
+                    // so switching a neighbour's level cannot double a crown.
+                    if x >> (level + 5) == cx && z >> (level + 5) == cz {
+                        let local = |v: i32| (v & (32 * step - 1)) as u8;
+                        rime.push(canopy::rime(local(x), local(z), base * step, h));
+                    }
                 } else {
                     c.tree(t, x, base, z, h);
                 }
@@ -428,11 +449,12 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
         }
         c.ground_stamps();
     }
-    let mut column = FarColumn { level, layer_level: vertical_level(level), sy0, sections, wall: wall * dy, blocks };
+    let mut column = FarColumn { rime, level, layer_level: vertical_level(level), sy0, sections, wall: wall * dy, blocks };
     // User-built models and their supports must retain the original grid.
     if s.has_isles && matches!(level, 2 | 3) && built.is_empty() {
         relief::refine_islands(&mut column, &s, pad, &sky);
     }
+    canopy::check_support(&mut column);
     column
 }
 
@@ -543,7 +565,7 @@ fn realm_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overl
         }
     }
     c.ground_stamps();
-    FarColumn { level, layer_level: ly, sy0, sections, wall: if volcanic { -16 } else { Y_MIN }, blocks }
+    FarColumn { rime: Vec::new(), level, layer_level: ly, sy0, sections, wall: if volcanic { -16 } else { Y_MIN }, blocks }
 }
 
 #[cfg(test)]

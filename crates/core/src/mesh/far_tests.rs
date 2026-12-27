@@ -6,7 +6,7 @@ fn shading(q: &Quad) -> u32 {
 
 #[test]
 fn distant_height_range_includes_both_packed_layers() {
-    let mut f = FarColumn { level: 4, layer_level: 3, sy0: -2, sections: 2, wall: 0, blocks: vec![0; P2 * (CS * 2 + 2)] };
+    let mut f = FarColumn { rime: Vec::new(), level: 4, layer_level: 3, sy0: -2, sections: 2, wall: 0, blocks: vec![0; P2 * (CS * 2 + 2)] };
     for z in 1..=CS {
         f.blocks[pi(4, 5, z)] = id::BASALT as u8;
         f.blocks[pi(6, CS + 18, z)] = id::CHALK as u8;
@@ -21,7 +21,7 @@ fn distant_height_range_includes_both_packed_layers() {
 
 #[test]
 fn distant_terraces_keep_one_quad_and_shade_only_the_supported_edge() {
-    let mut f = FarColumn { level: 2, layer_level: 2, sy0: 0, sections: 1, wall: 0, blocks: vec![0; P3] };
+    let mut f = FarColumn { rime: Vec::new(), level: 2, layer_level: 2, sy0: 0, sections: 1, wall: 0, blocks: vec![0; P3] };
     for z in 6..14 {
         for x in 4..6 {
             f.blocks[pi(x, 5, z)] = id::CHALK as u8;
@@ -51,7 +51,7 @@ fn distant_terraces_keep_one_quad_and_shade_only_the_supported_edge() {
 
 #[test]
 fn a_solid_halo_cannot_hide_boundary_faces_or_fill_open_space() {
-    let mut f = FarColumn { level: 1, layer_level: 1, sy0: -1, sections: 2, wall: -4, blocks: vec![0; (CS * 2 + 2) * P2] };
+    let mut f = FarColumn { rime: Vec::new(), level: 1, layer_level: 1, sy0: -1, sections: 2, wall: -4, blocks: vec![0; (CS * 2 + 2) * P2] };
     // The solid base ends two coarse voxels below zero. Above it, the
     // matching-resolution halo predicts a continuous wall on all four sides.
     f.blocks[..(CS - 1) * P2].fill(id::BASALT as u8);
@@ -87,7 +87,7 @@ fn a_solid_halo_cannot_hide_boundary_faces_or_fill_open_space() {
 
 #[test]
 fn submerged_rim_stops_where_the_padded_slice_is_fully_buried() {
-    let mut f = FarColumn { level: 3, layer_level: 3, sy0: -1, sections: 1, wall: 0, blocks: vec![id::BASALT as u8; P3] };
+    let mut f = FarColumn { rime: Vec::new(), level: 3, layer_level: 3, sy0: -1, sections: 1, wall: 0, blocks: vec![id::BASALT as u8; P3] };
     f.blocks[(P - 1) * P2..].fill(0);
     // The next coarser tile can sample this inlet one cell to either side.
     for y in CS - 2..=CS {
@@ -103,7 +103,7 @@ fn submerged_rim_stops_where_the_padded_slice_is_fully_buried() {
 #[test]
 fn distant_layer_packing_preserves_world_heights_and_draw_groups() {
     for level in 4..=crate::worldgen::far::MAX_LEVEL {
-        let mut f = FarColumn { level, layer_level: crate::worldgen::far::vertical_level(level), sy0: -1, sections: 3, wall: 0, blocks: vec![0; (CS * 3 + 2) * P2] };
+        let mut f = FarColumn { rime: Vec::new(), level, layer_level: crate::worldgen::far::vertical_level(level), sy0: -1, sections: 3, wall: 0, blocks: vec![0; (CS * 3 + 2) * P2] };
         // Sea at zero, a cliff crossing the boundary of the storage
         // sections, an elevated shelf and an independent glass roof.
         f.blocks[pi(1, CS, 1)] = id::WATER as u8;
@@ -183,7 +183,7 @@ fn outer_mesh_skyline_matches_the_playable_world() {
 #[test]
 fn flooded_shallows_keep_sun_at_the_surface_and_attenuate_at_the_bed() {
     for level in 2..=4 {
-        let mut f = FarColumn { level, layer_level: crate::worldgen::far::vertical_level(level), sy0: -1, sections: 1, wall: 0, blocks: vec![id::BASALT as u8; P3] };
+        let mut f = FarColumn { rime: Vec::new(), level, layer_level: crate::worldgen::far::vertical_level(level), sy0: -1, sections: 1, wall: 0, blocks: vec![id::BASALT as u8; P3] };
         f.blocks[(CS + 1) * P2..].fill(0);
         for y in CS - 1..=CS {
             for z in 8..12 {
@@ -206,7 +206,7 @@ fn flooded_shallows_keep_sun_at_the_surface_and_attenuate_at_the_bed() {
 
 #[test]
 fn shallow_l1_beds_keep_interior_light_at_all_four_tile_corners() {
-    let mut f = FarColumn { level: 1, layer_level: 1, sy0: -1, sections: 2, wall: -4, blocks: vec![0; (CS * 2 + 2) * P2] };
+    let mut f = FarColumn { rime: Vec::new(), level: 1, layer_level: 1, sy0: -1, sections: 2, wall: -4, blocks: vec![0; (CS * 2 + 2) * P2] };
     let bed = CS - 2;
     f.blocks[..(bed + 1) * P2].fill(id::BASALT as u8);
     f.blocks[(bed + 1) * P2..(CS + 1) * P2].fill(id::WATER as u8);
@@ -237,7 +237,7 @@ fn shallow_l1_beds_keep_interior_light_at_all_four_tile_corners() {
 
 #[test]
 fn distant_ocean_merges_only_below_dark_water_and_keeps_air_pockets() {
-    let mut f = FarColumn { level: 3, layer_level: 3, sy0: -1, sections: 1, wall: -96, blocks: vec![id::BASALT as u8; P3] };
+    let mut f = FarColumn { rime: Vec::new(), level: 3, layer_level: 3, sy0: -1, sections: 1, wall: -96, blocks: vec![id::BASALT as u8; P3] };
     f.blocks[(CS + 1) * P2..].fill(0);
     f.blocks[(CS - 12 + 1) * P2..(CS + 1) * P2].fill(id::WATER as u8);
     let sections = mesh_far(&f);
@@ -261,7 +261,7 @@ fn distant_ocean_merges_only_below_dark_water_and_keeps_air_pockets() {
 #[test]
 fn distant_calm_surfaces_join_across_unused_bank_shading_but_keep_skylight() {
     for fluid in [id::WATER, id::EMBERFLOW] {
-        let mut f = FarColumn { level: 1, layer_level: 1, sy0: 0, sections: 1, wall: 0, blocks: vec![0; P3] };
+        let mut f = FarColumn { rime: Vec::new(), level: 1, layer_level: 1, sy0: 0, sections: 1, wall: 0, blocks: vec![0; P3] };
         for z in 6..14 {
             for x in 4..12 {
                 f.blocks[pi(x, 5, z)] = fluid as u8;
@@ -297,7 +297,7 @@ fn distant_calm_surfaces_join_across_unused_bank_shading_but_keep_skylight() {
 fn distant_water_masks_match_individual_fluid_faces_at_edges_and_under_ice() {
     // All cells are above sea level with no opaque roof. The ordinary
     // volume path can therefore supply an exact, uniformly lit reference.
-    let mut f = FarColumn { level: 1, layer_level: 1, sy0: 0, sections: 1, wall: 0, blocks: vec![0; P3] };
+    let mut f = FarColumn { rime: Vec::new(), level: 1, layer_level: 1, sy0: 0, sections: 1, wall: 0, blocks: vec![0; P3] };
     for z in [1, 2, 3, 10, 11, 12, 13, 30, 31, 32] {
         for x in 1..=CS {
             f.blocks[pi(x, 6, z)] = id::WATER as u8;
@@ -323,5 +323,112 @@ fn distant_water_masks_match_individual_fluid_faces_at_edges_and_under_ice() {
         let (sy, m) = &sections[0];
         assert_eq!((*sy, m.start, m.links, m.sunlit), (0, reference.start, reference.links, reference.sunlit));
         assert_eq!(m.quads, reference.quads);
+    }
+}
+
+#[test]
+fn distant_rime_footprints_track_the_playable_forest() {
+    use crate::worldgen::{Generator, column::generate, far::generate_far};
+    // Project the actual upward-facing quads onto the same one-block
+    // grid as the playable trees. Sample a full L3 tile in Frostfell.
+    let g = Generator::new(9981);
+    let (cx, cz) = (-96, -56);
+    let mut near = vec![false; 256 * 256];
+    for dz in 0..8 {
+        for dx in 0..8 {
+            let c = generate(&g, ColPos::new(cx + dx, cz + dz));
+            for z in 0..CS {
+                for x in 0..CS {
+                    let y = c.sky[z * CS + x] as i32;
+                    let i = (dz as usize * CS + z) * 256 + dx as usize * CS + x;
+                    near[i] = (0..y).rev().any(|k| matches!(c.get(x, k, z), id::RIME_LOG | id::RIME_LEAF));
+                }
+            }
+        }
+    }
+    assert!(near.iter().filter(|&&b| b).count() > 10_000);
+    let leaf = reg().face_tex(id::RIME_LEAF, 2) as u32;
+    for level in 1..=3 {
+        let mut far = vec![false; near.len()];
+        for dz in (0..8).step_by(1 << level) {
+            for dx in (0..8).step_by(1 << level) {
+                let f = generate_far(&g, level, (cx + dx) >> level, (cz + dz) >> level, None);
+                for (_, m) in mesh_far(&f) {
+                    for q in &m.quads[m.start[2] as usize..m.start[3] as usize] {
+                        if q.tex() != leaf { continue; }
+                        let [x, _, z] = q.origin();
+                        let (w, d) = q.size();
+                        let blocks = |v: i32| (v << level) / 8;
+                        let x0 = dx * 32 + blocks(x);
+                        let x1 = dx * 32 + blocks(x + w as i32);
+                        for row in dz * 32 + blocks(z)..dz * 32 + blocks(z + d as i32) {
+                            far[(row * 256 + x0) as usize..(row * 256 + x1) as usize].fill(true);
+                        }
+                    }
+                }
+            }
+        }
+        let both = near.iter().zip(&far).filter(|(a, b)| **a && **b).count();
+        let either = near.iter().zip(&far).filter(|(a, b)| **a || **b).count();
+        let overlap = both as f32 / either as f32;
+        assert!(overlap > 0.75, "L{level} canopy overlap {overlap}");
+    }
+}
+
+#[test]
+fn distant_conifers_keep_their_height_and_stay_inside_section_bounds() {
+    use crate::worldgen::far::RimeTree;
+    for (level, layer_level) in [(1, 1), (2, 2), (2, 1), (3, 3), (3, 2)] {
+        let w = 32 << level;
+        let sections = 2 << (level - layer_level);
+        let mut f = FarColumn {
+            level, layer_level, sy0: 0, sections, wall: 0,
+            blocks: vec![0; P2 * (sections * 32 + 2)],
+            rime: Vec::new(),
+        };
+        // Exercise both exact and partial cuts through a crown, including
+        // the case where the next section has no terrain at all.
+        for offset in [1, 2] {
+            for (x, z) in [(0, 0), (w - 1, w - 1), (w - 2, 1), (23, 42)] {
+                let base = w - (offset << level);
+                f.rime.clear();
+                f.rime.push(RimeTree { x: x as u8, z: z as u8, base: base as i16, height: 19, stem: 3 });
+                let parts = mesh_far(&f);
+                assert_eq!(parts.len(), 2);
+                let mut peak = 0;
+                let mut segments = Vec::new();
+                for (sy, m) in parts {
+                    assert!(m.sunlit);
+                    for face in 0..6 {
+                        for q in &m.quads[m.start[face] as usize..m.start[face + 1] as usize] {
+                            assert_eq!(q.face(), face as u32);
+                            let [x, y, z] = q.origin();
+                            let (a, b) = q.size();
+                            let (a, b) = (a as i32, b as i32);
+                            let [dx, dy, dz] = match face {
+                                0 | 1 => [0, b, a],
+                                2 | 3 => [a, 0, b],
+                                _ => [a, b, 0],
+                            };
+                            assert!(x >= 0 && z >= 0 && x + dx <= 256 && z + dz <= 256);
+                            assert!(y >= m.empty_y[0] as i32 && y + dy <= 256 - m.empty_y[1] as i32);
+                            let from = (sy * 256 + y) << level;
+                            let to = from + (dy << level);
+                            peak = peak.max(to / 8);
+                            if face == 0 { segments.push((from / 8, to / 8)); }
+                        }
+                    }
+                }
+                assert_eq!(peak, base + 19);
+                segments.sort_unstable();
+                assert_eq!(segments.first().unwrap().0, base);
+                let mut connected = base;
+                for (from, to) in segments {
+                    assert!(from <= connected);
+                    connected = connected.max(to);
+                }
+                assert_eq!(connected, peak);
+            }
+        }
     }
 }

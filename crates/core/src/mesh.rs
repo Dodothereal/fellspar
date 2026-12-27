@@ -282,7 +282,8 @@ pub fn mesh(v: &Volume) -> SectionMesh {
     WORK.with(|w| {
         let w = &mut *w.borrow_mut();
         let (leaves, other) = classify(v, w);
-        mesh_in(v, w, leaves, other)
+        build_faces(v, w, leaves, other);
+        finish_mesh(v, w)
     })
 }
 
@@ -345,7 +346,7 @@ fn classify(v: &Volume, w: &mut Work) -> (bool, bool) {
     (any_leaf, any_other)
 }
 
-fn mesh_in(v: &Volume, w: &mut Work, any_leaf: bool, any_other: bool) -> SectionMesh {
+fn build_faces(v: &Volume, w: &mut Work, any_leaf: bool, any_other: bool) {
     for g in &mut w.out {
         g.clear();
     }
@@ -357,7 +358,9 @@ fn mesh_in(v: &Volume, w: &mut Work, any_leaf: bool, any_other: bool) -> Section
     if any_other {
         others(v, w);
     }
+}
 
+fn finish_mesh(v: &Volume, w: &Work) -> SectionMesh {
     // The streamer builds its cave visibility graph from full detail only.
     let links = if v.far { Links::ALL } else { links(&w.opaque) };
     let total: usize = w.out.iter().map(|g| g.len()).sum();
@@ -1075,6 +1078,8 @@ fn far_masks(src: &[u8], w: &mut Work) -> bool {
     other
 }
 
+mod rime;
+
 fn mesh_far_in(f: &FarColumn, v: &mut Volume, w: &mut Work) -> Vec<(i32, SectionMesh)> {
     static EMPTY: [u8; CS * P2] = [0; CS * P2];
     let mut out = Vec::with_capacity(f.sections);
@@ -1086,7 +1091,9 @@ fn mesh_far_in(f: &FarColumn, v: &mut Volume, w: &mut Work) -> Vec<(i32, Section
         let sy = f.sy0 + i as i32;
         // The void between land and an island may span several sections.
         // It casts no shadow and doesn't break the existing roof mask.
-        if f.blocks[(i * CS + 1) * P2..((i + 1) * CS + 1) * P2] == EMPTY {
+        let bottom = (sy * CS as i32) << ly;
+        let crown = f.rime.iter().any(|t| t.base as i32 + t.height as i32 > bottom && (t.base as i32) < bottom + (32 << ly));
+        if !crown && f.blocks[(i * CS + 1) * P2..((i + 1) * CS + 1) * P2] == EMPTY {
             continue;
         }
         v.from_far(f, i);
@@ -1159,7 +1166,11 @@ fn mesh_far_in(f: &FarColumn, v: &mut Volume, w: &mut Work) -> Vec<(i32, Section
                 *row &= CENTRE;
             }
         }
-        let mut m = mesh_in(v, w, false, other);
+        build_faces(v, w, false, other);
+        if crown {
+            rime::draw(f, v, w, bottom);
+        }
+        let mut m = finish_mesh(v, w);
         if m.quads.is_empty() {
             continue;
         }
@@ -1432,7 +1443,7 @@ mod tests {
 
     #[test]
     fn far_roof_spans_sections_and_both_ends_of_a_row() {
-        let mut f = FarColumn { level: 2, layer_level: 2, sy0: -1, sections: 2, wall: 0, blocks: vec![0; (CS * 2 + 2) * P2] };
+        let mut f = FarColumn { rime: Vec::new(), level: 2, layer_level: 2, sy0: -1, sections: 2, wall: 0, blocks: vec![0; (CS * 2 + 2) * P2] };
         for x in [1, 16, 32] {
             f.blocks[pi(x, 2, 1)] = id::FELLSTONE as u8;
         }

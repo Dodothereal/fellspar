@@ -271,7 +271,7 @@ fn broad_apron_depth_tracks_the_playable_fen() {
 
 #[test]
 fn refining_a_lip_preserves_tree_support_and_the_rock_palette() {
-    let mut f = FarColumn { level: 3, layer_level: 3, sy0: 0, sections: 1, wall: 0, blocks: vec![0; (CS + 2) * FW2] };
+    let mut f = FarColumn { rime: Vec::new(), level: 3, layer_level: 3, sy0: 0, sections: 1, wall: 0, blocks: vec![0; (CS + 2) * FW2] };
     let mut s = Generator::new(2026).surface(0.0, 0.0, 8.0, FW + 3);
     s.isle_top = vec![180.0; s.h.len()];
     s.isle_bottom = vec![178.0; s.h.len()];
