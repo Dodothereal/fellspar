@@ -1,0 +1,191 @@
+use super::*;
+use fellspar_core::chunk::{Blocks, CS2, Column, Light, Y_MIN};
+use fellspar_core::world::Loaded;
+use std::fs;
+
+fn settings() -> Settings {
+    Settings { detail: 4.0, horizon: 512.0, ..Default::default() }
+}
+
+#[test]
+fn failed_crossing_preserves_the_world_and_an_interrupted_return_rechecks_the_floor() {
+    let dir = std::env::temp_dir().join(format!("fellspar-transit-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let set = settings();
+    let mut original = Session::create(&dir, "Test crossing", 2026, Mode::Wander, &set).unwrap();
+    original.sim.landing = false;
+    original.sim.player.pack.slots[2] = Stack::new(it::FELLSPAR, 23);
+    original.save().unwrap();
+    let header = dir.join("world.json");
+    let prior = fs::read(&header).unwrap();
+    // Block creation of the target directory without changing permissions.
+    fs::write(dir.join("realms"), b"occupied").unwrap();
+    assert!(original.cross(Dimension::Aether, &set).is_err());
+    assert_eq!(fs::read(&header).unwrap(), prior);
+    assert_eq!(original.sim.dimension(), Dimension::Surface);
+    assert_eq!(original.sim.player.pack.count(it::FELLSPAR), 23);
+    fs::remove_file(dir.join("realms")).unwrap();
+    let sky = original.cross(Dimension::Aether, &set).unwrap();
+    drop(original);
+    assert!(sky.sim.landing);
+    assert!(Session::open(&dir, &set).is_err(), "crossing must keep the original lock");
+    drop(sky);
+    let mut sky = Session::open(&dir, &set).unwrap();
+    assert!(sky.sim.landing);
+    sky.sim.landing = false;
+    let back = sky.cross(Dimension::Surface, &set).unwrap();
+    drop(sky);
+    assert!(back.sim.check_landing && !back.sim.landing);
+    drop(back);
+    let restored = Session::open(&dir, &set).unwrap();
+    assert!(restored.sim.check_landing && !restored.sim.landing);
+    assert_eq!(restored.sim.player.pack.count(it::FELLSPAR), 23);
+    drop(restored);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unreadable_destination_cannot_strand_the_player_in_a_different_dimension() {
+    let dir = std::env::temp_dir().join(format!("fellspar-crossing-damage-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let set = settings();
+    let mut surface = Session::create(&dir, "At home", 2026, Mode::Wander, &set).unwrap();
+    surface.sim.landing = false;
+    surface.sim.player.pack.slots[2] = Stack::new(it::FELLSPAR, 23);
+    Vault::in_dimension(&dir, Dimension::Cinder).unwrap();
+    let region = dir.join("realms/cinder/land/-1_-1.fsr");
+    fs::write(&region, b"broken").unwrap();
+    let error = surface.cross(Dimension::Cinder, &set).err().unwrap();
+    assert!(error.to_string().contains("-1_-1.fsr"));
+    assert!(error.to_string().contains("cinder"));
+    assert_eq!(fs::read(&region).unwrap(), b"broken");
+    assert_eq!(surface.sim.dimension(), Dimension::Surface);
+    drop(surface);
+    let mut reopened = Session::open(&dir, &set).unwrap();
+    assert_eq!(reopened.sim.dimension(), Dimension::Surface);
+    assert_eq!(reopened.sim.player.pack.count(it::FELLSPAR), 23);
+    fs::write(&region, b"FSP1\0\0\0\0").unwrap();
+    let cinder = reopened.cross(Dimension::Cinder, &set).unwrap();
+    assert_eq!(cinder.sim.dimension(), Dimension::Cinder);
+    drop((cinder, reopened));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_destroyed_island_cannot_leave_the_player_in_a_rescue_loop() {
+    let mut world = World::in_dimension(2026, Dimension::Aether);
+    let pos = ColPos::new(0, 0);
+    let col = Column {
+        pos, blocks: std::array::from_fn(|_| Arc::new(Blocks::Uniform(id::AIR))),
+        sky: Arc::new([Y_MIN as i16; CS2]), biome: Arc::new([0; CS2]),
+        glow: Arc::new(Vec::new()), wall: Y_MIN as i16, shade: None,
+    };
+    let light = std::array::from_fn(|_| Arc::new(Light::Uniform(15)));
+    world.columns.insert(pos, Loaded { col: Arc::new(col), light: Some(Arc::new(light)), rev: 0, edited: 0, unsaved: false, shown: 0 });
+    let home = DVec3::new(16.5, 136.0, 16.5);
+    let sim = Sim::new(world, Player::new(home, Mode::Wander));
+    let mut s = Session::assemble(sim, None, "Void".into(), 2026, &settings(), false);
+    // A solid flag alone would accept both of these landing traps.
+    s.sim.world.set(16, 135, 16, block::with_meta(id::HATCH, 4));
+    assert!(!dry_floor(&s.sim.world, 16, 136, 16));
+    s.sim.world.set(16, 135, 16, id::HATCH);
+    assert!(dry_floor(&s.sim.world, 16, 136, 16));
+    s.sim.world.set(16, 135, 16, id::AIR);
+    s.sim.world.set(16, -41, 16, id::MARBLE);
+    assert!(!dry_floor(&s.sim.world, 16, -40, 16));
+    s.sim.player.spawn = home.with_y(-40.0);
+    s.sim.player.relocate(home.with_y(-40.0));
+    assert!(s.rescue_from_void());
+    s.check_arrival();
+    s.finish_landing();
+    let p = s.sim.player.pos;
+    assert!(!s.sim.check_landing && !s.sim.landing);
+    assert!(p.y > 0.0 && !fellspar_core::player::BODY.stuck(&s.sim.world, p));
+    for x in 15..=17 {
+        for z in 15..=17 { assert!(dry_floor(&s.sim.world, x, p.y.floor() as i32, z)); }
+    }
+    assert!(!s.rescue_from_void());
+}
+
+#[test]
+fn autosaves_are_frozen_at_one_tick_and_never_undo_a_later_manual_save() {
+    let dir = std::env::temp_dir().join(format!("fellspar-checkpoint-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut s = Session::create(&dir, "Checkpoints", 2026, Mode::Wander, &settings()).unwrap();
+    s.sim.landing = false;
+    let pos = ColPos::new(0, 0);
+    let col = generate(&s.sim.world.generator, pos);
+    let light = std::array::from_fn(|_| Arc::new(Light::Uniform(15)));
+    s.sim.world.columns.insert(pos, Loaded { col: Arc::new(col), light: Some(Arc::new(light)), rev: 0, edited: 0, unsaved: false, shown: 0 });
+    let edit = |s: &mut Session, n: u16| {
+        let block = if n.is_multiple_of(2) { id::MARBLE } else { id::FELL_BRICK };
+        s.sim.world.set(12, 67, 12, block).unwrap();
+        s.sim.player.pack.slots[3] = Stack::new(it::FELLSPAR, n);
+        s.sim.pin = Some((n as i32, 1));
+    };
+    let check = |n: u16| {
+        let disk = Vault::restore(Vault::header(&dir).unwrap());
+        assert_eq!(disk.player.pack.slots[3].n, n);
+        assert_eq!(disk.pin, Some((n as i32, 1)));
+        let vault = Vault::open(&dir).unwrap();
+        let mut col = generate(&disk.world.generator, pos);
+        assert_ne!(vault.apply(&mut col), 0);
+        assert_eq!(col.get(12, 67, 12), if n.is_multiple_of(2) { id::MARBLE } else { id::FELL_BRICK });
+    };
+    edit(&mut s, 1);
+    s.start_autosave();
+    edit(&mut s, 2);
+    s.finish_autosave();
+    s.poll_autosave().unwrap();
+    check(1);
+    assert!(s.sim.world.columns[&pos].unsaved);
+    for n in 2..18 {
+        s.start_autosave();
+        edit(&mut s, n + 1);
+        s.save().unwrap();
+        check(n + 1);
+    }
+
+    // A background I/O error is visible once, retriable and cannot replace
+    // the previous header. Simulate a failed write on all host platforms.
+    let part = dir.join("world.part");
+    fs::create_dir(&part).unwrap();
+    edit(&mut s, 19);
+    s.start_autosave();
+    s.finish_autosave();
+    assert!(s.poll_autosave().is_err());
+    assert!(s.poll_autosave().is_ok());
+    assert!(!s.autosave_due());
+    assert_eq!(Vault::header(&dir).unwrap().player.pack.slots[3].n, 18);
+    fs::remove_dir(part).unwrap();
+    s.save().unwrap();
+    check(19);
+    drop(s);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn first_open_of_a_legacy_save_preserves_the_original_through_travel() {
+    let dir = std::env::temp_dir().join(format!("fellspar-old-world-{}", std::process::id()));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/v0.1.0");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join("land")).unwrap();
+    let files = ["world.json", "blocks.json", "land/-1_-1.fsr"];
+    for path in files { fs::copy(fixture.join(path), dir.join(path)).unwrap(); }
+    let set = settings();
+    let mut player = Session::open(&dir, &set).unwrap();
+    assert!(player.note.as_ref().is_some_and(|(text, _)| text.contains("backup")));
+    assert_eq!(player.sim.player.pack.count(it::FELLSPAR), 17);
+    let next = player.cross(Dimension::Cinder, &set).unwrap();
+    drop((player, next));
+    let back = Session::open(&dir, &set).unwrap();
+    assert_eq!(back.sim.dimension(), Dimension::Cinder);
+    assert_eq!(back.sim.player.pack.count(it::FELLSPAR), 17);
+    assert!(back.note.is_none());
+    drop(back);
+    for path in files {
+        assert_eq!(fs::read(dir.join("backup-v0.1.0").join(path)).unwrap(), fs::read(fixture.join(path)).unwrap());
+    }
+    assert!(!dir.join("backup-v0.1.0-1").exists());
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -11,6 +11,7 @@ use crate::paint::{self, brush};
 use actors::{ActorPass, HandData, Stage};
 use fellspar_core::stream::{SceneEvent, Streamer};
 use fellspar_core::tex::Tex;
+use fellspar_core::worldgen::Dimension;
 use glam::{DVec3, Mat4, Vec3, Vec4};
 use gpu::{Gpu, view};
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,6 @@ const DEPTH: Fmt = Fmt::Depth32Float;
 /// Finished frames keep full precision; the scene itself is dithered into a
 /// format half the size, which matters on tile-based GPUs.
 const HDR: Fmt = Fmt::Rgba16Float;
-const SCENE: Fmt = Fmt::Rg11b10Ufloat;
 const CASCADES: usize = 4;
 /// Half-width of each shadow cascade in blocks.
 const CASCADE_REACH: [f32; CASCADES] = [26.0, 84.0, 290.0, 1100.0];
@@ -62,6 +62,7 @@ struct FrameData {
 /// Where the camera is and what the air is like.
 #[derive(Clone, Copy, Debug)]
 pub struct Scene {
+    pub dimension: Dimension,
     pub eye: DVec3,
     pub yaw: f32,
     pub pitch: f32,
@@ -87,6 +88,7 @@ pub struct Scene {
 impl Default for Scene {
     fn default() -> Self {
         Scene {
+            dimension: Dimension::Surface,
             eye: DVec3::new(0.0, 80.0, 0.0),
             yaw: 0.0,
             pitch: 0.0,
@@ -134,6 +136,7 @@ impl Default for Quality {
 
 struct Targets {
     size: (u32, u32),
+    finish_flags: u32,
     hdr: wgpu::Texture,
     copy: wgpu::Texture,
     depth: wgpu::TextureView,
@@ -156,6 +159,10 @@ struct Cascade {
     bind: wgpu::BindGroup,
     view: wgpu::TextureView,
     fresh: bool,
+    updated: f32,
+    forward: Vec3,
+    light: Vec3,
+    dirty: bool,
 }
 
 /// GPU time per stage in milliseconds.
@@ -175,11 +182,20 @@ struct Timing {
     read: wgpu::Buffer,
     busy: Arc<Mutex<Option<bool>>>,
     period: f32,
+    stages: [bool; 5],
 }
 const STAGES: u32 = 5;
 
+/// Keep the scene and its overlay in the same submission. Map profiling
+/// results only after the resolve commands have reached the queue.
+pub struct Frame {
+    pub encoder: wgpu::CommandEncoder,
+    readback: bool,
+}
+
 pub struct Renderer {
     pub gpu: Gpu,
+    pending: [Option<wgpu::SubmissionIndex>; 2],
     pub terrain: Terrain,
     pub actors: ActorPass,
     pub quality: Quality,
@@ -220,6 +236,8 @@ pub struct Renderer {
     finish: wgpu::RenderPipeline,
     targets: Targets,
     timing: Option<Timing>,
+    /// GPU timestamp queries are needed for benchmarks and F3 only.
+    pub measure: bool,
     frame: u32,
     /// Frames since history was last reset.
     settled: u32,
@@ -298,7 +316,8 @@ impl Renderer {
         let ground = include_str!("../shaders/terrain.wgsl").replace("HALF", number);
         let terrain_mod = gpu.shader("terrain", &[enable, common, &quad, &ground]);
         let shadow_mod = gpu.shader("shadow", &[common, &quad, include_str!("../shaders/shadow.wgsl")]);
-        let water_mod = gpu.shader("water", &[common, &quad, include_str!("../shaders/water.wgsl")]);
+        let water = include_str!("../shaders/water.wgsl").replace("ICE_LAYER", &(Tex::Ice as u32).to_string());
+        let water_mod = gpu.shader("water", &[common, &quad, &water]);
         let sky_mod = gpu.shader("sky", &[common, include_str!("../shaders/sky.wgsl")]);
         let post_mod = gpu.shader("post", &[common, include_str!("../shaders/post.wgsl")]);
 
@@ -340,20 +359,20 @@ impl Renderer {
         let caster = [Some(&lite_layout), Some(&land_layout), Some(&cascade_layout)];
         let premul = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
         let back = Some(wgpu::Face::Back);
-        let opaque = make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), color: Some((SCENE, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
-        let distant = make(Pipe { label: "distant", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_far"), color: Some((SCENE, None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
-        let cutout = make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_cut", fs: Some("fs_cutout"), color: Some((SCENE, None)), depth: Some((C::GreaterEqual, true, none)), cull: None });
+        let opaque = make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), color: Some((gpu.scene_format(), None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
+        let distant = make(Pipe { label: "distant", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_far"), color: Some((gpu.scene_format(), None)), depth: Some((C::GreaterEqual, true, none)), cull: back });
+        let cutout = make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_cut", fs: Some("fs_cutout"), color: Some((gpu.scene_format(), None)), depth: Some((C::GreaterEqual, true, none)), cull: None });
         let blend = make(Pipe {
             label: "blend",
             module: &water_mod,
             groups: &[Some(&frame_layout), Some(&land_layout), Some(&water_layout)],
             vs: "vs_blend",
             fs: Some("fs_blend"),
-            color: Some((SCENE, Some(premul))),
+            color: Some((gpu.scene_format(), Some(premul))),
             depth: Some((C::GreaterEqual, false, none)),
             cull: None,
         });
-        let sky_pipe = make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), color: Some((SCENE, None)), depth: Some((C::GreaterEqual, false, none)), cull: None });
+        let sky_pipe = make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), color: Some((gpu.scene_format(), None)), depth: Some((C::GreaterEqual, false, none)), cull: None });
         let shadow_pipe = make(Pipe { label: "shadow", module: &shadow_mod, groups: &caster, vs: "vs_shadow", fs: None, color: None, depth: Some((C::Less, true, slope)), cull: None });
         let shadow_cut = make(Pipe { label: "shadow cutout", module: &shadow_mod, groups: &caster, vs: "vs_shadow_cut", fs: Some("fs_shadow_cut"), color: None, depth: Some((C::Less, true, slope)), cull: None });
         let post_groups = [Some(&frame_layout), Some(&post_layout)];
@@ -376,10 +395,9 @@ impl Renderer {
             label: Some("materials"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
             ..Default::default()
         });
         // Distant ground is always minified; plain trilinear is enough.
@@ -409,14 +427,15 @@ impl Renderer {
         let actors = ActorPass::new(&gpu, common, actors::Layouts { frame: &frame_layout, lite: &lite_layout, cascade: &cascade_layout }, &albedo, &surface, &tex_smp);
         let (shadow_map, cascades) = make_shadows(&gpu, &cascade_layout, quality.shadow_size);
         let frame_bind = bind_frame(&gpu, &frame_layout, &frame_buf, &shadow_map, &shadow_smp, &noise_view, &noise_smp);
-        let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, &tex_smp, &far_smp);
-        let targets = Targets::new(&gpu, width, height, quality.scale, &water_layout, &post_layout, &linear);
+        let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, [&tex_smp, &far_smp]);
+        let targets = Targets::new(&gpu, width, height, quality, &water_layout, &post_layout, &linear);
         let timing = gpu.timestamps.then(|| Timing {
             set: dev.create_query_set(&wgpu::QuerySetDescriptor { label: Some("stages"), ty: wgpu::QueryType::Timestamp, count: STAGES * 2 }),
             resolve: gpu.buffer("query resolve", 256, wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC),
             read: gpu.buffer("query read", 256, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             busy: Arc::new(Mutex::new(None)),
             period: gpu.queue.get_timestamp_period(),
+            stages: [false; 5],
         });
 
         Renderer {
@@ -460,14 +479,16 @@ impl Renderer {
             targets,
             timing,
             frame: 0,
+            measure: true,
             settled: 0,
             last: None,
             gpu,
+            pending: [None, None],
         }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.targets = Targets::new(&self.gpu, width, height, self.quality.scale, &self.water_layout, &self.post_layout, &self.linear);
+        self.targets = Targets::new(&self.gpu, width, height, self.quality, &self.water_layout, &self.post_layout, &self.linear);
         self.settled = 0;
     }
 
@@ -476,8 +497,10 @@ impl Renderer {
             (self.shadow_map, self.cascades) = make_shadows(&self.gpu, &self.cascade_layout, q.shadow_size);
             self.frame_bind = bind_frame(&self.gpu, &self.frame_layout, &self.frame_buf, &self.shadow_map, &self.shadow_smp, &self.noise_view, &self.noise_smp);
         }
+        let offscreen_changed = self.quality.scale != q.scale || self.quality.bloom != q.bloom || self.quality.taa != q.taa;
         self.quality = q;
-        self.resize(width, height);
+        if offscreen_changed { self.resize(width, height); }
+        self.cut();
     }
 
     /// Release every mesh, for when another world takes over.
@@ -494,17 +517,23 @@ impl Renderer {
         }
     }
 
-    /// Draw one frame.
-    pub fn render(&mut self, scene: &Scene, stream: &Streamer, events: Vec<SceneEvent>, stage: &Stage, out: &wgpu::TextureView) {
-        self.read_times();
+    pub fn overlay_only(&self) -> Frame {
+        Frame { encoder: self.gpu.device.create_command_encoder(&Default::default()), readback: false }
+    }
+
+    /// Record the scene. The caller can append UI before submitting it.
+    pub fn render(&mut self, scene: &Scene, stream: &Streamer, events: Vec<SceneEvent>, stage: &Stage, out: &wgpu::TextureView) -> Frame {
+        if self.measure { self.read_times(); }
         let began = std::time::Instant::now();
+        if self.quality.shadow_size > 0 {
+            for c in self.cascades.iter_mut().take(self.quality.cascades) {
+                if c.fresh && !c.dirty {
+                    c.dirty = self.terrain.affects_shadow(stream, &events, &c.matrix, c.eye);
+                }
+            }
+        }
         self.terrain.apply(&self.gpu, events);
         self.spent[0] = began.elapsed().as_secs_f32() * 1e3;
-        if self.land_generation != self.terrain.generation {
-            self.land_generation = self.terrain.generation;
-            self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, &self.tex_smp, &self.far_smp);
-        }
-
         // Camera, with the world kept relative to the eye.
         let (w, h) = self.targets.size;
         let cam_block = scene.eye.floor().as_ivec3();
@@ -522,24 +551,45 @@ impl Renderer {
         };
         let view_proj = Mat4::from_translation(jit) * steady;
         let (last_vp, last_eye) = self.last.unwrap_or((steady, scene.eye));
-        let reproject = last_vp * Mat4::from_translation((scene.eye - last_eye).as_vec3());
+        let inv_view_proj = view_proj.inverse();
+        let reproject = last_vp * Mat4::from_translation((scene.eye - last_eye).as_vec3()) * inv_view_proj;
+        let stationary = last_eye == scene.eye;
         self.last = Some((steady, scene.eye));
 
-        // Shadow cascades: near ones every frame, far ones in rotation.
-        let sky = sky::sky(scene.days, scene.rain.max(scene.snow * 0.7));
+        // Shadow maps are anchored to world space. A small change of view
+        // does not change the shadow cast on a given block. Refresh when a
+        // texel would drift, the camera approaches an edge, or foliage and
+        // creatures have moved. Stagger wider maps during terrain streaming.
+        let sky = sky::in_dimension(scene.dimension, scene.days, scene.rain.max(scene.snow * 0.7));
         let on = self.quality.shadow_size > 0 && sky.shadow > 0.0 && sky.light.length() > 0.01;
         let count = if on { self.quality.cascades.min(CASCADES) } else { 0 };
         let mut redraw: Vec<(usize, Frustum)> = Vec::new();
         for c in 0..count {
-            let due = [1, 2, 4, 8][c];
-            if self.cascades[c].fresh && self.frame % due != [0, 1, 2, 6][c] % due {
+            let k = &mut self.cascades[c];
+            let reach = CASCADE_REACH[c];
+            let delta = (scene.eye - k.eye).as_vec3();
+            let moved = delta.length_squared() / (reach * reach) + fwd.distance_squared(k.forward) * 0.39;
+            let sun = sky.light_dir.distance_squared(k.light);
+            let resolution = self.quality.shadow_size as f32;
+            let drift = sun * resolution * resolution;
+            let age = (scene.clock - k.updated).abs();
+            let dynamic = c < 2 && age >= if c == 0 { 1.0 / 65.0 } else { 1.0 / 34.0 };
+            // Cuts, large turns and abrupt time-of-day changes must update
+            // all affected maps before they can be sampled again.
+            let urgent = !k.fresh || moved > 0.025 || drift > 256.0;
+            let cadence = [1, 2, 4, 8][c];
+            let due = self.frame % cadence == [0, 1, 2, 6][c] % cadence;
+            if !urgent && !(due && (k.dirty || dynamic || drift > 0.72 || moved > 0.0025)) {
                 continue;
             }
-            let m = cascade_matrix(scene.eye, fwd, sky.light_dir, CASCADE_REACH[c], self.quality.shadow_size);
-            let k = &mut self.cascades[c];
+            let m = cascade_matrix(scene.eye, fwd, sky.light_dir, reach, self.quality.shadow_size);
             k.matrix = m;
             k.eye = scene.eye;
             k.fresh = true;
+            k.dirty = false;
+            k.updated = scene.clock;
+            k.light = sky.light_dir;
+            k.forward = fwd;
             self.gpu.queue.write_buffer(&k.buffer, 0, bytemuck::bytes_of(&m));
             redraw.push((c, Frustum::new(&m)));
         }
@@ -555,7 +605,7 @@ impl Renderer {
         let size = self.quality.shadow_size.max(1) as f32;
         let data = FrameData {
             view_proj,
-            inv_view_proj: view_proj.inverse(),
+            inv_view_proj,
             reproject,
             shadow: std::array::from_fn(|i| self.cascades[i].matrix * Mat4::from_translation((scene.eye - self.cascades[i].eye).as_vec3())),
             shadow_texel: Vec4::from_array(std::array::from_fn(|i| CASCADE_REACH[i] * 2.0 / size)),
@@ -575,8 +625,10 @@ impl Renderer {
             viewport: Vec4::new(w as f32, h as f32, 1.0 / w as f32, 1.0 / h as f32),
             weather: Vec4::new(scene.wind, scene.clouds, scene.submerged as f32, scene.exposure),
             storm: Vec4::new(scene.rain, scene.snow, scene.flash, count as f32),
-            frame_index: [self.frame, self.settled, 0, 0],
-            jitter: Vec4::new(jit.x * 0.5, -jit.y * 0.5, 0.0, 0.0),
+            // Without temporal accumulation, changing the noise phase
+            // makes an otherwise static frame (including shadows) flicker.
+            frame_index: [if self.quality.taa { self.frame } else { 0 }, self.settled, scene.dimension as u32, self.targets.finish_flags],
+            jitter: Vec4::new(jit.x * 0.5, -jit.y * 0.5, stationary as u8 as f32, (stationary && last_vp == steady) as u8 as f32),
             wash: Vec4::from_array(scene.wash),
             r0,
             rx,
@@ -591,22 +643,29 @@ impl Renderer {
         let set = ViewSet { cam_block, cam_frac, main: Frustum::new(&steady), shadows: &redraw, light: sky.light_dir };
         let began = std::time::Instant::now();
         let lists = self.terrain.prepare(&self.gpu, stream, &set);
+        if self.land_generation != self.terrain.generation {
+            self.land_generation = self.terrain.generation;
+            self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, [&self.tex_smp, &self.far_smp]);
+        }
+
         self.spent[1] = began.elapsed().as_secs_f32() * 1e3;
         let began = std::time::Instant::now();
-        self.encode(&lists, &redraw, out);
+        let frame = self.encode(&lists, &redraw, out);
         self.spent[2] = began.elapsed().as_secs_f32() * 1e3;
         self.frame = self.frame.wrapping_add(1);
-        self.settled += 1;
+        self.settled = self.settled.saturating_add(1);
+        frame
     }
 
-    fn encode(&mut self, lists: &DrawLists, redraw: &[(usize, Frustum)], out: &wgpu::TextureView) {
+    fn encode(&mut self, lists: &DrawLists, redraw: &[(usize, Frustum)], out: &wgpu::TextureView) -> Frame {
         let g = &self.gpu;
         let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
-        let set = self.timing.as_ref().map(|t| &t.set);
+        let set = self.timing.as_ref().filter(|t| self.measure && t.busy.lock().unwrap().is_none()).map(|t| &t.set);
         let rstamp = |first: Option<u32>, last: Option<u32>| {
             (first.is_some() || last.is_some()).then_some(()).and(set).map(|s| wgpu::RenderPassTimestampWrites { query_set: s, beginning_of_pass_write_index: first, end_of_pass_write_index: last })
         };
-        {
+        let expand = self.terrain.needs_expansion();
+        if expand {
             let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("expand"),
                 timestamp_writes: set.map(|s| wgpu::ComputePassTimestampWrites { query_set: s, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) }),
@@ -729,22 +788,38 @@ impl Renderer {
 
         // Read stage times back without ever waiting on them.
         let mut map = false;
-        if let Some(tm) = &self.timing {
+        if let Some(tm) = &mut self.timing && self.measure {
             let mut b = tm.busy.lock().unwrap();
             if b.is_none() {
                 enc.resolve_query_set(&tm.set, 0..STAGES * 2, &tm.resolve, 0);
                 enc.copy_buffer_to_buffer(&tm.resolve, 0, &tm.read, 0, (STAGES * 16) as u64);
+                tm.stages = [expand, !redraw.is_empty(), true, lists.blend.count > 0, true];
                 *b = Some(false);
                 map = true;
             }
         }
-        g.queue.submit([enc.finish()]);
-        if map {
+        Frame { encoder: enc, readback: map }
+    }
+
+    pub fn submit(&mut self, frame: Frame) {
+        let submission = self.gpu.queue.submit([frame.encoder.finish()]);
+        if frame.readback {
             let tm = self.timing.as_ref().unwrap();
             let flag = tm.busy.clone();
             tm.read.slice(..(STAGES * 16) as u64).map_async(wgpu::MapMode::Read, move |r| {
                 *flag.lock().unwrap() = if r.is_ok() { Some(true) } else { None };
             });
+        }
+        // A window's swap chain bounds the queue. Offscreen tests have no
+        // such backpressure and can otherwise keep hundreds of frames of
+        // transient buffers alive, especially when the GPU is busy.
+        if self.gpu.offscreen {
+            let oldest = self.pending[0].take();
+            self.pending[0] = self.pending[1].take();
+            self.pending[1] = submission;
+            if oldest.is_some() {
+                self.gpu.device.poll(wgpu::PollType::Wait { submission_index: oldest, timeout: None }).expect("finish offscreen submission");
+            }
         }
     }
 
@@ -756,9 +831,11 @@ impl Renderer {
             return;
         }
         if let Ok(range) = tm.read.slice(..(STAGES * 16) as u64).get_mapped_range() {
-            let v: Vec<u64> = range.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
-            let ms = |a: usize| v[a + 1].saturating_sub(v[a]) as f32 * tm.period * 1e-6;
-            // Skipped stages keep old timestamps, so ignore impossible spans.
+            let stamp = |i: usize| u64::from_le_bytes(range[8 * i..8 * i + 8].try_into().unwrap());
+            let ms = |a: usize| if tm.stages[a / 2] {
+                stamp(a + 1).saturating_sub(stamp(a)) as f32 * tm.period * 1e-6
+            } else { 0.0 };
+            // Skipped passes and invalid samples must not inflate GPU time.
             let ok = |x: f32| if x < 200.0 { x } else { 0.0 };
             let n = GpuTimes { expand: ok(ms(0)), shadow: ok(ms(2)), opaque: ok(ms(4)), blend: ok(ms(6)), post: ok(ms(8)), total: 0.0 };
             let total = n.expand + n.shadow + n.opaque + n.blend + n.post;
@@ -832,7 +909,7 @@ fn make_shadows(gpu: &Gpu, layout: &wgpu::BindGroupLayout, size: u32) -> (wgpu::
             let buffer = gpu.buffer("cascade", 64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
             let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("cascade"), layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() }] });
             let view = map.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: i, array_layer_count: Some(1), ..Default::default() });
-            Cascade { matrix: Mat4::IDENTITY, eye: DVec3::ZERO, buffer, bind, view, fresh: false }
+            Cascade { matrix: Mat4::IDENTITY, eye: DVec3::ZERO, buffer, bind, view, fresh: false, updated: 0.0, forward: Vec3::ZERO, light: Vec3::ZERO, dirty: true }
         })
         .collect();
     (map, list)
@@ -853,7 +930,7 @@ fn bind_frame(gpu: &Gpu, layout: &wgpu::BindGroupLayout, buf: &wgpu::Buffer, map
     })
 }
 
-fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu::Buffer, albedo: &wgpu::TextureView, surface: &wgpu::TextureView, smp: &wgpu::Sampler, plain: &wgpu::Sampler) -> wgpu::BindGroup {
+fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu::Buffer, albedo: &wgpu::TextureView, surface: &wgpu::TextureView, [smp, plain]: [&wgpu::Sampler; 2]) -> wgpu::BindGroup {
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("land"),
         layout,
@@ -887,17 +964,23 @@ fn upload_materials(gpu: &Gpu) -> (wgpu::TextureView, wgpu::TextureView) {
         })
     };
     let (a, s) = (make("albedo", Fmt::Rgba8UnormSrgb), make("surface", Fmt::Rgba8Unorm));
-    for (i, l) in layers.iter().enumerate() {
-        for (tex, mips) in [(&a, &l.color), (&s, &l.surface)] {
-            for (m, data) in mips.iter().enumerate() {
-                let size = (brush::SIZE >> m) as u32;
-                gpu.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture: tex, mip_level: m as u32, origin: wgpu::Origin3d { x: 0, y: 0, z: i as u32 }, aspect: wgpu::TextureAspect::All },
-                    data,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: Some(size) },
-                    wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-                );
+    // One upload per mip level instead of thousands of tiny writes. The
+    // scratch buffer shrinks in use as we walk down the chain.
+    let mut data = Vec::with_capacity(layers.len() * brush::SIZE * brush::SIZE * 4);
+    for m in 0..paint::mip_count() {
+        let size = (brush::SIZE >> m) as u32;
+        for (tex, color) in [(&a, true), (&s, false)] {
+            data.clear();
+            for layer in &layers {
+                let chain = if color { &layer.color } else { &layer.surface };
+                data.extend_from_slice(&chain[m as usize]);
             }
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: m, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: Some(size) },
+                wgpu::Extent3d { width: size, height: size, depth_or_array_layers: layers.len() as u32 },
+            );
         }
     }
     let arr = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
@@ -906,35 +989,33 @@ fn upload_materials(gpu: &Gpu) -> (wgpu::TextureView, wgpu::TextureView) {
 
 /// Tiling fractal noise shared by clouds, water, stars and ground tint.
 fn noise_texture(gpu: &Gpu) -> wgpu::TextureView {
-    use rayon::prelude::*;
-    const N: usize = 512;
-    let px: Vec<u8> = (0..N * N)
-        .into_par_iter()
-        .flat_map_iter(|i| {
-            let (u, v) = ((i % N) as f32 / N as f32, (i / N) as f32 / N as f32);
-            let a = brush::fbm(u, v, 4, 6, 900) * 0.62 + 0.5;
-            let b = brush::fbm(u, v, 9, 5, 901) * 0.62 + 0.5;
-            [a, b, 0.0, 1.0].map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8)
-        })
-        .collect();
-    let t = gpu.target("noise", N as u32, N as u32, Fmt::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
-    gpu.queue.write_texture(t.as_image_copy(), &px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N as u32 * 4), rows_per_image: None }, t.size());
+    const N: u32 = 512;
+    let px = paint::noise_rg(N as usize);
+    let t = gpu.target("noise", N, N, Fmt::Rg8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    gpu.queue.write_texture(t.as_image_copy(), &px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N * 2), rows_per_image: None }, t.size());
     view(&t)
 }
 
 impl Targets {
-    fn new(gpu: &Gpu, width: u32, height: u32, scale: f32, water: &wgpu::BindGroupLayout, post: &wgpu::BindGroupLayout, smp: &wgpu::Sampler) -> Targets {
+    fn new(gpu: &Gpu, width: u32, height: u32, quality: Quality, water: &wgpu::BindGroupLayout, post: &wgpu::BindGroupLayout, smp: &wgpu::Sampler) -> Targets {
         use wgpu::TextureUsages as U;
+        let max_dim = gpu.device.limits().max_texture_dimension_2d as f32;
+        let scale = quality.scale.min(max_dim / width.max(height).max(1) as f32);
         let w = ((width as f32 * scale) as u32).max(16);
         let h = ((height as f32 * scale) as u32).max(16);
-        let hdr = gpu.target("hdr", w, h, SCENE, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC);
-        let copy = gpu.target("hdr copy", w, h, SCENE, U::TEXTURE_BINDING | U::COPY_DST);
+        let hdr = gpu.target("hdr", w, h, gpu.scene_format(), U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC);
+        let copy = gpu.target("hdr copy", w, h, gpu.scene_format(), U::TEXTURE_BINDING | U::COPY_DST);
         let depth = view(&gpu.target("depth", w, h, DEPTH, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
-        let history = [0, 1].map(|_| view(&gpu.target("history", w, h, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)));
-        let bloom: Vec<_> = (1..=BLOOM_LEVELS as u32)
-            .filter(|i| (h >> i) >= 8)
-            .map(|i| view(&gpu.target("bloom", w >> i, h >> i, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)))
-            .collect();
+        // Preserve the bind layout with tiny placeholders for disabled
+        // effects. An ultrawide or portrait target must never reach 0 x n.
+        let (tw, th) = if quality.taa { (w, h) } else { (1, 1) };
+        let history = [0, 1].map(|_| view(&gpu.target("history", tw, th, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING)));
+        let bloom: Vec<_> = if quality.bloom {
+            (1..=BLOOM_LEVELS as u32).take_while(|i| (w.min(h) >> i) >= 8)
+                .map(|i| view(&gpu.target("bloom", w >> i, h >> i, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING))).collect()
+        } else {
+            vec![view(&gpu.target("bloom off", 1, 1, HDR, U::TEXTURE_BINDING))]
+        };
         let hdr_view = view(&hdr);
         let bind = |src: &wgpu::TextureView, aux: &wgpu::TextureView| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -963,7 +1044,11 @@ impl Targets {
         let down_bind = sources.map(|s| (0..bloom.len()).map(|i| bind(if i == 0 { s } else { &bloom[i - 1] }, &spare)).collect());
         let up_bind = (0..bloom.len().saturating_sub(1)).map(|i| bind(&bloom[i + 1], &spare)).collect();
         let final_bind = sources.map(|s| bind(s, &bloom[0]));
-        Targets { size: (w, h), hdr, copy, depth, hdr_view, history, bloom, water_bind, taa_bind, down_bind, up_bind, final_bind }
+        // Post-processing flags in Frame.frame_index.w. Use the actual
+        // target size, including device limits and fractional rounding.
+        let sharpen = quality.taa || (w, h) != (width, height);
+        let finish_flags = quality.bloom as u32 | ((sharpen as u32) << 1);
+        Targets { size: (w, h), finish_flags, hdr, copy, depth, hdr_view, history, bloom, water_bind, taa_bind, down_bind, up_bind, final_bind }
     }
 }
 

@@ -2,9 +2,14 @@
 //! there is no grid to memorise.
 
 use crate::block::{id, reg};
-use crate::inventory::Inventory;
 use crate::item::{ItemId, Stack, it};
 use std::sync::LazyLock;
+
+mod crafting;
+pub use crafting::{CraftStatus, Crafting};
+
+#[cfg(test)]
+mod transactions;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 pub enum Station {
@@ -190,35 +195,6 @@ fn build() -> Vec<Recipe> {
     v
 }
 
-impl Recipe {
-    pub fn craftable(&self, inv: &Inventory) -> bool {
-        self.needs.iter().all(|n| n.any.iter().map(|&i| inv.count(i)).sum::<u32>() >= n.n as u32)
-    }
-
-    /// Consume ingredients and add the result. Returns `false` and changes
-    /// nothing if something is missing or there is no room.
-    pub fn craft(&self, inv: &mut Inventory) -> bool {
-        if !self.craftable(inv) {
-            return false;
-        }
-        let backup = inv.clone();
-        for n in &self.needs {
-            let mut left = n.n as u32;
-            for &i in &n.any {
-                left -= inv.remove(i, left);
-                if left == 0 {
-                    break;
-                }
-            }
-        }
-        if inv.add(self.out) > 0 {
-            *inv = backup;
-            return false;
-        }
-        true
-    }
-}
-
 /// What a kiln makes of an item, and how many seconds that takes.
 pub fn smelt(i: ItemId) -> Option<(ItemId, f32)> {
     Some(match i {
@@ -254,42 +230,49 @@ pub fn fuel(i: ItemId) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::item::{Use, item};
+    use crate::block::{Tool, with_meta};
+    use crate::inventory::Inventory;
+    use crate::item::{Use, drops, item};
     use std::collections::HashSet;
 
-    /// Starting from what the world gives bare hands, everything craftable
-    /// must eventually be reachable.
+    /// Assume renewable resources, but no equipment, prebuilt stations or ruin
+    /// loot. Exercise actual drops and harvest tiers rather than granting ore,
+    /// planks or intact dye plants just because the world contains the block.
     #[test]
     fn progression_has_no_dead_ends() {
-        let mut have: HashSet<u16> = [
-            id::LANTERN_LOG, id::DUSK_LOG, id::CINDER_LOG, id::RIME_LOG, id::FEN_LOG, id::DUSK_ROOT, id::FEN_ROOT, id::RUBBLE, id::CHALK, id::OCHRESTONE,
-            id::BASALT, id::MARBLE, id::CINDERROCK, id::CLAY, id::MUD, id::SAND, id::SALT, id::SUNBELL, id::DUSKBELL, id::EMBER_POPPY, id::SKYFLAX,
-            id::MOONTHISTLE, id::REED, id::GLOWCAP, id::SEA_RIBBON, it::FIBRE, it::FLINT, it::COAL, it::HIDE, it::DOWN, it::RAW_HAUNCH, it::RAW_FIN,
-            it::BARLEY_SHEAF, it::ROOT, it::BEANS, it::BRAMBLEBERRIES, it::LUMEN_DUST,
-        ]
-        .into();
-        // Seams open up as better picks arrive.
-        let gated = [
-            (1u8, vec![it::RAW_COPPER, id::DARKFELL, id::CRYSTAL_CYAN, id::CRYSTAL_ROSE]),
-            (2, vec![it::RAW_IRON]),
-            (3, vec![it::RAW_SUNMETAL, it::FELLSPAR]),
-            (4, vec![it::RAW_STARSTEEL]),
+        let wild = [
+            id::SCREE, id::FELLSTONE, id::DARKFELL, id::CHALK, id::OCHRESTONE, id::BASALT, id::MARBLE,
+            id::CINDERROCK, id::CLAY, id::MUD, id::SAND, id::SALT, id::SUNBELL, id::DUSKBELL, id::EMBER_POPPY,
+            id::SKYFLAX, id::MOONTHISTLE, id::REED, id::GLOWCAP, id::SEA_RIBBON, id::SUN_GRASS, id::EMBER_GRASS,
+            id::TEAL_GRASS, id::BRAMBLEBERRY, id::LUMEN_CAP, id::CRYSTAL_CYAN, id::CRYSTAL_ROSE, id::COAL_SEAM,
+            id::COPPER_SEAM, id::IRON_SEAM, id::SUNMETAL_SEAM, id::FELLSPAR_SEAM, id::STARSTEEL_SEAM,
         ];
+        // Creature spoils are the only non-block inputs.
+        let mut have: HashSet<ItemId> = [it::HIDE, it::DOWN, it::RAW_HAUNCH, it::RAW_FIN].into();
+        let reachable = |r: &Recipe, have: &HashSet<ItemId>| {
+            r.at.block().is_none_or(|b| have.contains(&b))
+                && r.needs.iter().all(|n| n.any.iter().any(|i| have.contains(i)))
+        };
         loop {
             let before = have.len();
-            let pick = have.iter().filter_map(|&i| match item(i).does { Use::Tool { tool: crate::block::Tool::Pick, tier } => Some(tier), _ => None }).max().unwrap_or(0);
-            for (t, list) in &gated {
-                if pick >= *t {
-                    have.extend(list);
+            let mut tools = vec![Stack::EMPTY];
+            tools.extend(have.iter().filter(|&&id| matches!(item(id).does, Use::Tool { .. })).map(|&id| Stack::new(id, 1)));
+            for tool in &tools {
+                for &b in wild.iter().chain(LOGS) {
+                    for roll in [0.0, 0.33, 0.99] {
+                        have.extend(drops(b, tool, || roll).into_iter().filter(|s| !s.is_empty()).map(|s| s.id));
+                    }
                 }
             }
+            if have.contains(&it::BARLEY_SEED) && tools.iter().any(|s| matches!(s.def().does, Use::Tool { tool: Tool::Spade | Tool::Sickle, .. })) {
+                have.extend(drops(with_meta(id::BARLEY, 7), &Stack::EMPTY, || 0.5).into_iter().map(|s| s.id));
+            }
             for r in RECIPES.iter() {
-                let station = r.at.block().is_none_or(|b| have.contains(&b));
-                if station && r.needs.iter().all(|n| n.any.iter().any(|i| have.contains(i))) {
+                if reachable(r, &have) {
                     have.insert(r.out.id);
                 }
             }
-            if have.contains(&id::KILN) {
+            if have.contains(&id::KILN) && have.iter().any(|&id| fuel(id).is_some()) {
                 let made: Vec<u16> = have.iter().filter_map(|&i| smelt(i).map(|s| s.0)).collect();
                 have.extend(made);
             }
@@ -298,7 +281,7 @@ mod tests {
             }
         }
         for r in RECIPES.iter() {
-            assert!(have.contains(&r.out.id), "{} can never be made", item(r.out.id).name);
+            assert!(reachable(r, &have), "{} can never be made", item(r.out.id).name);
         }
         assert!(have.contains(&it::STARSTEEL_PICK) && have.contains(&id::WAYSTONE));
     }

@@ -26,7 +26,7 @@ fn stars(dir: vec3<f32>) -> vec3<f32> {
             let d = length(p - c - 0.5 - (h - 0.5) * 0.5);
             let tw = 0.7 + 0.3 * sin(F.cam_frac.w * (1.0 + h.y * 3.0) + h.z * 40.0);
             let tint = mix(vec3<f32>(0.75, 0.85, 1.3), vec3<f32>(1.3, 0.95, 0.75), h.y);
-            out += tint * smoothstep(0.16, 0.0, d) * tw * (0.5 + h.z * 1.8);
+            out += tint * (1.0 - smoothstep(0.0, 0.16, d)) * tw * (0.5 + h.z * 1.8);
         }
     }
     // A pale river of dust across the sky.
@@ -54,7 +54,7 @@ fn moon(dir: vec3<f32>, m: vec4<f32>, tint: vec3<f32>, seed: f32) -> vec4<f32> {
     let mare = textureSampleLevel(noise_tex, noise_smp, uv, 0.0).r;
     let pock = textureSampleLevel(noise_tex, noise_smp, uv * 4.0, 0.0).g;
     let c3 = tint * (0.55 + 0.65 * mare + 0.25 * pock) * (lit * 1.25 + 0.012);
-    return vec4<f32>(c3, smoothstep(1.0, 0.965, r) * mix(0.35, 1.0, lit));
+    return vec4<f32>(c3, (1.0 - smoothstep(0.965, 1.0, r)) * mix(0.35, 1.0, lit));
 }
 
 // Curtains of light over cold country at night.
@@ -77,11 +77,29 @@ fn sky_full(dir: vec3<f32>, detail: bool) -> vec3<f32> {
     var c = atmosphere(dir);
     let night = F.fog.w;
     let above = smoothstep(-0.02, 0.06, dir.y);
+    let cinder = F.frame_index.z == 1u;
+    let skyreach = F.frame_index.z == 2u;
+    // Looking down between islands reveals a rolling cloud sea. Sample it
+    // in world space so it moves past the player during flight.
+    if skyreach && dir.y < -0.01 {
+        let depth = max(80.0, world_y(vec3<f32>(0.0)) + 155.0);
+        let under = world_xz(vec3<f32>(0.0)) + dir.xz * depth / max(-dir.y, 0.02);
+        let swell = textureSampleLevel(noise_tex, noise_smp, under * 0.00052 + F.cam_frac.w * 0.0009, 0.0).r;
+        let billow = textureSampleLevel(noise_tex, noise_smp, under * 0.002 - F.cam_frac.w * 0.0012, 0.0).g;
+        let layer = smoothstep(0.31, 0.77, swell * 0.74 + billow * 0.26);
+        let below = mix(F.zenith.rgb * 0.65, F.horizon.rgb * 1.26, layer);
+        c = mix(c, below, smoothstep(0.01, 0.45, -dir.y));
+    }
     if detail && night > 0.01 {
         c += stars(dir) * night * above;
-        c += aurora(dir) * night * F.moon_b.w * 0.0;
+        if skyreach { c += aurora(dir) * night; }
     }
-    if detail {
+    if detail && cinder {
+        let s = dot(dir, F.sun_dir.xyz);
+        let ring = smoothstep(0.991, 0.996, s) - smoothstep(0.997, 0.998, s);
+        c = mix(c, vec3<f32>(0.045, 0.008, 0.02), smoothstep(0.996, 0.998, s) * above);
+        c += vec3<f32>(2.8, 0.75, 0.14) * ring * above;
+    } else if detail {
         let a = moon(dir, F.moon_a, vec3<f32>(0.86, 0.90, 1.0), 0.31);
         c = mix(c, c * 0.25 + a.rgb * mix(0.55, 1.5, night), a.a * above * mix(0.55, 1.0, night));
         let b = moon(dir, F.moon_b, vec3<f32>(1.0, 0.62, 0.60), 0.77);
@@ -105,7 +123,7 @@ fn sky_full(dir: vec3<f32>, detail: bool) -> vec3<f32> {
                 var cc = F.ambient_up.rgb * 0.62 + F.horizon.rgb * 0.22 + day * (0.35 + 0.9 * lit) + F.glow.rgb * rim * lit * 0.55;
                 cc *= 1.0 - 0.45 * F.storm.x;
                 cc += vec3<f32>(0.7, 0.75, 1.0) * F.storm.z;
-                let fade = smoothstep(0.012, 0.16, dir.y) * smoothstep(9000.0, 3500.0, t);
+                let fade = smoothstep(0.012, 0.16, dir.y) * (1.0 - smoothstep(3500.0, 9000.0, t));
                 c = mix(c, cc, d * fade * 0.92);
             }
         }

@@ -1,8 +1,9 @@
 //! Drawing tools for the texture painter. Everything tiles.
 
+#[cfg(test)]
 use fellspar_core::noise::{mix, unit};
 
-pub const SIZE: usize = 128;
+pub const SIZE: usize = 32;
 pub type Rgb = [f32; 3];
 
 /// A surface being painted: colour, opacity, relief, polish and glow.
@@ -33,24 +34,8 @@ pub fn blend(a: Rgb, b: Rgb, t: f32) -> Rgb {
 pub fn tone(c: Rgb, k: f32) -> Rgb {
     [c[0] * k, c[1] * k, c[2] * k]
 }
-#[inline]
-pub fn step(a: f32, b: f32, x: f32) -> f32 {
-    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-/// Three-stop ramp: dark at 0, mid at 0.5, light at 1.
-pub fn ramp(p: &[Rgb; 3], t: f32) -> Rgb {
-    if t < 0.5 { blend(p[0], p[1], t * 2.0) } else { blend(p[1], p[2], t * 2.0 - 1.0) }
-}
-pub fn pal(d: u32, m: u32, l: u32) -> [Rgb; 3] {
-    [hex(d), hex(m), hex(l)]
-}
-#[inline]
-pub fn rnd(a: i32, b: i32, s: u32) -> f32 {
-    unit(mix(a, 0, b, s))
-}
-
 /// Tiling gradient noise, about -1..1. `n` is the number of cells per tile.
+#[cfg(test)]
 pub fn noise(u: f32, v: f32, n: i32, seed: u32) -> f32 {
     let (x, y) = (u * n as f32, v * n as f32);
     let (x0, y0) = (x.floor(), y.floor());
@@ -68,6 +53,7 @@ pub fn noise(u: f32, v: f32, n: i32, seed: u32) -> f32 {
     lerp(a, b, sv) * 1.5
 }
 
+#[cfg(test)]
 pub fn fbm(u: f32, v: f32, n: i32, oct: u32, seed: u32) -> f32 {
     let (mut s, mut a, mut t, mut f) = (0.0, 1.0, 0.0, n);
     for o in 0..oct {
@@ -77,39 +63,6 @@ pub fn fbm(u: f32, v: f32, n: i32, oct: u32, seed: u32) -> f32 {
         f *= 2;
     }
     s / t
-}
-
-/// Nearest point of a tiling jittered grid.
-#[derive(Clone, Copy)]
-pub struct Cell {
-    /// Distance to the nearest and second nearest points, in cells.
-    pub f1: f32,
-    pub f2: f32,
-    pub id: u32,
-    /// Offset from the nearest point.
-    pub dx: f32,
-    pub dy: f32,
-}
-pub fn cells(u: f32, v: f32, nx: i32, ny: i32, jitter: f32, seed: u32) -> Cell {
-    let (x, y) = (u * nx as f32, v * ny as f32);
-    let (ix, iy) = (x.floor() as i32, y.floor() as i32);
-    let mut c = Cell { f1: 9.0, f2: 9.0, id: 0, dx: 0.0, dy: 0.0 };
-    for oy in -1..=1 {
-        for ox in -1..=1 {
-            let (gx, gy) = (ix + ox, iy + oy);
-            let h = mix(gx.rem_euclid(nx), 2, gy.rem_euclid(ny), seed);
-            let px = gx as f32 + 0.5 + (unit(h) - 0.5) * jitter;
-            let py = gy as f32 + 0.5 + (unit(h.wrapping_mul(0x9E37_79B1)) - 0.5) * jitter;
-            let (dx, dy) = (x - px, y - py);
-            let d = (dx * dx + dy * dy).sqrt();
-            if d < c.f1 {
-                c = Cell { f1: d, f2: c.f1, id: h, dx, dy };
-            } else if d < c.f2 {
-                c.f2 = d;
-            }
-        }
-    }
-    c
 }
 
 /// Everything one pixel of a texture is made of.
@@ -168,57 +121,25 @@ impl Art {
         }
     }
 
-    /// Stamp a shape around (cx, cy). `f` gets offsets in tile units and
-    /// returns coverage and paint, or `None` outside. Wraps when `tile`.
-    pub fn stamp(&mut self, cx: f32, cy: f32, r: f32, tile: bool, f: impl Fn(f32, f32) -> Option<(f32, Px)>) {
-        let s = SIZE as f32;
-        let (x0, x1) = (((cx - r) * s).floor() as i32, ((cx + r) * s).ceil() as i32);
-        let (y0, y1) = (((cy - r) * s).floor() as i32, ((cy + r) * s).ceil() as i32);
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let (tx, ty) = if tile {
-                    (x.rem_euclid(SIZE as i32), y.rem_euclid(SIZE as i32))
-                } else if x < 0 || y < 0 || x >= SIZE as i32 || y >= SIZE as i32 {
-                    continue;
-                } else {
-                    (x, y)
-                };
-                let (dx, dy) = ((x as f32 + 0.5) / s - cx, (y as f32 + 0.5) / s - cy);
-                if let Some((k, p)) = f(dx, dy) {
-                    let i = ty as usize * SIZE + tx as usize;
-                    let k = k.clamp(0.0, 1.0);
-                    let under = self.alpha[i];
-                    // Colour spreads fully where nothing is painted yet, so
-                    // filtered edges never pick up black.
-                    let kc = if under < 0.01 { 1.0 } else { k };
-                    self.rgb[i] = blend(self.rgb[i], p.c, kc);
-                    self.alpha[i] = under + (p.a - under) * k;
-                    self.height[i] = lerp(self.height[i], p.h, k);
-                    self.gloss[i] = lerp(self.gloss[i], p.gloss, k);
-                    self.glow[i] = lerp(self.glow[i], p.glow, k);
-                }
-            }
-        }
-    }
-
-    /// Soft-edged curved stroke from `a` to `b`, tapering from `w0` to `w1`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn stroke(&mut self, a: [f32; 2], b: [f32; 2], bend: f32, w0: f32, w1: f32, tile: bool, paint: impl Fn(f32, f32) -> Px) {
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let len = (dx * dx + dy * dy).sqrt().max(1e-4);
-        let (nx, ny) = (-dy / len, dx / len);
-        let steps = (len * SIZE as f32 * 1.2).ceil() as i32;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let k = bend * (t * (1.0 - t)) * 4.0 * len;
-            let (px, py) = (a[0] + dx * t + nx * k, a[1] + dy * t + ny * k);
-            let w = lerp(w0, w1, t).max(0.3 / SIZE as f32);
-            self.stamp(px, py, w + 1.0 / SIZE as f32, tile, |ox, oy| {
-                let d = (ox * ox + oy * oy).sqrt();
-                let cov = ((w - d) * SIZE as f32 + 0.5).clamp(0.0, 1.0);
-                let side = (ox * nx + oy * ny) / w;
-                (cov > 0.0).then(|| (cov, paint(t, side)))
-            });
+    /// Light trapped by higher neighbors. Bake the short-range component
+    /// into solid materials so mortar, wood joints and rock clefts retain
+    /// their depth in the shade without any per-frame shadow samples.
+    pub(super) fn contact_shade(&mut self) {
+        let scale = self.relief.min(1.0);
+        let ring = |x: usize, y: usize, d: usize| {
+            let at = |u: usize, v: usize| self.height[(v % SIZE) * SIZE + u % SIZE];
+            (at(x + d, y) + at(x + SIZE - d, y) + at(x, y + d) + at(x, y + SIZE - d)) * 0.25
+        };
+        for (i, c) in self.rgb.iter_mut().enumerate() {
+            let (x, y) = (i % SIZE, i / SIZE);
+            let center = self.height[i];
+            let fine = ring(x, y, 1);
+            let wide = ring(x, y, 3);
+            // Compare against a wider ring as well as neighboring pixels.
+            // Suppress isolated noise and leave emissive paint untouched.
+            let step = (center * 0.60 + fine * 0.40 - wide) * scale;
+            let gain = (step * 0.54).clamp(-0.115, 0.055) * (1.0 - self.glow[i].min(1.0));
+            *c = tone(*c, 1.0 + gain);
         }
     }
 
@@ -242,19 +163,5 @@ impl Art {
             }
         }
         (col, sur)
-    }
-}
-
-/// Small deterministic generator for scattering shapes.
-pub struct Dice(pub u32);
-impl Dice {
-    pub fn f(&mut self) -> f32 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 17;
-        self.0 ^= self.0 << 5;
-        unit(self.0.wrapping_mul(0x9E37_79B1))
-    }
-    pub fn range(&mut self, a: f32, b: f32) -> f32 {
-        a + (b - a) * self.f()
     }
 }

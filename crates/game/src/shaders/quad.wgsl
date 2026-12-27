@@ -83,6 +83,9 @@ fn unpack(vid: u32) -> Corner {
     var out: Corner;
     let scale = f32(1u << s.level) * 0.125;
     out.rel = vec3<f32>(s.origin - F.cam_block.xyz) - F.cam_frac.xyz + p * scale;
+    // Distant pools are meshed at integer heights. Match the 7/8 surface
+    // of a still fluid after scaling so every ring meets the same shore.
+    if fluid && s.level > 0u { out.rel.y -= 0.125; }
     out.light = nibbles(l[c]);
     out.ao = select(0.40 + 0.20 * f32(ao4[c]), 1.0, fluid);
     out.layer = layer;

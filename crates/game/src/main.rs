@@ -1,6 +1,7 @@
 mod audio;
 mod bench;
 mod headless;
+mod mark;
 mod models;
 mod paint;
 mod play;
@@ -9,6 +10,16 @@ mod render;
 mod window;
 
 use glam::DVec3;
+use fellspar_core::worldgen::Dimension;
+
+fn dimension_named(value: &str) -> Option<Dimension> {
+    match value.to_ascii_lowercase().as_str() {
+        "surface" => Some(Dimension::Surface),
+        "cinderdeep" | "cinder" => Some(Dimension::Cinder),
+        "skyreach" | "aether" => Some(Dimension::Aether),
+        _ => None,
+    }
+}
 
 pub fn save_png(path: &str, w: u32, h: u32, rgba: &[u8]) {
     let f = std::io::BufWriter::new(std::fs::File::create(path).expect("create png"));
@@ -40,7 +51,7 @@ fn parade(args: &[String]) {
     let mut x = -(kinds.len() as f32 - 1.0) * gap * 0.5;
     let back = opt::<f32>(args, "--back", if only.is_empty() { 17.0 } else { 6.0 });
     for k in &kinds {
-        let pose = models::Pose { age: 3.3, stride: opt(args, "--stride", 0.5), pace: 0.8, pitch: 0.0, hunting: k.traits().hostile, lunge: 0.0, seed: 0x9E37 };
+        let pose = models::Pose { age: 3.3, stride: opt(args, "--stride", 0.5), pace: 0.8, pitch: 0.0, hunting: k.traits().hostile, lunge: 0.0, seed: 0x9E37, ..Default::default() };
         let extra = if *k == Kind::Colossus { 1.0 } else { 0.0 };
         x += extra;
         st.stage.light = Vec4::new(1.0, 0.0, 0.0, 0.0);
@@ -57,8 +68,11 @@ fn shot(args: &[String]) {
     use fellspar_core::worldgen::surface::{Biome, find_biome};
     let cfg = fellspar_core::stream::StreamConfig { detail: opt(args, "--detail", 9.0), horizon: opt(args, "--horizon", 8192.0), ..Default::default() };
     let (w, h) = (opt(args, "--width", 1600), opt(args, "--height", 900));
-    let mut st = headless::Studio::new(opt(args, "--seed", 2026), w, h, cfg, render::Quality::default());
+    let dimension = dimension_named(&opt(args, "--dimension", String::from("surface"))).expect("dimension must be surface, cinderdeep or skyreach");
+    let mut st = headless::Studio::in_dimension(opt(args, "--seed", 2026), dimension, w, h, cfg, render::Quality::default());
+    let origin = if dimension == Dimension::Surface { DVec3::ZERO } else { st.world.generator.arrival() };
     let base = render::Scene {
+        dimension,
         fov_y: opt::<f32>(args, "--fov", 70.0).to_radians(),
         clouds: opt(args, "--clouds", 0.42),
         rain: opt(args, "--rain", 0.0),
@@ -69,7 +83,7 @@ fn shot(args: &[String]) {
     let mut take = |x: f64, z: f64, y: Option<f64>, up: f64, yaw: f32, pitch: f32, days: f64, path: &str| {
         let mut scene = render::Scene { eye: DVec3::new(x, 200.0, z), yaw: yaw.to_radians(), pitch: pitch.to_radians(), days, ..base };
         let t = st.settle(&scene);
-        let ground = st.world.sky_at(x as i32, z as i32).max(0) as f64;
+        let ground = st.world.sky_at(x.floor() as i32, z.floor() as i32).max(0) as f64;
         scene.eye.y = y.unwrap_or(ground + up);
         st.shoot(&scene, path);
         println!("{path} at {x:.0},{:.0},{z:.0} loaded in {t:?}", scene.eye.y);
@@ -78,9 +92,10 @@ fn shot(args: &[String]) {
     let tour: String = opt(args, "--tour", String::new());
     if tour.is_empty() {
         let y = opt(args, "--y", f64::NAN);
-        take(opt(args, "--x", 0.0), opt(args, "--z", 0.0), (!y.is_nan()).then_some(y), opt(args, "--up", 2.0), opt(args, "--yaw", 0.0), opt(args, "--pitch", -8.0), opt(args, "--time", 0.42), &args[2]);
+        take(opt(args, "--x", origin.x), opt(args, "--z", origin.z), (!y.is_nan()).then_some(y), opt(args, "--up", 2.0), opt(args, "--yaw", 0.0), opt(args, "--pitch", -8.0), opt(args, "--time", 0.42), &args[2]);
         return;
     }
+    assert_eq!(dimension, Dimension::Surface, "named biome tours are on the Surface");
     let generator = fellspar_core::worldgen::Generator::new(opt(args, "--seed", 2026));
     for (i, stop) in tour.split(',').enumerate() {
         let f: Vec<&str> = stop.trim().split(':').collect();
@@ -111,28 +126,41 @@ fn shot(args: &[String]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if matches!(args.get(1).map(String::as_str), Some("sheet" | "shot" | "icon" | "parade" | "sounds" | "review"))
+        && args.get(2).is_none_or(|a| a.starts_with("--")) {
+        eprintln!("{} needs an output path. Try 'fellspar help'.", args[1]);
+        std::process::exit(2);
+    }
     match args.get(1).map(String::as_str) {
         Some("sheet") => {
             let (w, h, px) = paint::contact_sheet(opt(&args, "--cols", 16), opt(&args, "--from", 0));
             save_png(&args[2], w, h, &px);
         }
         Some("icon") => {
-            let n = opt(&args, "--size", 1024usize);
-            save_png(&args[2], n as u32, n as u32, &paint::icon(n));
+            let n = opt(&args, "--size", 1024usize).clamp(1, 4096);
+            if args.iter().any(|a| a == "--wordmark") {
+                let (h, pixels) = mark::lettering(n);
+                save_png(&args[2], n as u32, h as u32, &pixels);
+            } else {
+                save_png(&args[2], n as u32, n as u32, &mark::icon(n));
+            }
         }
         Some("shot") => shot(&args),
         Some("parade") => parade(&args),
         Some("sounds") => audio::export(std::path::Path::new(&args[2])).expect("write sounds"),
         Some("bench") => bench::run(args.iter().position(|a| a == "--json").and_then(|i| args.get(i + 1)).map(String::as_str), args.iter().any(|a| a == "--quick"), &opt(&args, "--only", String::new())),
         Some("probe") => bench::probe(),
+        Some("review") if args.len() > 2 => playtest::review(&args),
         Some("playtest") => std::process::exit(playtest::run(args.get(2).map(Into::into)) as i32),
         Some("help" | "--help" | "-h") => println!(
             "fellspar                      play\n\
-             fellspar shot <file.png>      render one view, or --tour a list of regions\n\
+             fellspar shot <file.png>      render a view with --dimension surface|cinderdeep|skyreach or --tour a list of regions\n\
              fellspar parade <file.png>    render every creature\n\
              fellspar sheet <file.png>     render every texture\n\
+             fellspar icon <file.png>      paint the app icon or --wordmark at --size pixels wide\n\
              fellspar sounds <folder>      write every sound effect and some music as WAV\n\
-             fellspar bench [--json f]     measure speed\n\
+             fellspar bench [--json f]     measure speed, or use --only play for all three dimensions\n\
+             fellspar review <folder>      inspect menus and gameplay at --width, --height and --zoom\n\
              fellspar playtest [folder]    play through the game automatically and check it"
         ),
         // Anything unfamiliar is a mistake, never a reason to open a window.

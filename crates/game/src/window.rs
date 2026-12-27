@@ -1,12 +1,12 @@
 //! The real window: events in, frames out.
 
 use crate::audio::Audio;
-use crate::play::game::Game;
+use crate::play::game::{Game, Screen};
 use crate::play::settings::{Settings, home};
 use crate::render::gpu::Gpu;
 use glam::vec2;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -21,6 +21,7 @@ struct Live {
     last: Instant,
     grabbed: bool,
     focused: bool,
+    occluded: bool,
     vsync: bool,
     fullscreen: bool,
 }
@@ -28,11 +29,40 @@ struct Live {
 #[derive(Default)]
 struct App {
     live: Option<Live>,
-    failed: Option<String>,
+    exit: ExitState,
     /// Close by itself after this many seconds, for smoke tests.
     limit: Option<f32>,
     started: Option<Instant>,
     frames: u32,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+enum ExitState {
+    #[default]
+    Running,
+    Closed,
+    Failed(String),
+}
+
+impl ExitState {
+    /// Only a vetoed request can leave the game running for another attempt.
+    fn request(&mut self, checkpoint: impl FnOnce() -> bool) -> bool {
+        if *self == Self::Running && checkpoint() {
+            *self = Self::Closed;
+        }
+        *self != Self::Running
+    }
+
+    /// Destruction and loop exit cannot be cancelled. Record even a failed
+    /// attempt so a second notification cannot rewrite the last good save.
+    fn finish(&mut self, checkpoint: impl FnOnce() -> bool) {
+        if !self.request(checkpoint) {
+            let message = "Fellspar is already closing. The final world save failed.";
+            // AppKit may terminate the process without returning from run_app.
+            eprintln!("{message}");
+            *self = Self::Failed(message.into());
+        }
+    }
 }
 
 /// Open the window and run until the player quits.
@@ -40,11 +70,16 @@ pub fn run(limit: Option<f32>) -> Result<(), String> {
     let events = EventLoop::new().map_err(|e| e.to_string())?;
     events.set_control_flow(ControlFlow::Poll);
     let mut app = App { limit, ..Default::default() };
-    events.run_app(&mut app).map_err(|e| e.to_string())?;
+    let result = events.run_app(&mut app);
+    app.finish();
+    result.map_err(|e| e.to_string())?;
     if let (Some(_), Some(t)) = (app.limit, app.started) {
         println!("{} frames in {:.1} s", app.frames, t.elapsed().as_secs_f32());
     }
-    app.failed.map_or(Ok(()), Err)
+    match app.exit {
+        ExitState::Failed(e) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn present_mode(surface: &wgpu::Surface, adapter: &wgpu::Adapter, vsync: bool) -> wgpu::PresentMode {
@@ -60,6 +95,8 @@ impl Live {
         let root = home();
         let settings = Settings::load(&root);
         let attrs = Window::default_attributes().with_title("Fellspar").with_inner_size(winit::dpi::LogicalSize::new(1440.0, 860.0)).with_min_inner_size(winit::dpi::LogicalSize::new(720.0, 460.0));
+        #[cfg(not(target_os = "macos"))]
+        let attrs = attrs.with_window_icon(winit::window::Icon::from_rgba(crate::mark::icon(64), 64, 64).ok());
         let window = Arc::new(events.create_window(attrs).map_err(|e| e.to_string())?);
         let size = window.inner_size();
         let (gpu, surface) = Gpu::new(Some(window.clone()))?;
@@ -74,7 +111,7 @@ impl Live {
         surface.configure(&gpu.device, &config);
         let vsync = settings.vsync;
         let game = Game::new(gpu, config.format, (config.width, config.height), settings, root, Audio::open());
-        Ok(Live { window, surface, config, game, last: Instant::now(), grabbed: false, focused: true, vsync, fullscreen: false })
+        Ok(Live { window, surface, config, game, last: Instant::now(), grabbed: false, focused: true, occluded: false, vsync, fullscreen: false })
     }
 
     fn configure(&self) {
@@ -83,7 +120,7 @@ impl Live {
 
     /// Hide and lock the pointer while looking around.
     fn grab(&mut self) {
-        let want = self.focused && !self.game.wants_pointer();
+        let want = self.focused && !self.occluded && !self.game.wants_pointer();
         if want == self.grabbed {
             return;
         }
@@ -92,16 +129,15 @@ impl Live {
             let _ = self.window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
         } else {
             let _ = self.window.set_cursor_grab(CursorGrabMode::None);
-            // Reappear in the middle, not wherever it was hidden.
-            let _ = self.window.set_cursor_position(winit::dpi::PhysicalPosition::new(self.config.width as f64 * 0.5, self.config.height as f64 * 0.5));
+            // Opening a menu can recenter the pointer. Switching apps must not.
+            if self.focused && !self.occluded {
+                let _ = self.window.set_cursor_position(winit::dpi::PhysicalPosition::new(self.config.width as f64 * 0.5, self.config.height as f64 * 0.5));
+            }
         }
         self.window.set_cursor_visible(!want);
     }
 
     fn draw(&mut self) {
-        let now = Instant::now();
-        let dt = (now - self.last).as_secs_f32().min(0.25);
-        self.last = now;
         if self.game.settings.vsync != self.vsync {
             self.vsync = self.game.settings.vsync;
             self.config.present_mode = present_mode(&self.surface, &self.game.renderer.gpu.adapter, self.vsync);
@@ -127,6 +163,10 @@ impl Live {
             }
         };
         let view = frame.texture.create_view(&Default::default());
+        // Include time waiting for the drawable and any skipped acquisitions.
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f32();
+        self.last = now;
         self.game.frame(dt, &view);
         self.window.pre_present_notify();
         self.game.renderer.gpu.queue.present(frame);
@@ -136,28 +176,63 @@ impl Live {
     }
 }
 
+impl App {
+    fn request_exit(&mut self, events: &ActiveEventLoop) {
+        let Some(l) = &mut self.live else { return };
+        if self.exit.request(|| l.game.shut_down()) {
+            events.exit();
+        } else {
+            // The player can retry. An expired timer must not retry every frame.
+            self.limit = None;
+            l.grab();
+            l.window.request_redraw();
+        }
+    }
+
+    fn finish(&mut self) {
+        // macOS Quit (including Command-Q and the Dock) can skip CloseRequested.
+        // Game::shut_down joins the pending autosave before writing the last tick.
+        if let Some(l) = &mut self.live {
+            self.exit.finish(|| l.game.shut_down());
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
-        if self.live.is_none() {
+        if self.live.is_none() && self.exit == ExitState::Running {
             match Live::open(events) {
                 Ok(l) => {
                     self.live = Some(l);
                     self.started = Some(Instant::now());
                 }
                 Err(e) => {
-                    self.failed = Some(e);
+                    self.exit = ExitState::Failed(e);
                     events.exit();
                 }
             }
         }
     }
 
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, e: WindowEvent) {
         let Some(l) = &mut self.live else { return };
+        // winit can still deliver queued redraws after events.exit().
+        if self.exit != ExitState::Running || id != l.window.id() {
+            return;
+        }
+        // Wake a paced menu immediately on a click or keystroke. A held
+        // button and a moving cursor can use the regular menu cadence.
+        if matches!(e, WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }) {
+            if !l.focused || l.occluded {
+                return;
+            }
+            l.window.request_redraw();
+        }
         let input = &mut l.game.input;
         match e {
-            WindowEvent::CloseRequested => {
-                l.game.shut_down();
+            WindowEvent::CloseRequested => self.request_exit(events),
+            WindowEvent::Destroyed => {
+                self.finish();
                 events.exit();
             }
             WindowEvent::Resized(s) => {
@@ -167,11 +242,26 @@ impl ApplicationHandler for App {
                     l.game.resize(s.width, s.height);
                 }
             }
+            WindowEvent::Occluded(hidden) => {
+                l.occluded = hidden;
+                l.last = Instant::now();
+                if hidden {
+                    l.game.lost_focus();
+                } else {
+                    l.window.request_redraw();
+                }
+                l.grab();
+            }
             WindowEvent::Focused(f) => {
                 l.focused = f;
+                l.last = Instant::now();
                 if !f {
-                    input.release_all();
+                    l.game.lost_focus();
                 }
+                l.grab();
+                let active = f || self.limit.is_some();
+                events.set_control_flow(if active { ControlFlow::Poll } else { ControlFlow::Wait });
+                l.window.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(k) = event.physical_key {
@@ -187,7 +277,8 @@ impl ApplicationHandler for App {
                 }
                 if event.state == ElementState::Pressed {
                     // Shortcuts are not typing.
-                    let command = l.game.input.down(KeyCode::SuperLeft) || l.game.input.down(KeyCode::ControlLeft);
+                    let command = [KeyCode::SuperLeft, KeyCode::SuperRight, KeyCode::ControlLeft, KeyCode::ControlRight]
+                        .iter().any(|k| l.game.input.down(*k));
                     if let (Some(t), false) = (&event.text, command) {
                         l.game.input.text.push_str(t);
                     }
@@ -210,12 +301,13 @@ impl ApplicationHandler for App {
                 };
             }
             WindowEvent::RedrawRequested => {
-                l.draw();
-                self.frames += 1;
+                if !l.occluded {
+                    l.draw();
+                    self.frames += 1;
+                }
                 let over = self.limit.zip(self.started).is_some_and(|(s, t)| t.elapsed().as_secs_f32() > s);
                 if l.game.quit || over {
-                    l.game.shut_down();
-                    events.exit();
+                    self.request_exit(events);
                 }
             }
             _ => {}
@@ -223,16 +315,109 @@ impl ApplicationHandler for App {
     }
 
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, e: DeviceEvent) {
-        if let (Some(l), DeviceEvent::MouseMotion { delta }) = (&mut self.live, e) {
-            if l.grabbed {
-                l.game.input.look += vec2(delta.0 as f32, delta.1 as f32);
-            }
+        if let (Some(l), DeviceEvent::MouseMotion { delta }) = (&mut self.live, e)
+            && self.exit == ExitState::Running && l.grabbed && l.focused {
+            l.game.input.look += vec2(delta.0 as f32, delta.1 as f32);
         }
     }
 
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        if let Some(l) = &self.live {
-            l.window.request_redraw();
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if self.exit != ExitState::Running {
+            return;
         }
+        let Some(l) = &mut self.live else { return };
+        if !l.focused || l.occluded {
+            if let Some((limit, start)) = self.limit.zip(self.started) {
+                let remaining = limit - start.elapsed().as_secs_f32();
+                if remaining > 0.0 {
+                    events.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_secs_f32(remaining.min(10.0))));
+                } else {
+                    self.request_exit(events);
+                }
+            } else {
+                events.set_control_flow(ControlFlow::Wait);
+            }
+            return;
+        }
+        if let Some(interval) = menu_interval(l.game.screen) {
+            let next = l.last + interval;
+            if Instant::now() < next {
+                events.set_control_flow(ControlFlow::WaitUntil(next));
+                return;
+            }
+        }
+        events.set_control_flow(ControlFlow::Poll);
+        l.window.request_redraw();
     }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.finish();
+    }
+}
+
+/// No artificial wait in gameplay, inventory or loading. The title still
+/// pans at 60 Hz. A paused world only needs to respond to the pointer.
+fn menu_interval(screen: Screen) -> Option<Duration> {
+    let hz = match screen {
+        Screen::Title | Screen::Worlds | Screen::NewWorld | Screen::Settings(_) => 60,
+        Screen::Pause | Screen::ReadFailure | Screen::Guide(_) | Screen::Atlas | Screen::Waystones(_) | Screen::Fallen => 30,
+        _ => return None,
+    };
+    Some(Duration::from_secs_f64(1.0 / hz as f64))
+}
+
+#[test]
+fn gameplay_and_loading_are_never_paced_by_menu_timers() {
+    for s in [Screen::Play, Screen::Satchel, Screen::Machine((1, 2, 3)), Screen::Arriving, Screen::Console] {
+        assert_eq!(menu_interval(s), None);
+    }
+    assert!(menu_interval(Screen::Pause) > menu_interval(Screen::Title));
+}
+
+#[test]
+fn failed_close_can_be_retried_but_success_is_final() {
+    let mut exit = ExitState::Running;
+    assert!(!exit.request(|| false));
+    assert_eq!(exit, ExitState::Running);
+    assert!(exit.request(|| true));
+    assert!(exit.request(|| panic!("duplicate close")));
+    exit.finish(|| panic!("destroyed after close"));
+    exit.finish(|| panic!("loop exit after close"));
+    assert_eq!(exit, ExitState::Closed);
+}
+
+#[test]
+fn failed_terminal_save_is_not_retried_during_teardown() {
+    let mut exit = ExitState::Running;
+    exit.finish(|| false);
+    exit.finish(|| panic!("a second save could overwrite the last good checkpoint"));
+    assert!(matches!(exit, ExitState::Failed(_)));
+}
+
+#[test]
+fn native_quit_joins_autosave_and_restores_the_final_tick() {
+    use crate::play::session::Session;
+    use fellspar_core::player::Mode;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("fellspar-quit-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let settings = Settings { detail: 4.0, horizon: 512.0, ..Default::default() };
+    let mut world = Session::create(&dir, "Quit", 2026, Mode::Wander, &settings).unwrap();
+    world.sim.tick = 100;
+    world.sim.pin = Some((1, 2));
+    world.start_autosave();
+    world.sim.tick += 1;
+    world.sim.pin = Some((3, 4));
+    let mut exit = ExitState::Running;
+    exit.finish(|| world.save().is_ok());
+    assert_eq!(exit, ExitState::Closed);
+    exit.finish(|| panic!("loop exit after destruction"));
+    drop(world);
+
+    let resumed = Session::open(&dir, &settings).unwrap();
+    assert_eq!(resumed.sim.tick, 101);
+    assert_eq!(resumed.sim.pin, Some((3, 4)));
+    drop(resumed);
+    fs::remove_dir_all(dir).unwrap();
 }

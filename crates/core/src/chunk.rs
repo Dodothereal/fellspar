@@ -231,7 +231,7 @@ impl Light {
         }
         if any < 16 {
             let mut b: Box<[u8; CS3 / 2]> = boxed();
-            for (d, p) in b.iter_mut().zip(src.chunks_exact(2)) {
+            for (d, p) in b.iter_mut().zip(src.as_chunks::<2>().0) {
                 *d = p[0] as u8 | (p[1] as u8) << 4;
             }
             return Light::Sun(b);

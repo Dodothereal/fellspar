@@ -1,6 +1,11 @@
 //! Repeatable measurements of every part that has to be fast.
 
+mod edits;
+mod play;
+mod submit;
+
 use crate::headless::Studio;
+use crate::render::terrain::TerrainStats;
 use crate::render::{Quality, Scene};
 use fellspar_core::block::{id, reg};
 use fellspar_core::chunk::*;
@@ -22,21 +27,17 @@ use std::time::{Duration, Instant};
 struct Report(Vec<(String, f64, &'static str)>);
 impl Report {
     fn add(&mut self, name: &str, v: f64, unit: &'static str) {
-        let shown = if v >= 1000.0 { format!("{v:.0}") } else if v >= 10.0 { format!("{v:.1}") } else { format!("{v:.3}") };
+        let shown = if v >= 1000.0 || unit == "frames" { format!("{v:.0}") } else if v >= 10.0 { format!("{v:.1}") } else { format!("{v:.3}") };
         println!("  {name:<58} {shown:>10} {unit}");
         self.0.push((name.into(), v, unit));
     }
 }
 
-/// Median of several timed runs, in seconds.
+/// Median in seconds. Use the upper middle sample for even counts, as in the release.
 fn median(n: usize, mut f: impl FnMut() -> f64) -> f64 {
     let mut v: Vec<f64> = (0..n).map(|_| f()).collect();
     v.sort_by(f64::total_cmp);
     v[n / 2]
-}
-
-fn secs_of(f: impl FnOnce()) -> f64 {
-    secs(f)
 }
 
 fn secs(f: impl FnOnce()) -> f64 {
@@ -45,11 +46,31 @@ fn secs(f: impl FnOnce()) -> f64 {
     t.elapsed().as_secs_f64()
 }
 
+// Check every frame, even during arrival and warm-up. A failed terrain
+// upload may succeed on a later frame and clear the clipping flag.
+fn check_geometry(stats: &TerrainStats, case: &str) {
+    assert!(!stats.clipped, "invalid benchmark ({case}): GPU terrain limit reached, geometry clipped ({stats:?})");
+}
+
+fn checked_frame(st: &mut Studio, scene: &Scene, case: &str) {
+    st.frame(scene);
+    check_geometry(&st.renderer.terrain.stats, case);
+}
+
+#[test]
+#[should_panic(expected = "geometry clipped")]
+fn reject_clipped_geometry() {
+    check_geometry(&TerrainStats { clipped: true, ..Default::default() }, "test");
+}
+
 pub fn run(json: Option<&str>, quick: bool, only: &str) {
     let mut r = Report(Vec::new());
     let _ = reg();
     let runs = if quick { 1 } else { 5 };
-    println!("{} threads available\n", std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let suite = if only.is_empty() { "all" } else { only };
+    let profile = if quick { "quick" } else { "full" };
+    println!("Benchmark {suite} ({profile}), {} threads available, {} streaming workers",
+        std::thread::available_parallelism().map_or(1, |n| n.get()), default_workers());
     if only.is_empty() || only == "land" {
         land(&mut r, runs);
     }
@@ -57,7 +78,7 @@ pub fn run(json: Option<&str>, quick: bool, only: &str) {
         creatures(&mut r, runs);
     }
     if only.is_empty() || only == "simulation" {
-        simulation(&mut r);
+        simulation(&mut r, runs);
     }
     if only.is_empty() || only == "load" {
         load(&mut r, runs);
@@ -67,6 +88,9 @@ pub fn run(json: Option<&str>, quick: bool, only: &str) {
     }
     if only.is_empty() || only == "same" {
         like_for_like(&mut r);
+    }
+    if only.is_empty() || only == "play" {
+        play::measure(&mut r, quick);
     }
     if let Some(p) = json {
         let rows: Vec<_> = r.0.iter().map(|(n, v, u)| serde_json::json!({ "name": n, "value": v, "unit": u })).collect();
@@ -177,19 +201,9 @@ fn creatures(r: &mut Report, runs: usize) {
     }
 }
 
-fn simulation(r: &mut Report) {
+fn simulation(r: &mut Report, runs: usize) {
     println!("\nWorld updates");
-    let mut sim = Sim::new(field(3), Player::new(DVec3::new(0.5, 0.0, 0.5), Mode::Shape));
-    sim.rules = Rules { spawns: false, weather: false, ..Default::default() };
-    // Light and stone placed alternately: the worst kind of edit.
-    let n = 4000;
-    let t = secs(|| {
-        for i in 0..n {
-            let (x, z) = (i * 7 % 60 - 30, i * 13 % 60 - 30);
-            sim.world.set(x, i % 9, z, if i & 1 == 0 { id::LANTERN_WARM } else { id::MARBLE });
-        }
-    });
-    r.add("set one block and repair its light", t / n as f64 * 1e6, "us");
+    edits::measure(r, runs);
     let mut sim = Sim::new(field(3), Player::new(DVec3::new(0.5, 0.0, 0.5), Mode::Shape));
     sim.rules = Rules { spawns: false, weather: false, ..Default::default() };
     for i in 0..24 {
@@ -227,7 +241,7 @@ fn load(r: &mut Report, runs: usize) {
 }
 
 fn frames(r: &mut Report, quick: bool) {
-    println!("\nFrames at 1920 x 1080, off screen, no frame cap");
+    println!("\nFrames at 1920 x 1080, off screen, no frame cap. FPS includes the final GPU wait.");
     let views = [
         ("meadow and sea", DVec3::new(-50.0, 24.0, -20.0), 0.6f32, -0.10f32),
         ("inside a dark forest", DVec3::new(1152.5, 42.0, -1535.5), 0.7, -0.05),
@@ -243,7 +257,7 @@ fn frames(r: &mut Report, quick: bool) {
             let mut s = Scene { eye, yaw, pitch, clock: 5.0, days: 0.40, ..Default::default() };
             st.settle(&s);
             for _ in 0..60 {
-                st.frame(&s);
+                checked_frame(&mut st, &s, name);
             }
             st.wait();
             let t = Instant::now();
@@ -251,7 +265,7 @@ fn frames(r: &mut Report, quick: bool) {
                 // A slow turn, so culling and lists change every frame.
                 s.yaw = yaw + i as f32 * 0.002;
                 s.clock += 0.004;
-                st.frame(&s);
+                checked_frame(&mut st, &s, name);
             }
             st.wait();
             let ms = t.elapsed().as_secs_f64() * 1e3 / count as f64;
@@ -260,21 +274,8 @@ fn frames(r: &mut Report, quick: bool) {
         }
         let hm = rates.len() as f64 / rates.iter().map(|v| 1.0 / v).sum::<f64>();
         r.add(&format!("{mode}: overall"), hm, "frames/s");
-        // What the processor spends, separate from the GPU.
         let s = Scene { eye: views[2].1, yaw: views[2].2, pitch: views[2].3, clock: 5.0, days: 0.40, ..Default::default() };
-        st.settle(&s);
-        let mut cpu = Vec::new();
-        for _ in 0..200 {
-            let t = Instant::now();
-            st.frame(&s);
-            cpu.push(t.elapsed().as_secs_f64() * 1e3);
-            st.wait();
-        }
-        cpu.sort_by(f64::total_cmp);
-        r.add(&format!("{mode}: processor time per frame"), cpu[cpu.len() / 2], "ms");
-        let t = &st.renderer.terrain.stats;
-        println!("   {} sections, {:.2} M quads on the GPU, {:.2} M drawn", t.sections, t.quads_total as f64 / 1e6, t.quads_drawn as f64 / 1e6);
-        println!("   {:?}", st.renderer.times);
+        submit::measure(r, &mut st, mode, s);
         if mode == "full quality" {
             flight(r, &mut st, quick);
             let (used, _) = st.renderer.terrain.memory();
@@ -296,13 +297,13 @@ fn like_for_like(r: &mut Report) {
             let mut s = Scene { eye, yaw, pitch, clock: 5.0, days: 0.40, horizon: 256.0, ..Default::default() };
             st.settle(&s);
             for _ in 0..80 {
-                st.frame(&s);
+                checked_frame(&mut st, &s, mode);
             }
             st.wait();
             let t = Instant::now();
             for i in 0..600 {
                 s.yaw = yaw + i as f32 * 0.002;
-                st.frame(&s);
+                checked_frame(&mut st, &s, mode);
             }
             st.wait();
             rates.push(600.0 / t.elapsed().as_secs_f64());
@@ -318,20 +319,29 @@ fn flight(r: &mut Report, st: &mut Studio, quick: bool) {
     st.settle(&s);
     // The first frame somewhere new uploads the whole view. In the game that is
     // hidden by the arrival screen, so report it on its own.
-    let arrive = secs_of(|| {
+    let arrive = secs(|| {
         st.frame(&s);
         st.wait();
     });
+    check_geometry(&st.renderer.terrain.stats, "flight arrival");
     r.add("first frame in a new place (whole view uploaded)", arrive * 1e3, "ms");
     for _ in 0..30 {
-        st.frame(&s);
+        checked_frame(st, &s, "flight warm-up");
     }
     st.wait();
-    let (speed, secs) = (120.0, if quick { 4.0 } else { 15.0 });
-    let mut times = Vec::new();
+    struct Sample {
+        ms: f64,
+        submit: f64,
+        stream: f32,
+        spent: [f32; 3],
+        eye: DVec3,
+        shadow_quads: u32,
+    }
+    let (speed, duration) = (120.0, if quick { 4.0 } else { 15.0 });
+    let mut samples = Vec::with_capacity((duration * 500.0) as usize);
     let (mut holes, began) = (0, Instant::now());
     let mut last = Instant::now();
-    while began.elapsed().as_secs_f64() < secs {
+    while began.elapsed().as_secs_f64() < duration {
         let dt = last.elapsed().as_secs_f64();
         last = Instant::now();
         s.eye.x += speed * dt;
@@ -339,25 +349,43 @@ fn flight(r: &mut Report, st: &mut Studio, quick: bool) {
         s.yaw = 1.19;
         s.clock += dt as f32;
         st.frame(&s);
+        let submit = last.elapsed().as_secs_f64() * 1e3;
         st.wait();
         let ms = last.elapsed().as_secs_f64() * 1e3;
-        times.push(ms);
-        if ms > 14.0 {
-            let s = st.renderer.spent;
-            println!("   {ms:5.1} ms frame: stream {:.1}, upload {:.1}, list {:.1}, encode {:.1}", st.streamed, s[0], s[1], s[2]);
-        }
+        check_geometry(&st.renderer.terrain.stats, "flight");
+        samples.push(Sample { ms, submit, stream: st.streamed, spent: st.renderer.spent, eye: s.eye, shadow_quads: st.renderer.terrain.stats.quads_shadow });
         holes += (st.stream.progress() < 0.5) as usize;
     }
+    // Console I/O during flight would change the next movement step. Wait
+    // time is wall time remaining after submission, not GPU execution time.
+    for f in samples.iter().filter(|f| f.ms > 14.0) {
+        let [upload, list, encode] = f.spent;
+        println!("   {:5.1} ms frame at x {:.1} z {:.1}: submit {:.1} (stream {:.1}, upload {upload:.1}, list {list:.1}, encode {encode:.1}), wait {:.1}, {} shadow quads",
+            f.ms, f.eye.x, f.eye.z, f.submit, f.stream, f.ms - f.submit, f.shadow_quads);
+    }
+    let mut times: Vec<_> = samples.iter().map(|f| f.ms).collect();
     times.sort_by(f64::total_cmp);
     let mean = times.iter().sum::<f64>() / times.len() as f64;
     r.add("flying 120 blocks/s over new land, average", 1000.0 / mean, "frames/s");
     r.add("flying 120 blocks/s, slowest 1% of frames", times[times.len() * 99 / 100], "ms");
     r.add("flying 120 blocks/s, slowest frame", times[times.len() - 1], "ms");
-    println!("   {holes} frames with less than half the land in place");
+    let p99 = |metric: fn(&Sample) -> f64| {
+        let mut values: Vec<_> = samples.iter().map(metric).collect();
+        values.sort_by(f64::total_cmp);
+        values[values.len() * 99 / 100]
+    };
+    r.add("flying 120 blocks/s, CPU submit p99", p99(|f| f.submit), "ms");
+    r.add("flying 120 blocks/s, GPU wait p99", p99(|f| f.ms - f.submit), "ms");
+    r.add("flying 120 blocks/s, streaming p99", p99(|f| f.stream as f64), "ms");
+    r.add("flying 120 blocks/s, upload p99", p99(|f| f.spent[0] as f64), "ms");
+    r.add("flying 120 blocks/s, sampled frames", times.len() as f64, "frames");
+    r.add("flying 120 blocks/s, frames over 16.67 ms", times.iter().filter(|&&ms| ms > 1000.0 / 60.0).count() as f64, "frames");
+    r.add("flying 120 blocks/s, less than half the land in place", holes as f64, "frames");
 }
 
 /// Separate vertex, pixel and full-screen costs by changing one thing at a time.
 pub fn probe() {
+    println!("Offscreen probe, cached (frozen view and clock). Mean frame time includes the final GPU wait.");
     let eye = DVec3::new(1280.5, 300.0, -511.5);
     let base = Scene { eye, yaw: 1.0, pitch: -0.22, clock: 5.0, days: 0.40, ..Default::default() };
     let full = Quality::default();
@@ -377,16 +405,18 @@ pub fn probe() {
         let mut st = Studio::new(2026, w, h, StreamConfig { detail, ..Default::default() }, q);
         st.settle(&scene);
         for _ in 0..80 {
-            st.frame(&scene);
+            checked_frame(&mut st, &scene, name);
         }
         st.wait();
+        let mut shadow_frames = 0;
         let t = Instant::now();
         for _ in 0..150 {
-            st.frame(&scene);
+            checked_frame(&mut st, &scene, name);
+            shadow_frames += usize::from(st.renderer.terrain.stats.quads_shadow > 0);
         }
         st.wait();
         let ms = t.elapsed().as_secs_f64() * 1e3 / 150.0;
         let g = st.renderer.times;
-        println!("{name:<34} {ms:6.2} ms   {:.2} M quads drawn, {:.2} M shadow   [shadow {:.2} opaque {:.2} blend {:.2} post {:.2}]", st.renderer.terrain.stats.quads_drawn as f64 / 1e6, st.renderer.terrain.stats.quads_shadow as f64 / 1e6, g.shadow, g.opaque, g.blend, g.post);
+        println!("{name:<34} {ms:6.2} ms   {:.2} M quads drawn, {:.2} M shadow   [shadow {:.2} opaque {:.2} blend {:.2} post {:.2}]   {shadow_frames}/150 frames drew terrain shadows", st.renderer.terrain.stats.quads_drawn as f64 / 1e6, st.renderer.terrain.stats.quads_shadow as f64 / 1e6, g.shadow, g.opaque, g.blend, g.post);
     }
 }

@@ -20,8 +20,8 @@ pub enum Use {
     Place(u16),
     Material,
     Tool { tool: Tool, tier: u8 },
-    /// Vigor restored, health restored.
-    Food { vigor: f32, heal: f32 },
+    /// Hunger restored, health restored.
+    Food { hunger: f32, heal: f32 },
     Wear { slot: Slot, guard: f32 },
     /// Sows a crop on tilled soil.
     Seed(u16),
@@ -62,6 +62,20 @@ impl Stack {
     pub fn stacks_with(&self, o: &Stack) -> bool {
         self.id == o.id && self.wear == o.wear
     }
+
+    /// Split off up to `n` items, retaining the exact wear on both pieces.
+    pub fn take(&mut self, n: u16) -> Stack {
+        let n = n.min(self.n);
+        if n == 0 {
+            return Stack::EMPTY;
+        }
+        let taken = Stack { n, ..*self };
+        self.n -= n;
+        if self.is_empty() {
+            *self = Stack::EMPTY;
+        }
+        taken
+    }
 }
 
 macro_rules! items {
@@ -71,6 +85,7 @@ macro_rules! items {
         enum Index { $($ID),* }
         /// Ids of items that are not blocks.
         pub mod it { $(pub const $ID: u16 = super::FIRST_ITEM + super::Index::$ID as u16;)* }
+        pub(crate) const ITEM_LIMIT: usize = FIRST_ITEM as usize + [$(it::$ID),*].len();
         fn written() -> Vec<ItemDef> {
             vec![$(ItemDef { key: stringify!($ID).to_ascii_lowercase(), name: $name.into(), does: $does, stack: $stack, wear: $wear }),*]
         }
@@ -81,8 +96,8 @@ const M: Use = Use::Material;
 const fn tool(tool: Tool, tier: u8) -> Use {
     Use::Tool { tool, tier }
 }
-const fn food(vigor: f32, heal: f32) -> Use {
-    Use::Food { vigor, heal }
+const fn food(hunger: f32, heal: f32) -> Use {
+    Use::Food { hunger, heal }
 }
 const fn wear(slot: Slot, guard: f32) -> Use {
     Use::Wear { slot, guard }
@@ -193,6 +208,20 @@ pub fn item(i: ItemId) -> &'static ItemDef {
     if i >= FIRST_ITEM { r.items.get((i - FIRST_ITEM) as usize).unwrap_or(&r.blocks[0]) } else { r.blocks.get(i as usize).unwrap_or(&r.blocks[0]) }
 }
 
+/// Extra hunger points spent before the visible meter. Cooking makes a
+/// longer-lasting trail meal. Medicine mends wounds without this reserve.
+pub fn saturation(i: ItemId) -> f32 {
+    match i {
+        it::BRAMBLEBERRIES | it::RAW_FIN | it::RAW_HAUNCH => 0.25,
+        it::ROAST_ROOT => 1.5,
+        it::BARLEY_LOAF => 2.0,
+        it::SMOKED_FIN => 3.0,
+        it::ROAST_HAUNCH => 4.0,
+        it::STEW => 6.0,
+        _ => 0.0,
+    }
+}
+
 pub fn item_by_key(key: &str) -> Option<ItemId> {
     let r = &*ITEMS;
     r.items
@@ -235,6 +264,17 @@ pub fn harvests(s: State, held: &Stack) -> bool {
     matches!(held.def().does, Use::Tool { tool, tier } if !held.is_empty() && tool == d.tool && tier >= d.tier)
 }
 
+/// Name the least expensive tool that actually yields drops. Keep the
+/// hint tied to the block and tool data when new materials are added.
+pub fn required_tool(s: State) -> Option<&'static str> {
+    let d = reg().def(s);
+    if d.tier == 0 { return None; }
+    ITEMS.items.iter().filter_map(|def| match def.does {
+        Use::Tool { tool, tier } if tool == d.tool && tier >= d.tier => Some((tier, def.name.as_str())),
+        _ => None,
+    }).min_by_key(|&(tier, _)| tier).map(|(_, name)| name)
+}
+
 /// Seconds to break a block with the held item, or `None` if it cannot be broken.
 pub fn break_time(s: State, held: &Stack) -> Option<f32> {
     let d = reg().def(s);
@@ -262,7 +302,10 @@ pub fn drops(s: State, held: &Stack, mut roll: impl FnMut() -> f32) -> Vec<Stack
     let b = id_of(s);
     let one = |i: ItemId| vec![Stack::new(i, 1)];
     // Between `lo` and `hi` of something.
-    let some = |i: ItemId, lo: u16, hi: u16, r: f32| vec![Stack::new(i, lo + ((r * (hi - lo + 1) as f32) as u16).min(hi - lo))];
+    let some = |i: ItemId, lo: u16, hi: u16, r: f32| {
+        let n = lo + ((r * (hi - lo + 1) as f32) as u16).min(hi - lo);
+        if n == 0 { Vec::new() } else { vec![Stack::new(i, n)] }
+    };
     let sickle = matches!(held.def().does, Use::Tool { tool: Tool::Sickle, .. }) && !held.is_empty();
     match b {
         id::AIR | id::WATER | id::EMBERFLOW | id::UNDERBONE | id::PUSHER_HEAD | id::WAYSTONE_TOP => Vec::new(),
@@ -317,6 +360,8 @@ pub fn drops(s: State, held: &Stack, mut roll: impl FnMut() -> f32) -> Vec<Stack
                 Vec::new()
             }
         }
+        // Cut the plants intact for loom dyes. Bare hands still strip fibre.
+        id::REED | id::SEA_RIBBON if sickle => one(b),
         id::REED => some(it::FIBRE, 1, 2, roll()),
         id::BRAMBLEBERRY => some(it::BRAMBLEBERRIES, 2, 4, roll()),
         id::SEA_RIBBON => one(it::FIBRE),
@@ -353,6 +398,8 @@ mod tests {
         assert!(break_time(id::FELLSTONE, &iron) < break_time(id::FELLSTONE, &flint));
         assert!(break_time(id::FELLSTONE, &flint) < break_time(id::FELLSTONE, &Stack::EMPTY));
         assert!(drops(id::FELLSPAR_SEAM, &flint, || 0.5).is_empty());
+        assert_eq!(required_tool(id::FELLSPAR_SEAM), Some("Iron Pick"));
+        assert_eq!(required_tool(id::FELLSTONE), None);
         assert_eq!(drops(id::FELLSPAR_SEAM, &iron, || 0.5)[0].id, it::FELLSPAR);
         assert_eq!(break_time(id::UNDERBONE, &iron), None);
     }
@@ -362,5 +409,21 @@ mod tests {
         for i in catalogue() {
             assert_eq!(item_by_key(&item(i).key), Some(i), "{}", item(i).key);
         }
+    }
+
+    #[test]
+    fn cutting_dyes_keeps_bare_hand_fibre_available() {
+        let sickle = Stack::new(it::FLINT_SICKLE, 1);
+        for plant in [id::REED, id::SEA_RIBBON] {
+            assert_eq!(drops(plant, &sickle, || 0.9), [Stack::new(plant, 1)]);
+            assert_eq!(drops(plant, &Stack::EMPTY, || 0.0), [Stack::new(it::FIBRE, 1)]);
+        }
+        assert_eq!(drops(id::REED, &Stack::EMPTY, || 0.9), [Stack::new(it::FIBRE, 2)]);
+    }
+
+    #[test]
+    fn unsuccessful_rolls_leave_no_empty_drops() {
+        assert!(drops(id::CRYSTAL_SPRIG, &Stack::EMPTY, || 0.0).is_empty());
+        assert_eq!(drops(id::GLOWMOSS, &Stack::EMPTY, || 0.0), [Stack::new(id::DARKFELL, 1)]);
     }
 }

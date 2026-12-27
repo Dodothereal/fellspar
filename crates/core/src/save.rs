@@ -8,13 +8,12 @@ use crate::block::{State, id_of, meta_of, reg, with_meta};
 use crate::chunk::*;
 use crate::item::{Stack, item, item_by_key};
 use crate::player::Player;
-use crate::resonance::Pos;
-use crate::sim::{Machine, Sim, Weather};
-use crate::world::World;
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::sim::{Realm, Sim};
+use crate::worldgen::Dimension;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -24,33 +23,65 @@ const REGION: i32 = 16;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Header {
+    #[serde(default)]
+    checkpoint: u64,
     pub name: String,
     pub seed: u64,
-    pub days: f64,
-    pub tick: u64,
-    pub weather: Weather,
+    // Flat so version-one saves still read as the Surface.
+    #[serde(flatten)]
+    pub realm: Realm,
+    #[serde(default)]
+    away: Vec<Realm>,
     pub player: Player,
     /// Item names by id at the time of saving.
     items: Vec<(u16, String)>,
-    machines: Vec<(Pos, Machine)>,
     /// Seconds since 1970, for sorting the world list.
     pub played: u64,
 }
 
-/// Edited sections of one column, already packed.
-#[derive(Clone, Default)]
-struct Packed(Vec<(u8, Vec<u8>)>);
+struct Checkpoint {
+    columns: Vec<(Arc<Column>, u32)>,
+    header: Header,
+}
 
-type Region = FxHashMap<(i32, i32), Packed>;
+#[must_use]
+pub struct SaveTask(Option<std::thread::JoinHandle<io::Result<()>>>);
+
+impl SaveTask {
+    pub fn finished(&self) -> bool {
+        self.0.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    pub fn finish(mut self) -> io::Result<()> {
+        self.0.take().unwrap().join().map_err(|_| io::Error::other("save worker stopped"))?
+    }
+}
+
+impl Drop for SaveTask {
+    fn drop(&mut self) {
+        if let Some(t) = self.0.take() { let _ = t.join(); }
+    }
+}
+
+mod checkpoint;
+mod upgrade;
+mod land;
+pub use checkpoint::WorldLock;
 
 /// Access to one world's folder. Shared with the workers that load land.
 pub struct Vault {
+    /// The player and all dimension metadata share one atomic world header.
+    root: PathBuf,
+    dimension: Dimension,
+    /// Region files and their block-name dictionary belong to one dimension.
     dir: PathBuf,
     /// Block ids as stored on disk, mapped to today's ids.
     from_disk: Vec<u16>,
-    regions: Mutex<FxHashMap<(i32, i32), Region>>,
-    /// Regions changed in memory but not yet written.
-    stale: Mutex<FxHashSet<(i32, i32)>>,
+    /// Append-only dictionary. A reordered registry never invalidates old regions.
+    to_disk: Vec<u16>,
+    land: land::Land,
+    /// Serialize saves to the same temporary files. Land workers never need this lock.
+    saving: Mutex<()>,
 }
 
 fn region_of(p: ColPos) -> (i32, i32) {
@@ -61,63 +92,111 @@ fn bad(m: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m)
 }
 
+/// A leftover .part may be linked to a real save. Never truncate it in place.
+fn create_part(tmp: &Path) -> io::Result<fs::File> {
+    match fs::File::create_new(tmp) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && fs::symlink_metadata(tmp)?.is_file() => {
+            fs::remove_file(tmp)?;
+            fs::File::create_new(tmp)
+        }
+        result => result,
+    }
+}
+
 /// Write through a temporary file so a crash never leaves half a save.
-fn write_safely(path: &Path, data: &[u8]) -> io::Result<()> {
+pub fn write_safely(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("part");
-    fs::write(&tmp, data)?;
+    create_part(&tmp)?.write_all(data)?;
     fs::rename(&tmp, path)
 }
 
 /// Pack a section: distinct states, then runs of indices, then LZ4.
-fn pack(b: &Blocks) -> Vec<u8> {
-    let mut table: Vec<State> = Vec::new();
-    let mut runs: Vec<(u16, u16)> = Vec::new();
-    for i in 0..CS3 {
-        let s = b.get(i);
-        let k = table.iter().position(|&t| t == s).unwrap_or_else(|| {
-            table.push(s);
-            table.len() - 1
-        }) as u16;
-        match runs.last_mut() {
-            Some(r) if r.0 == k && r.1 < u16::MAX => r.1 += 1,
-            _ => runs.push((k, 1)),
-        }
+fn pack(b: &Blocks, ids: &[u16]) -> Vec<u8> {
+    let encode = |s: State| {
+        let id = id_of(s);
+        with_meta(ids.get(id as usize).copied().unwrap_or(id), meta_of(s))
+    };
+    if let Blocks::Uniform(s) = b {
+        let [lo, hi] = encode(*s).to_le_bytes();
+        let [a, b] = (CS3 as u16).to_le_bytes();
+        return lz4_flex::compress_prepend_size(&[1, 0, lo, hi, 0, 0, a, b]);
     }
-    let mut raw = Vec::with_capacity(4 + table.len() * 2 + runs.len() * 4);
+    // Long solid runs are frequent. Look up a palette entry just once per
+    // run and write two words directly, with no intermediate byte vectors.
+    let mut table = Vec::with_capacity(32);
+    let mut lookup = FxHashMap::default();
+    let mut runs = Vec::with_capacity(256);
+    let mut start = 0;
+    while start < CS3 {
+        let state = b.get(start);
+        let mut end = start + 1;
+        while end < CS3 && b.get(end) == state { end += 1; }
+        let k = *lookup.entry(state).or_insert_with(|| {
+            table.push(encode(state));
+            (table.len() - 1) as u16
+        });
+        runs.push((k, (end - start) as u16));
+        start = end;
+    }
+    let mut raw = Vec::with_capacity(2 + table.len() * 2 + runs.len() * 4);
     raw.extend((table.len() as u16).to_le_bytes());
-    raw.extend(table.iter().flat_map(|s| s.to_le_bytes()));
-    raw.extend(runs.iter().flat_map(|r| [r.0.to_le_bytes(), r.1.to_le_bytes()].concat()));
+    for state in table { raw.extend(state.to_le_bytes()); }
+    for (k, len) in runs {
+        raw.extend(k.to_le_bytes());
+        raw.extend(len.to_le_bytes());
+    }
     lz4_flex::compress_prepend_size(&raw)
 }
 
+// At most one palette word and one run per cell, plus the palette length.
+const MAX_RAW: usize = 2 + CS3 * 6;
+const MAX_PACKED: usize = 4 + lz4_flex::block::get_maximum_output_size(MAX_RAW);
+
+struct Section<'a> {
+    palette: &'a [[u8; 2]],
+    runs: &'a [[u8; 4]],
+}
+
+/// Check the compressed payload and run boundaries without expanding whole
+/// sections. Flush can reuse one scratch buffer across an entire region.
+fn section<'a>(data: &[u8], raw: &'a mut Vec<u8>) -> io::Result<Section<'a>> {
+    let (size, data) = data.split_first_chunk::<4>().ok_or_else(|| bad("short section"))?;
+    let size = u32::from_le_bytes(*size) as usize;
+    if !(8..=MAX_RAW).contains(&size) { return Err(bad("invalid section size")); }
+    raw.resize(size, 0);
+    let len = lz4_flex::block::decompress_into(data, raw).map_err(|_| bad("corrupt section"))?;
+    if len != size { return Err(bad("incorrect section size")); }
+    let n = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+    if n == 0 || n > CS3 || 2 + n * 2 > len { return Err(bad("invalid palette size")); }
+    let (table, runs) = raw[2..].split_at(n * 2);
+    let (runs, rest) = runs.as_chunks::<4>();
+    if !rest.is_empty() { return Err(bad("truncated section")); }
+    let mut remaining = CS3;
+    for &[a, b, c, d] in runs {
+        let k = u16::from_le_bytes([a, b]) as usize;
+        let count = u16::from_le_bytes([c, d]) as usize;
+        if k >= n { return Err(bad("bad block index")); }
+        if count == 0 || count > remaining { return Err(bad("invalid section run")); }
+        remaining -= count;
+    }
+    if remaining != 0 { return Err(bad("section is incomplete")); }
+    Ok(Section { palette: table.as_chunks::<2>().0, runs })
+}
+
 fn unpack(data: &[u8], ids: &[u16]) -> io::Result<Blocks> {
-    // The size is stored in front; refuse absurd values before allocating.
-    let claimed = data.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| bad("short section"))?;
-    if claimed as usize > CS3 * 8 + 64 {
-        return Err(bad("oversized section"));
-    }
-    let raw = lz4_flex::decompress_size_prepended(data).map_err(|_| bad("corrupt section"))?;
-    let word = |i: usize| raw.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).ok_or_else(|| bad("truncated section"));
-    let n = word(0)? as usize;
-    let mut table = Vec::with_capacity(n);
-    for i in 0..n {
-        let s = word(2 + i * 2)?;
+    let mut raw = Vec::new();
+    let Section { palette, runs } = section(data, &mut raw)?;
+    let decode = |&bytes: &[u8; 2]| {
+        let s = u16::from_le_bytes(bytes);
         let id = ids.get(id_of(s) as usize).copied().unwrap_or(0);
-        table.push(if id == 0 { 0 } else { with_meta(id, meta_of(s)) });
-    }
+        if id == 0 { 0 } else { with_meta(id, meta_of(s)) }
+    };
+    if palette.len() == 1 { return Ok(Blocks::Uniform(decode(&palette[0]))); }
+    let table: Vec<_> = palette.iter().map(decode).collect();
     let mut out = Vec::with_capacity(CS3);
-    let mut at = 2 + n * 2;
-    while at < raw.len() {
-        let (k, len) = (word(at)? as usize, word(at + 2)? as usize);
-        let s = *table.get(k).ok_or_else(|| bad("bad block index"))?;
-        if out.len() + len > CS3 {
-            return Err(bad("section overflows"));
-        }
-        out.resize(out.len() + len, s);
-        at += 4;
-    }
-    if out.len() != CS3 {
-        return Err(bad("section is incomplete"));
+    for &[a, b, c, d] in runs {
+        let k = u16::from_le_bytes([a, b]) as usize;
+        out.resize(out.len() + u16::from_le_bytes([c, d]) as usize, table[k]);
     }
     Ok(Blocks::from_states(&out))
 }
@@ -125,150 +204,66 @@ fn unpack(data: &[u8], ids: &[u16]) -> io::Result<Blocks> {
 impl Vault {
     /// Open or create a world folder.
     pub fn open(dir: &Path) -> io::Result<Vault> {
-        fs::create_dir_all(dir.join("land"))?;
+        Self::in_dimension(dir, Dimension::Surface)
+    }
+
+    pub fn other(&self, dimension: Dimension) -> io::Result<Vault> {
+        Self::in_dimension(&self.root, dimension)
+    }
+
+    pub fn in_dimension(root: &Path, dimension: Dimension) -> io::Result<Vault> {
+        let dir = checkpoint::directory(root, dimension);
+        let land = checkpoint::land_directory(root, dimension, true)?;
         let table = dir.join("blocks.json");
-        let from_disk = match fs::read(&table) {
-            Ok(b) => {
-                let keys: Vec<String> = serde_json::from_slice(&b)?;
-                keys.iter().map(|k| reg().by_key(k).unwrap_or(0)).collect()
-            }
-            Err(_) => (0..reg().defs.len() as u16).collect(),
+        let mut keys: Vec<String> = if checkpoint::regular(&table)? {
+            serde_json::from_slice(&fs::read(&table)?)?
+        } else {
+            Vec::new()
         };
-        Ok(Vault { dir: dir.to_path_buf(), from_disk, regions: Mutex::new(FxHashMap::default()), stale: Mutex::default() })
-    }
-
-    fn path(&self, r: (i32, i32)) -> PathBuf {
-        self.dir.join("land").join(format!("{}_{}.fsr", r.0, r.1))
-    }
-
-    fn read_region(&self, r: (i32, i32)) -> Region {
-        let Ok(data) = fs::read(self.path(r)) else { return Region::default() };
-        self.parse_region(&data).unwrap_or_else(|e| {
-            // Keep the damaged file for rescue and carry on with fresh land.
-            eprintln!("region {r:?} is damaged ({e}); set aside");
-            let _ = fs::rename(self.path(r), self.path(r).with_extension("damaged"));
-            Region::default()
+        // Never guess historical numeric IDs from today's registry. An
+        // unrelated fresh dictionary can silently turn every saved block
+        // into a different material, even in a healthy region.
+        if keys.is_empty() {
+            for entry in fs::read_dir(land)? {
+                if matches!(entry?.path().extension().and_then(|e| e.to_str()), Some("fsr" | "previous" | "damaged")) {
+                    return Err(bad(&format!("Restore {} before opening this world.", table.strip_prefix(root).unwrap().display())));
+                }
+            }
+        }
+        let old_len = keys.len();
+        let mut to_disk = Vec::with_capacity(reg().defs.len());
+        for def in &reg().defs {
+            let at = keys.iter().position(|k| k == &def.key).unwrap_or_else(|| {
+                keys.push(def.key.clone());
+                keys.len() - 1
+            });
+            to_disk.push(at as u16);
+        }
+        if keys.len() > crate::block::MAX_BLOCKS {
+            return Err(bad("block dictionary is full"));
+        }
+        // Old indices are stable even if a future version removes a block.
+        // Persist appended names before any new section can reference them.
+        if keys.len() != old_len {
+            write_safely(&table, &serde_json::to_vec(&keys)?)?;
+        }
+        let from_disk = keys.iter().map(|k| reg().by_key(k).unwrap_or(0)).collect();
+        Ok(Vault {
+            root: root.to_path_buf(), dimension, dir, from_disk, to_disk,
+            land: land::Land::default(), saving: Mutex::new(()),
         })
     }
 
-    fn parse_region(&self, d: &[u8]) -> io::Result<Region> {
-        if d.get(..4) != Some(MAGIC) {
-            return Err(bad("not a region file"));
+    /// One checkpoint captures the player, dormant dimensions and exactly
+    /// the versions of terrain that were live at the same tick. The block
+    /// arrays are immutable Arcs until the next edit, so taking the snapshot
+    /// never copies full columns or reads the filesystem.
+    fn snapshot(&self, name: &str, seed: u64, sim: &Sim) -> io::Result<Checkpoint> {
+        if sim.dimension() != self.dimension {
+            return Err(bad("attempted to write land to another dimension"));
         }
-        let mut at = 4;
-        let mut take = |n: usize| {
-            let s = d.get(at..at + n).ok_or_else(|| bad("truncated region"));
-            at += n;
-            s
-        };
-        let int = |b: &[u8]| i32::from_le_bytes(b.try_into().unwrap());
-        let count = int(take(4)?);
-        let mut out = Region::default();
-        for _ in 0..count {
-            let (x, z, n) = (int(take(4)?), int(take(4)?), take(1)?[0]);
-            let mut p = Packed::default();
-            for _ in 0..n {
-                let s = take(1)?[0];
-                let len = int(take(4)?) as usize;
-                p.0.push((s, take(len)?.to_vec()));
-            }
-            out.insert((x, z), p);
-        }
-        Ok(out)
-    }
-
-    /// Lay saved edits over a freshly generated column. Returns the edited
-    /// sections as a bit mask.
-    pub fn apply(&self, col: &mut Column) -> u32 {
-        let r = region_of(col.pos);
-        let packed = {
-            let mut m = self.regions.lock().unwrap();
-            let region = m.entry(r).or_insert_with(|| self.read_region(r));
-            region.get(&(col.pos.x, col.pos.z)).cloned()
-        };
-        let Some(packed) = packed else { return 0 };
-        let mut mask = 0;
-        for (s, data) in packed.0 {
-            if s as usize >= SY {
-                continue;
-            }
-            match unpack(&data, &self.from_disk) {
-                Ok(b) => {
-                    col.blocks[s as usize] = Arc::new(b);
-                    mask |= 1 << s;
-                }
-                Err(e) => eprintln!("section {s} of {:?} skipped: {e}", col.pos),
-            }
-        }
-        if mask != 0 {
-            repair(col, mask);
-        }
-        mask
-    }
-
-    /// Every column with saved edits, read from disk.
-    pub fn edited_columns(&self) -> Vec<ColPos> {
-        let mut out = Vec::new();
-        for e in fs::read_dir(self.dir.join("land")).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Some(r) = name.strip_suffix(".fsr").and_then(|n| n.split_once('_')).and_then(|(x, z)| Some((x.parse().ok()?, z.parse().ok()?))) else { continue };
-            let mut m = self.regions.lock().unwrap();
-            out.extend(m.entry(r).or_insert_with(|| self.read_region(r)).keys().map(|&(x, z)| ColPos::new(x, z)));
-        }
-        out
-    }
-
-    /// Remember a column's edits. They reach the disk on the next [`flush`](Self::flush).
-    pub fn store(&self, col: &Column, edited: u32) {
-        let packed = Packed((0..SY).filter(|s| edited >> s & 1 != 0).map(|s| (s as u8, pack(&col.blocks[s]))).collect());
-        let r = region_of(col.pos);
-        let mut m = self.regions.lock().unwrap();
-        m.entry(r).or_insert_with(|| self.read_region(r)).insert((col.pos.x, col.pos.z), packed);
-        self.stale.lock().unwrap().insert(r);
-    }
-
-    /// Write the given regions.
-    fn flush(&self, which: impl Iterator<Item = (i32, i32)>) -> io::Result<()> {
-        let m = self.regions.lock().unwrap();
-        for r in which {
-            let Some(region) = m.get(&r) else { continue };
-            let mut out = MAGIC.to_vec();
-            out.extend((region.len() as i32).to_le_bytes());
-            for (&(x, z), p) in region {
-                out.extend(x.to_le_bytes());
-                out.extend(z.to_le_bytes());
-                out.push(p.0.len() as u8);
-                for (s, d) in &p.0 {
-                    out.push(*s);
-                    out.extend((d.len() as i32).to_le_bytes());
-                    out.extend(d);
-                }
-            }
-            write_safely(&self.path(r), &out)?;
-        }
-        Ok(())
-    }
-
-    /// Save everything that changed.
-    pub fn save(&self, name: &str, seed: u64, sim: &mut Sim) -> io::Result<()> {
-        // Block names first: region files are meaningless without them.
-        if self.from_disk.iter().enumerate().any(|(i, &d)| i as u16 != d) || self.from_disk.len() != reg().defs.len() || !self.dir.join("blocks.json").exists() {
-            self.migrate()?;
-        }
-        for l in sim.world.columns.values_mut() {
-            if l.unsaved {
-                self.store(&l.col, l.edited);
-                l.unsaved = false;
-            }
-        }
-        let stale: Vec<_> = self.stale.lock().unwrap().iter().copied().collect();
-        self.flush(stale.iter().copied())?;
-        // Only forget them once they are safely on disk.
-        let mut left = self.stale.lock().unwrap();
-        for r in &stale {
-            left.remove(r);
-        }
-        drop(left);
+        let columns = sim.world.columns.values().filter(|l| l.unsaved)
+            .map(|l| (l.col.clone(), l.edited)).collect();
         let mut used: Vec<u16> = Vec::new();
         let mut note = |s: &Stack| {
             if !s.is_empty() && !used.contains(&s.id) {
@@ -276,57 +271,57 @@ impl Vault {
             }
         };
         sim.player.pack.slots.iter().chain(sim.player.gear.iter()).for_each(&mut note);
-        for m in sim.machines.values() {
-            if let Machine::Coffer(i) | Machine::Kiln { slots: i, .. } = m {
-                i.slots.iter().for_each(&mut note);
-            }
-        }
+        let realm = Realm::snapshot(sim, false);
+        realm.stacks().chain(sim.away.iter().flat_map(Realm::stacks)).for_each(&mut note);
         let played = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let h = Header {
+            checkpoint: checkpoint::number(),
             name: name.into(),
             seed,
-            days: sim.days,
-            tick: sim.tick,
-            weather: sim.weather,
+            realm,
+            away: sim.away.clone(),
             player: sim.player.clone(),
             items: used.iter().map(|&i| (i, item(i).key.clone())).collect(),
-            machines: sim.machines.iter().map(|(p, m)| (*p, m.clone())).collect(),
             played,
         };
-        write_safely(&self.dir.join("world.json"), &serde_json::to_vec(&h)?)
+        Ok(Checkpoint { columns, header: h })
     }
 
-    /// Rewrite old region files with today's block ids.
-    fn migrate(&self) -> io::Result<()> {
-        let same = self.from_disk.iter().enumerate().all(|(i, &d)| i as u16 == d);
-        if !same {
-            let mut list = Vec::new();
-            for e in fs::read_dir(self.dir.join("land"))? {
-                let name = e?.file_name().to_string_lossy().into_owned();
-                if let Some((x, z)) = name.strip_suffix(".fsr").and_then(|n| n.split_once('_')).and_then(|(x, z)| Some((x.parse().ok()?, z.parse().ok()?))) {
-                    list.push((x, z));
-                }
-            }
-            let mut m = self.regions.lock().unwrap();
-            for &r in &list {
-                let region = m.entry(r).or_insert_with(|| self.read_region(r));
-                for p in region.values_mut() {
-                    for (_, d) in &mut p.0 {
-                        if let Ok(b) = unpack(d, &self.from_disk) {
-                            *d = pack(&b);
-                        }
-                    }
-                }
-            }
-            drop(m);
-            self.flush(list.into_iter())?;
+    fn commit(&self, checkpoint: Checkpoint) -> io::Result<()> {
+        let _saving = self.saving.lock().unwrap();
+        checkpoint::recover(&self.root)?;
+        for (col, mask) in checkpoint.columns {
+            self.store(&col, mask);
         }
-        let keys: Vec<&str> = reg().defs.iter().map(|d| d.key.as_str()).collect();
-        write_safely(&self.dir.join("blocks.json"), &serde_json::to_vec(&keys)?)
+        self.flush(&checkpoint.header)
+    }
+
+    pub fn save(&self, name: &str, seed: u64, sim: &mut Sim) -> io::Result<()> {
+        let checkpoint = self.snapshot(name, seed, sim)?;
+        self.commit(checkpoint)?;
+        for col in sim.world.columns.values_mut() { col.unsaved = false; }
+        Ok(())
+    }
+
+    /// The session owns this task. Join before another store to this vault
+    /// or unloading edited columns. This orders an older snapshot before a
+    /// later explicit save, even if the worker has not been scheduled yet.
+    pub fn autosave(self: &Arc<Self>, name: &str, seed: u64, sim: &mut Sim) -> io::Result<SaveTask> {
+        let checkpoint = self.snapshot(name, seed, sim)?;
+        let vault = self.clone();
+        let writer = std::thread::Builder::new().name("autosave".into()).spawn(move || vault.commit(checkpoint))?;
+        // Now that the task owns these revisions, later edits will set the
+        // flag again. A failed spawn leaves every flag intact.
+        for col in sim.world.columns.values_mut() { col.unsaved = false; }
+        Ok(SaveTask(Some(writer)))
     }
 
     pub fn header(dir: &Path) -> io::Result<Header> {
-        Ok(serde_json::from_slice(&fs::read(dir.join("world.json"))?)?)
+        let path = dir.join("world.json");
+        if !checkpoint::regular(&path)? {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "Missing world.json"));
+        }
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
 
     /// Bring a saved world back to life.
@@ -341,16 +336,19 @@ impl Vault {
         };
         let mut player = h.player;
         player.pack.slots.iter_mut().chain(player.gear.iter_mut()).for_each(fix);
+        let respawning = player.health <= 0.0;
         player.wake();
-        let mut sim = Sim::new(World::new(h.seed), player);
-        sim.days = h.days;
-        sim.tick = h.tick;
-        sim.weather = h.weather;
-        for (p, mut m) in h.machines {
-            if let Machine::Coffer(i) | Machine::Kiln { slots: i, .. } = &mut m {
-                i.slots.iter_mut().for_each(fix);
+        let mut realm = h.realm;
+        realm.remap(fix);
+        let mut sim = realm.resume(h.seed, player);
+        // Closing the window on the death screen performs the same safe
+        // arrival check on reload as choosing to respawn in the menu.
+        sim.check_landing |= respawning;
+        for mut away in h.away {
+            if !sim.visited(away.dimension) {
+                away.remap(fix);
+                sim.away.push(away);
             }
-            sim.machines.insert(p, m);
         }
         sim
     }
@@ -367,20 +365,21 @@ fn repair(col: &mut Column, mask: u32) {
     col.sky = Arc::new(sky);
     if let Some(shade) = &mut col.shade {
         let s = Arc::make_mut(shade);
-        for i in 0..CS2 {
-            let [lo, hi] = s[i];
+        for (i, range) in s.iter_mut().enumerate() {
+            let [lo, hi] = *range;
             if lo < hi {
                 let (x, z) = (i % CS, i / CS);
                 let mut y = hi as i32 - 1;
                 while y > Y_MIN && reg().absorb[id_of(blocks_at(&col.blocks, x, y, z)) as usize] == 0 {
                     y -= 1;
                 }
-                s[i][0] = (y + 1) as i16;
+                range[0] = (y + 1) as i16;
             }
         }
     }
     // Lights placed by players are not in the generator's list.
     let mut glow = (*col.glow).clone();
+    glow.retain(|&i| (mask >> (i >> 15)) & 1 == 0);
     for s in (0..SY).filter(|s| mask >> s & 1 != 0) {
         for i in 0..CS3 {
             if reg().emitted(col.blocks[s].get(i)) != 0 {
@@ -416,11 +415,42 @@ fn blocks_at(b: &[Arc<Blocks>; SY], x: usize, y: i32, z: usize) -> State {
     section_of(y).map_or(0, |s| b[s].get(vi(x, (y & 31) as usize, z)))
 }
 
-/// List saved worlds, most recent first.
-pub fn list(root: &Path) -> Vec<(PathBuf, Header)> {
-    let mut v: Vec<_> = fs::read_dir(root).into_iter().flatten().flatten().filter_map(|e| Some((e.path(), Vault::header(&e.path()).ok()?))).collect();
-    v.sort_by_key(|(_, h)| std::cmp::Reverse(h.played));
-    v
+/// The title screen needs only this projection of world.json. Skipping
+/// column timers, residents and the inactive dimensions avoids allocating
+/// their simulation state before the player actually opens a world.
+#[derive(Deserialize)]
+pub struct Summary {
+    pub name: String,
+    pub seed: u64,
+    #[serde(default)]
+    pub dimension: Dimension,
+    pub days: f64,
+    player: PlayerSummary,
+    played: u64,
+}
+
+#[derive(Deserialize)]
+struct PlayerSummary {
+    mode: crate::player::Mode,
+}
+
+impl Summary {
+    pub fn mode(&self) -> crate::player::Mode { self.player.mode }
+}
+
+/// List saved worlds, most recent first. Ignore links and partial folders.
+pub fn summaries(root: &Path) -> Vec<(PathBuf, Summary)> {
+    let mut v: Vec<_> = fs::read_dir(root).into_iter().flatten().flatten().filter_map(|e| {
+        if !e.file_type().ok()?.is_dir() { return None; }
+        let path = e.path().join("world.json");
+        let file = fs::symlink_metadata(&path).ok()?;
+        if !file.is_file() { return None; }
+        let info: Summary = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        Some((e.path(), info, file.modified().ok()))
+    }).collect();
+    // Two quick saves can have the same second in the original file format.
+    v.sort_unstable_by_key(|(_, h, stamp)| std::cmp::Reverse((h.played, *stamp)));
+    v.into_iter().map(|(path, summary, _)| (path, summary)).collect()
 }
 
 #[cfg(test)]
@@ -428,6 +458,8 @@ mod tests {
     use super::*;
     use crate::block::id;
     use crate::item::it;
+    use crate::sim::Machine;
+    use crate::world::World;
     use crate::player::Mode;
     use crate::worldgen::column::generate;
     use glam::DVec3;
@@ -446,7 +478,7 @@ mod tests {
             b.set(i * 37 % CS3, with_meta((1 + i % known) as u16, (i % 13) as u16));
         }
         let ids: Vec<u16> = (0..reg().defs.len() as u16).collect();
-        let back = unpack(&pack(&b), &ids).unwrap();
+        let back = unpack(&pack(&b, &[]), &ids).unwrap();
         for i in 0..CS3 {
             let (a, c) = (b.get(i), back.get(i));
             assert_eq!(a, c, "cell {i}: id {} meta {} came back as id {} meta {}; {} blocks registered", id_of(a), meta_of(a), id_of(c), meta_of(c), reg().defs.len());
@@ -454,9 +486,9 @@ mod tests {
         // A block this version does not know loads as air, not as something else.
         let mut odd = Blocks::Uniform(id::FELLSTONE);
         odd.set(3, 1000);
-        assert_eq!(unpack(&pack(&odd), &ids).unwrap().get(3), id::AIR);
+        assert_eq!(unpack(&pack(&odd, &[]), &ids).unwrap().get(3), id::AIR);
         // Damage must be reported, never trusted.
-        let good = pack(&b);
+        let good = pack(&b, &[]);
         for cut in [0, 3, 10, good.len() / 2] {
             assert!(unpack(&good[..cut], &ids).is_err());
         }
@@ -519,3 +551,6 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 }
+
+#[cfg(test)]
+mod travel_tests;

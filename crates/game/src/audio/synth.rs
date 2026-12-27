@@ -2,7 +2,7 @@
 
 use fellspar_core::block::Sound;
 use fellspar_core::creature::Kind;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 
 /// A sound the game can ask for.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -99,7 +99,7 @@ struct Svf {
 }
 impl Svf {
     fn run(&mut self, x: f32, hz: f32, q: f32, sr: f32) -> (f32, f32, f32) {
-        let g = (std::f32::consts::PI * (hz / sr).min(0.45)).tan();
+        let g = (std::f32::consts::PI * (hz / sr).min(0.36)).tan();
         let k = 1.0 / q;
         let h = 1.0 / (1.0 + g * (g + k));
         let v1 = h * (self.a + g * (x - self.b));
@@ -130,11 +130,19 @@ impl Take {
     }
 
     /// Filtered noise with a quick attack and exponential tail.
+    #[expect(clippy::too_many_arguments, reason = "sound patches specify envelope and filter values together")]
     fn puff(&mut self, at: f32, gain: f32, attack: f32, decay: f32, hz: f32, q: f32, band: u8) {
         let sr = self.sr;
         let mut f = Svf::default();
+        let fall = (-1.0 / (sr * decay)).exp();
+        let mut tail = 1.0;
         self.add(at, attack + decay * 6.0, |t, r| {
-            let e = (t / attack).min(1.0) * (-(t - attack).max(0.0) / decay).exp();
+            let e = if t < attack {
+                t / attack
+            } else {
+                tail *= fall;
+                tail
+            };
             let (l, b, h) = f.run(r.n(), hz, q, sr);
             gain * e * [l, b, h][band as usize]
         });
@@ -145,8 +153,16 @@ impl Take {
         for &(ratio, g, decay) in partials {
             let det = 1.0 + self.r.n() * 0.012;
             let ph = self.r.f() * TAU;
-            let w = TAU * base * ratio * det;
-            self.add(at, decay * 7.0, |t, _| gain * g * (-t / decay).exp() * (t * 900.0).min(1.0) * (w * t + ph).sin());
+            let hz = base * ratio * det;
+            if hz >= self.sr * 0.46 {
+                continue;
+            }
+            let fall = (-1.0 / (self.sr * decay)).exp();
+            let mut env = gain * g;
+            self.add(at, decay * 7.0, |t, _| {
+                env *= fall;
+                env * (t * 900.0).min(1.0) * (TAU * hz * t + ph).sin()
+            });
         }
     }
 
@@ -165,13 +181,16 @@ impl Take {
     }
 
     fn done(mut self, peak: f32) -> Vec<f32> {
+        // Drop unused tail space before storing the takes and mixing them.
+        let last = self.out.iter().rposition(|v| v.abs() > 1e-4).unwrap_or(0);
+        self.out.truncate(last + (self.sr * 0.012) as usize + 1);
         // Remove offset, even out loudness and fade the end.
         let n = self.out.len().max(1);
         let mean = self.out.iter().sum::<f32>() / n as f32;
         let top = self.out.iter().fold(1e-6f32, |m, v| m.max((v - mean).abs()));
-        let fade = (self.sr * 0.012) as usize;
+        let fade = (self.sr * 0.012).max(1.0);
         for (i, v) in self.out.iter_mut().enumerate() {
-            let e = ((n - i) as f32 / fade as f32).min(1.0) * (i as f32 / (self.sr * 0.0008)).min(1.0);
+            let e = ((n - 1 - i) as f32 / fade).min(1.0) * (i as f32 / (self.sr * 0.0008)).min(1.0);
             *v = (*v - mean) / top * peak * e;
         }
         self.out
@@ -221,10 +240,12 @@ fn contact(t: &mut Take, at: f32, s: Sound, force: f32) {
             t.puff(at, 0.45 * f, 0.001, 0.010, 2300.0 * j, 1.0, 1);
         }
         Sound::Leaf => {
+            // Stems flex beneath a scattering of fine, dry rustles.
+            t.puff(at, 0.60 * f, 0.003, 0.042, 780.0 * j, 1.1, 1);
             for _ in 0..5 {
                 let d = at + t.r.f() * 0.07;
-                let hz = t.r.range(3200.0, 7000.0);
-                t.puff(d, 0.40 * f, 0.003, 0.014, hz, 1.1, 1);
+                let hz = t.r.range(1900.0, 4600.0);
+                t.puff(d, 0.32 * f, 0.003, 0.014, hz, 1.1, 1);
             }
         }
         Sound::Glass => {
@@ -259,6 +280,37 @@ fn contact(t: &mut Take, at: f32, s: Sound, force: f32) {
     }
 }
 
+/// Shorten the ringing of a struck surface under a boot or a tool.
+fn damp(t: &mut Take, length: f32) {
+    let fall = (-1.0 / (length * t.sr)).exp();
+    let mut gain = 1.0;
+    for v in &mut t.out {
+        *v *= gain;
+        gain *= fall;
+    }
+}
+
+fn step(s: Sound, sr: f32, seed: u32) -> Vec<f32> {
+    let mut t = Take::new(0.32, sr, seed);
+    let hard = matches!(s, Sound::Stone | Sound::Wood | Sound::Metal | Sound::Glass | Sound::Crystal);
+    let toe = t.r.range(0.046, 0.083);
+    let weight = t.r.range(0.22, 0.34);
+    contact(&mut t, 0.0, s, 0.52);
+    contact(&mut t, toe, s, weight);
+    if hard {
+        damp(&mut t, 0.093);
+        t.puff(toe + 0.012, 0.19, 0.004, 0.017, 1560.0, 0.85, 1);
+    }
+    if s != Sound::Fluid {
+        // Low heel pressure under the material, with a much lighter toe.
+        let sole = t.r.range(88.0, 113.0);
+        let body = if hard { 0.30 } else { 0.14 };
+        t.strike(0.002, body, sole, &[(1.0, 1.0, 0.024), (1.84, 0.39, 0.012)]);
+        t.puff(toe, body, 0.003, 0.022, 400.0, 1.0, 0);
+    }
+    t.done(0.24)
+}
+
 /// Render one take of a cue at a sample rate.
 pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
     let seed = {
@@ -269,37 +321,51 @@ pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
         Cue::Break(s) => {
             let mut t = Take::new(0.75, sr, seed);
             contact(&mut t, 0.0, s, 1.0);
+            if matches!(s, Sound::Stone | Sound::Wood | Sound::Crystal) {
+                // A short split before the pieces tumble.
+                t.puff(0.008, 0.48, 0.0006, 0.008, 3710.0, 1.4, 1);
+                t.strike(0.013, 0.46, 159.0, &[(1.0, 1.0, 0.035), (2.31, 0.51, 0.019)]);
+            }
             // Pieces settling
             let mut at = 0.03;
             for k in 0..6 {
                 at += t.r.range(0.012, 0.045);
                 contact(&mut t, at, s, 0.55 * 0.78f32.powi(k));
             }
-            t.done(0.80)
+            let peak = match s {
+                Sound::Leaf | Sound::Sand | Sound::Sward | Sound::Snow | Sound::Cloth => 0.57,
+                Sound::Glass | Sound::Crystal => 0.66,
+                _ => 0.80,
+            };
+            t.done(peak)
         }
         Cue::Place(s) => {
             let mut t = Take::new(0.45, sr, seed);
             contact(&mut t, 0.0, s, 1.0);
             let d = t.r.range(0.018, 0.030);
-            contact(&mut t, d, s, 0.35);
+            contact(&mut t, d, s, 0.30);
+            if !matches!(s, Sound::Leaf | Sound::Fluid | Sound::Cloth) {
+                let hz = t.r.range(103.0, 126.0);
+                t.strike(d * 0.5, 0.38, hz, &[(1.0, 1.0, 0.035), (1.95, 0.42, 0.019)]);
+            }
             t.done(0.62)
         }
         Cue::Dig(s) => {
             let mut t = Take::new(0.35, sr, seed);
             contact(&mut t, 0.0, s, 0.8);
+            damp(&mut t, 0.084);
+            let hz = t.r.range(150.0, 195.0);
+            t.strike(0.001, 0.18, hz, &[(1.0, 1.0, 0.023), (2.71, 0.57, 0.013)]);
+            let grit = t.r.range(1200.0, 2600.0);
+            t.puff(0.023, 0.19, 0.010, 0.021, grit, 1.25, 1);
             t.done(0.40)
         }
-        Cue::Step(s) => {
-            let mut t = Take::new(0.32, sr, seed);
-            contact(&mut t, 0.0, s, 0.5);
-            let d = t.r.range(0.050, 0.075);
-            contact(&mut t, d, s, 0.32);
-            t.done(0.24)
-        }
+        Cue::Step(s) => step(s, sr, seed),
         Cue::Land => {
             let mut t = Take::new(0.4, sr, seed);
-            t.strike(0.0, 1.0, 62.0, &[(1.0, 1.0, 0.060)]);
+            t.strike(0.0, 1.0, 64.0, &[(1.0, 1.0, 0.060), (2.15, 0.58, 0.037), (3.55, 0.22, 0.021)]);
             t.puff(0.0, 0.9, 0.002, 0.050, 520.0, 0.8, 0);
+            t.puff(0.041, 0.54, 0.004, 0.029, 1280.0, 1.1, 1);
             t.done(0.65)
         }
         Cue::Hurt => {
@@ -333,10 +399,12 @@ pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
             t.done(0.42)
         }
         Cue::Pick => {
-            let mut t = Take::new(0.16, sr, seed);
-            let up = t.r.range(0.95, 1.1);
-            t.slide(0.0, 0.07, 0.8, 640.0 * up, 1180.0 * up, 0.0, 0.0, sine);
-            t.done(0.26)
+            let mut t = Take::new(0.21, sr, seed);
+            let up = t.r.range(0.985, 1.015);
+            t.strike(0.0, 0.84, 524.0 * up, &[(1.0, 1.0, 0.021), (2.21, 0.22, 0.009)]);
+            t.strike(0.034, 0.52, 784.0 * up, &[(1.0, 1.0, 0.036), (2.01, 0.15, 0.023)]);
+            t.puff(0.0, 0.22, 0.001, 0.010, 1800.0, 0.8, 1);
+            t.done(0.23)
         }
         Cue::Snap => {
             let mut t = Take::new(0.5, sr, seed);
@@ -411,14 +479,15 @@ pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
             let mut t = Take::new(0.24, sr, seed);
             let mut f = Svf::default();
             t.add(0.0, 0.2, |x, r| {
-                let k = x / 0.2;
-                f.run(r.n(), 700.0 + 1700.0 * (k * 3.14).sin(), 2.2, sr).1 * (k * 3.14).sin().powi(2)
+                let swell = (x / 0.2 * PI).sin();
+                f.run(r.n(), 700.0 + 1700.0 * swell, 2.2, sr).1 * swell.powi(2)
             });
             t.done(0.20)
         }
         Cue::Shot => {
             let mut t = Take::new(0.4, sr, seed);
             t.slide(0.0, 0.16, 0.8, 190.0, 118.0, 0.08, 60.0, soft_saw);
+            t.strike(0.002, 0.63, 326.0, &[(1.0, 1.0, 0.053), (2.07, 0.50, 0.024), (3.31, 0.28, 0.012)]);
             t.puff(0.01, 0.5, 0.004, 0.050, 2600.0, 1.0, 1);
             t.done(0.45)
         }
@@ -431,10 +500,17 @@ pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
         Cue::Thunder => {
             let mut t = Take::new(5.0, sr, seed);
             let mut f = Svf::default();
-            let rolls: Vec<(f32, f32)> = (0..9).map(|k| (k as f32 * 0.42 + t.r.f() * 0.3, 0.35 + t.r.f() * 0.65)).collect();
+            let rolls: [_; 9] = std::array::from_fn(|k| (k as f32 * 0.42 + t.r.f() * 0.3, 0.35 + t.r.f() * 0.65));
+            let fall = (-1.0 / (0.55 * sr)).exp();
+            let (mut next, mut energy, mut rumble) = (0, 0.0, 0.0);
             t.add(0.0, 5.0, |x, r| {
-                let e: f32 = rolls.iter().map(|&(a, g)| if x > a { g * (-(x - a) / 0.55).exp() } else { 0.0 }).sum();
-                f.run(r.n(), 130.0 + 90.0 * (x * 1.7).sin(), 0.8, sr).0 * e
+                if next < rolls.len() && x >= rolls[next].0 {
+                    energy += rolls[next].1;
+                    next += 1;
+                }
+                energy *= fall;
+                rumble += (energy - rumble) / (0.012 * sr);
+                f.run(r.n(), 130.0 + 90.0 * (x * 1.7).sin(), 0.8, sr).0 * rumble
             });
             t.puff(0.0, 0.5, 0.001, 0.05, 1800.0, 0.6, 1);
             t.done(0.95)
@@ -449,8 +525,10 @@ pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
         }
         Cue::Tap => {
             let mut t = Take::new(0.09, sr, seed);
-            t.strike(0.0, 0.7, 720.0, &[(1.0, 1.0, 0.010), (2.0, 0.3, 0.006)]);
-            t.done(0.20)
+            t.strike(0.0, 0.74, 461.0, &[(1.0, 1.0, 0.011), (2.29, 0.41, 0.005), (3.7, 0.16, 0.004)]);
+            t.puff(0.0, 0.32, 0.0005, 0.004, 2100.0, 1.0, 1);
+            t.strike(0.016, 0.27, 316.0, &[(1.0, 1.0, 0.008)]);
+            t.done(0.19)
         }
         Cue::Craft => {
             let mut t = Take::new(0.7, sr, seed);
@@ -522,7 +600,7 @@ fn voice(k: Kind, lift: f32, seed: u32, sr: f32, peak: f32) -> Vec<f32> {
                 hz = (hz + r.n() * 0.9).clamp(48.0, 118.0);
                 p = (p + hz / sr).fract();
                 let click = if p < 0.12 { 1.0 - p / 0.12 } else { 0.0 };
-                f.run(click, (760.0 + 500.0 * x) * j, 5.0, sr).1 * (3.14 * x / 0.75).sin()
+                f.run(click, (760.0 + 500.0 * x) * j, 5.0, sr).1 * (PI * x / 0.75).sin()
             });
         }
         Kind::Cinderhound => {
@@ -532,7 +610,7 @@ fn voice(k: Kind, lift: f32, seed: u32, sr: f32, peak: f32) -> Vec<f32> {
                 let hz = (66.0 + 26.0 * (x * 3.4).sin()) * j;
                 p = (p + hz / sr).fract();
                 let am = 0.55 + 0.45 * (TAU * 27.0 * x).sin();
-                let e = (3.14 * x / 0.9).sin().powf(0.5);
+                let e = (PI * x / 0.9).sin().max(0.0).sqrt();
                 (f.run(saw(p) + r.n() * 0.5, 520.0 * j, 1.8, sr).0) * am * e
             });
         }
@@ -544,9 +622,6 @@ fn voice(k: Kind, lift: f32, seed: u32, sr: f32, peak: f32) -> Vec<f32> {
             }
         }
     }
-    // Trim silence so voices free up early.
-    let last = t.out.iter().rposition(|v| v.abs() > 1e-4).unwrap_or(0);
-    t.out.truncate((last + (sr * 0.02) as usize).min(t.out.len()));
     t.done(peak)
 }
 
@@ -562,7 +637,7 @@ mod tests {
                 let peak = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
                 assert!(v.iter().all(|x| x.is_finite()), "{c:?} has invalid samples");
                 assert!((0.1..=1.0).contains(&peak), "{c:?} peaks at {peak}");
-                assert!(v[0].abs() < 0.05 && v[v.len() - 1].abs() < 0.05, "{c:?} would click");
+                assert!(v[0] == 0.0 && v[v.len() - 1] == 0.0, "{c:?} would click");
             }
         }
     }

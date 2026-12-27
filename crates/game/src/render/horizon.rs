@@ -44,12 +44,9 @@ pub struct Plot {
 }
 
 impl Plot {
-    /// Nearest and furthest distance from the eye.
     #[inline]
-    pub fn span(&self) -> (f32, f32) {
-        let near = Vec2::ZERO.clamp(self.lo, self.hi).length();
-        let far = self.lo.abs().max(self.hi.abs()).length();
-        (near, far)
+    pub fn nearest_squared(&self) -> f32 {
+        Vec2::ZERO.clamp(self.lo, self.hi).length_squared()
     }
 
     /// First wedge and number of wedges covered, rounded outward.
@@ -60,14 +57,15 @@ impl Plot {
         let (mut a, mut b) = (0.0f32, 0.0f32);
         for p in c {
             // Offsets from the middle, so wrapping past zero is harmless.
-            let d = (bearing(p) - mid + 6.0).rem_euclid(4.0) - 2.0;
+            let d = bearing(p) - mid;
+            let d = if d < -2.0 { d + 4.0 } else if d >= 2.0 { d - 4.0 } else { d };
             a = a.min(d);
             b = b.max(d);
         }
         let k = WEDGES as f32 / 4.0;
         let first = ((mid + a) * k).floor();
         let last = ((mid + b) * k).floor();
-        (first.rem_euclid(WEDGES as f32) as usize % WEDGES, (last - first) as usize + 1)
+        (first as i32 as usize % WEDGES, (last - first) as usize + 1)
     }
 
     /// Where a ray from the eye enters and leaves.
@@ -90,26 +88,22 @@ impl Horizon {
         self.blocked = [f32::NEG_INFINITY; WEDGES];
     }
 
-    /// Could something on this plot reaching `top` above the eye be seen?
-    pub fn shows(&self, p: &Plot, top: f32) -> bool {
-        let (near, far) = p.span();
-        if near < 1.0 {
-            return true;
-        }
-        // The best sight line touches the top where it looks highest.
-        let slope = if top > 0.0 { top / near } else { top / far };
-        let (first, n) = p.wedges();
-        (0..n.min(WEDGES)).any(|i| slope > self.blocked[(first + i) % WEDGES])
-    }
-
-    /// Everything on this plot below `wall` (relative to the eye) is solid.
-    pub fn block(&mut self, p: &Plot, wall: f32) {
-        if p.span().0 < 1.0 {
-            return;
+    /// Compute one sight line for the entire stack of sections, then
+    /// let the plot's solid lower part hide the ground behind it.
+    pub fn visit(&mut self, p: &Plot, nearest_squared: f32, wall: f32) -> Sight {
+        if nearest_squared < 1.0 {
+            return Sight { slope: f32::NEG_INFINITY, near: 1.0, far: 1.0 };
         }
         let (first, n) = p.wedges();
+        let n = n.min(WEDGES);
+        let mut slope = f32::INFINITY;
+        for i in 0..n {
+            slope = slope.min(self.blocked[(first + i) % WEDGES]);
+        }
+        let sight = Sight { slope, near: nearest_squared.sqrt(), far: p.lo.abs().max(p.hi.abs()).length() };
+        if wall <= -1.0e8 { return sight; }
         let mut last: Option<(f32, f32)> = None;
-        for i in 0..=n.min(WEDGES) {
+        for i in 0..=n {
             let k = (first + i) % WEDGES;
             let now = p.cross(self.edges[k]);
             // A wedge is only sealed when both its edges pass through.
@@ -120,6 +114,21 @@ impl Horizon {
             }
             last = now;
         }
+        sight
+    }
+}
+
+pub struct Sight {
+    slope: f32,
+    near: f32,
+    far: f32,
+}
+
+impl Sight {
+    /// The best sight line touches the top where it looks highest.
+    #[inline]
+    pub fn shows(&self, top: f32) -> bool {
+        top / if top > 0.0 { self.near } else { self.far } > self.slope
     }
 }
 
@@ -147,13 +156,12 @@ mod tests {
                 Plot { lo, hi: lo + size }
             };
             let mut order: Vec<(i32, i32)> = (0..N * N).map(|i| (i % N, i / N)).collect();
-            order.sort_by(|a, b| plot(a.0, a.1).span().0.total_cmp(&plot(b.0, b.1).span().0));
+            order.sort_by(|a, b| plot(a.0, a.1).nearest_squared().total_cmp(&plot(b.0, b.1).nearest_squared()));
             let mut h = Horizon::new();
             let mut seen = vec![false; (N * N) as usize];
             for &(x, z) in &order {
                 let (p, t) = (plot(x, z), heights[(z * N + x) as usize] - up);
-                seen[(z * N + x) as usize] = h.shows(&p, t);
-                h.block(&p, t);
+                seen[(z * N + x) as usize] = h.visit(&p, p.nearest_squared(), t).shows(t);
             }
             hidden += seen.iter().filter(|s| !**s).count();
             for a in 0..1500 {

@@ -1,5 +1,7 @@
 //! A world being played: the simulation plus everything needed to show it.
 
+mod motion;
+
 use super::particles::Particles;
 use super::settings::Settings;
 use crate::audio::{Air, Audio, Cue, music::Mood};
@@ -11,13 +13,13 @@ use fellspar_core::block::{self, Sound, id, id_of, reg};
 use fellspar_core::creature::{Creature, Kind};
 use fellspar_core::item::{Stack, Use, it};
 use fellspar_core::player::{Intent, Mode, Player};
-use fellspar_core::save::{Header, Vault};
-use fellspar_core::sim::{DT, Event, Sim};
-use fellspar_core::stream::{EditSource, StreamConfig, Streamer};
+use fellspar_core::save::{SaveTask, Vault, WorldLock};
+use fellspar_core::sim::{DT, Event, Machine, Sim};
+use fellspar_core::stream::{CheckedEditSource, StreamConfig, Streamer};
 use fellspar_core::tex::Tex;
 use fellspar_core::world::World;
 use fellspar_core::chunk::ColPos;
-use fellspar_core::worldgen::Generator;
+use fellspar_core::worldgen::{Dimension, Generator};
 use fellspar_core::worldgen::column::generate;
 use fellspar_core::worldgen::far::Skyline;
 use fellspar_core::worldgen::surface::{Biome, surface};
@@ -28,24 +30,21 @@ use std::sync::Arc;
 
 /// Movement runs at a fixed rate so it behaves the same at any frame rate.
 const MOVE_DT: f64 = 1.0 / 120.0;
+const VOID_LEVEL: f64 = -32.0;
 
 pub struct Session {
     pub sim: Sim,
     pub stream: Streamer,
+    pub(crate) played: bool,
     vault: Option<Arc<Vault>>,
     pub name: String,
     pub seed: u64,
     pub particles: Particles,
     move_left: f64,
+    pub(super) jump_queued: bool,
     tick_left: f64,
-    /// Put the player on the ground once it exists.
-    landing: bool,
-    swing: Option<f32>,
-    raise: f32,
-    in_hand: Stack,
-    sway: Vec2,
-    bob: f32,
-    last_step: f32,
+    hands: motion::Hands,
+    motion: motion::Motion,
     shake: f32,
     exposure: f32,
     lens: f32,
@@ -57,17 +56,38 @@ pub struct Session {
     here: Option<Biome>,
     pub named: f32,
     since_save: f32,
+    saving: Option<SaveTask>,
+    save_error: Option<io::Error>,
     flash: f32,
     /// Seconds since anything hostile was hunting nearby.
     calm: f32,
-    pub chart_seen: rustc_hash::FxHashSet<(i32, i32)>,
+    last_chart_cell: Option<(i32, i32)>,
     /// Saved construction arriving from a background thread.
     built: Option<std::sync::mpsc::Receiver<(ColPos, Skyline)>>,
+    // Drop after the streamer and the last asynchronous writer.
+    world_lock: Option<Arc<WorldLock>>,
+}
+
+fn dry_floor(w: &World, x: i32, y: i32, z: i32) -> bool {
+    safe_stance(w, DVec3::new(x as f64 + 0.5, y as f64 + 0.02, z as f64 + 0.5))
+}
+
+fn safe_stance(w: &World, p: DVec3) -> bool {
+    use fellspar_core::player::BODY;
+    let [x, y, z] = p.floor().as_ivec3().to_array();
+    let sky = w.generator.dimension == Dimension::Aether;
+    if y <= fellspar_core::chunk::Y_MIN + 1 || (sky && p.y <= VOID_LEVEL) { return false; }
+    if !reg().solid(w.get(x, y - 1, z)) && !reg().solid(w.get(x, y, z)) { return false; }
+    if BODY.stuck(w, p) || BODY.fluid(w, p).is_some() { return false; }
+    // An open hatch has collision at the edge, but the centre can be a
+    // shaft. Use the same downward collision as walking over the block.
+    let (ground, hit) = BODY.slide(w, p, DVec3::NEG_Y * 1.05, false, &mut Vec::new());
+    hit.floor && (!sky || ground.y > VOID_LEVEL) && BODY.fluid(w, ground).is_none()
 }
 
 /// A pleasant dry spot near the middle of the world.
 fn find_start(g: &Generator) -> DVec3 {
-    let mut fallback = DVec3::new(0.5, 90.0, 0.5);
+    let mut fallback = None;
     for i in 0..3000 {
         // Golden-angle spiral outward.
         let (a, r) = (i as f64 * 2.399_963, 14.0 * (i as f64).sqrt());
@@ -76,42 +96,41 @@ fn find_start(g: &Generator) -> DVec3 {
         let b = Biome::from_u8(s.biome[0]);
         let flat = s.h.iter().fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)));
         if matches!(b, Biome::Sunmead | Biome::Emberfall | Biome::Duskwood | Biome::Highlands) && s.h[0] > 4.0 && flat.1 - flat.0 < 2.5 {
-            fallback = DVec3::new(x + 0.5, s.h[0] as f64 + 1.0, z + 0.5);
+            fallback = Some(DVec3::new(x + 0.5, s.h[0] as f64 + 1.0, z + 0.5));
             if b == Biome::Sunmead || i > 900 {
                 break;
             }
         }
     }
-    fallback
+    fallback.unwrap_or_else(|| g.arrival())
 }
 
 impl Session {
-    fn assemble(sim: Sim, vault: Option<Arc<Vault>>, name: String, seed: u64, set: &Settings, landing: bool) -> Session {
-        let source: EditSource = match &vault {
+    fn assemble(mut sim: Sim, vault: Option<Arc<Vault>>, name: String, seed: u64, set: &Settings, landing: bool) -> Session {
+        sim.landing |= landing;
+        let source: CheckedEditSource = match &vault {
             Some(v) => {
                 let v = v.clone();
-                Arc::new(move |c| v.apply(c))
+                Arc::new(move |c| v.try_apply(c))
             }
-            None => Arc::new(|_| 0),
+            None => Arc::new(|_| Ok(0)),
         };
         let config = StreamConfig { detail: set.detail, horizon: set.horizon, ..Default::default() };
-        let stream = Streamer::new(config, sim.world.generator.clone(), source);
+        let stream = Streamer::checked(config, sim.world.generator.clone(), source);
+        let in_hand = sim.player.holding();
         Session {
             sim,
             stream,
+            played: false,
             vault,
             name,
             seed,
             particles: Particles::default(),
             move_left: 0.0,
+            jump_queued: false,
             tick_left: 0.0,
-            landing,
-            swing: None,
-            raise: 1.0,
-            in_hand: Stack::EMPTY,
-            sway: Vec2::ZERO,
-            bob: 0.0,
-            last_step: 0.0,
+            hands: motion::Hands::new(in_hand),
+            motion: motion::Motion::default(),
             shake: 0.0,
             exposure: 1.0,
             lens: 1.0,
@@ -122,14 +141,20 @@ impl Session {
             here: None,
             named: 0.0,
             since_save: 0.0,
+            saving: None,
+            save_error: None,
             flash: 0.0,
             calm: 30.0,
-            chart_seen: Default::default(),
+            last_chart_cell: None,
             built: None,
+            world_lock: None,
         }
     }
 
     pub fn create(dir: &Path, name: &str, seed: u64, mode: Mode, set: &Settings) -> io::Result<Session> {
+        std::fs::create_dir_all(dir)?;
+        let guard = Arc::new(WorldLock::acquire(dir)?);
+        if dir.join("world.json").try_exists()? { return Err(io::Error::other("A world already exists here.")); }
         let vault = Arc::new(Vault::open(dir)?);
         let world = World::new(seed);
         let start = find_start(&world.generator);
@@ -141,25 +166,53 @@ impl Session {
         }
         let sim = Sim::new(world, player);
         let mut s = Session::assemble(sim, Some(vault), name.into(), seed, set, true);
+        s.world_lock = Some(guard);
         s.save()?;
         Ok(s)
     }
 
-    pub fn open(dir: &Path, h: Header, set: &Settings) -> io::Result<Session> {
-        let vault = Arc::new(Vault::open(dir)?);
+    pub fn open(dir: &Path, set: &Settings) -> io::Result<Session> {
+        let (guard, h, vault) = Vault::open_world(dir)?;
+        let upgraded = h.legacy();
+        let vault = Arc::new(vault);
         let (name, seed) = (h.name.clone(), h.seed);
-        let mut s = Session::assemble(Vault::restore(h), Some(vault.clone()), name, seed, set, false);
+        let mut s = Self::assemble(Vault::restore(h), Some(vault.clone()), name, seed, set, false);
+        s.world_lock = Some(Arc::new(guard));
+        if upgraded { s.say("A 0.1.0 backup is in your world folder."); }
+        s.index_land(vault);
+        Ok(s)
+    }
+
+    /// The current session stays playable if opening or saving the destination fails.
+    pub fn cross(&mut self, to: Dimension, set: &Settings) -> io::Result<Session> {
+        let home = self.vault.as_ref().ok_or_else(|| io::Error::other("Open a world first"))?;
+        let vault = Arc::new(home.other(to)?);
+        self.save()?;
+        let sim = self.sim.crossing(self.seed, to).ok_or_else(|| io::Error::other("No crossing available"))?;
+        let pos = sim.player.pos.floor();
+        // Include both children of split nodes and the lighting border.
+        vault.check_arrival(ColPos::of_block(pos.x as i32, pos.z as i32), set.detail.ceil() as u8 + 3)?;
+        let mut next = Self::assemble(sim, Some(vault.clone()), self.name.clone(), self.seed, set, false);
+        next.world_lock.clone_from(&self.world_lock);
+        next.save()?;
+        next.index_land(vault);
+        next.say(format!("{}    /    M opens the atlas", to.name()));
+        Ok(next)
+    }
+
+    fn index_land(&mut self, vault: Arc<Vault>) {
         // Rebuild the outlines of everything built here, nearest first, so it
         // appears on the horizon.
-        let (send, recv) = std::sync::mpsc::channel();
-        let g = s.sim.world.generator.clone();
-        let at = ColPos::of_block(s.sim.player.pos.x as i32, s.sim.player.pos.z as i32);
+        // Limit the backlog on large saves when a frame is busy or paused.
+        let (send, recv) = std::sync::mpsc::sync_channel(64);
+        let g = self.sim.world.generator.clone();
+        let at = ColPos::of_block(self.sim.player.pos.x as i32, self.sim.player.pos.z as i32);
         std::thread::spawn(move || {
             let mut list = vault.edited_columns();
             list.sort_by_key(|p| ((p.x - at.x) as i64).pow(2) + ((p.z - at.z) as i64).pow(2));
             for p in list {
                 let mut c = generate(&g, p);
-                vault.apply(&mut c);
+                if vault.try_apply(&mut c).is_err() { continue; }
                 if let Some(k) = Skyline::of(&g, &c) {
                     // The world was closed: stop quietly.
                     if send.send((p, k)).is_err() {
@@ -168,8 +221,7 @@ impl Session {
                 }
             }
         });
-        s.built = Some(recv);
-        Ok(s)
+        self.built = Some(recv);
     }
 
     /// Scenery behind the title screen.
@@ -185,12 +237,50 @@ impl Session {
         self.vault.is_none()
     }
 
+    /// Closing and crossing are explicit checkpoints. Retry an earlier
+    /// failure with the latest state instead of leaving a stale save behind.
     pub fn save(&mut self) -> io::Result<()> {
-        self.since_save = 0.0;
-        match self.vault.clone() {
-            Some(v) => v.save(&self.name, self.seed, &mut self.sim),
-            None => Ok(()),
+        self.finish_autosave();
+        // A world that never opened must keep its original checkpoint.
+        if self.stream.read_error.is_some() && !self.played { return Ok(()); }
+        self.save_error = None;
+        if let Some(v) = &self.vault && let Err(e) = v.save(&self.name, self.seed, &mut self.sim) {
+            // Retry in ten seconds. Do not retry every frame on a full disk.
+            self.since_save = 50.0;
+            return Err(e);
         }
+        self.since_save = 0.0;
+        Ok(())
+    }
+
+    pub fn start_autosave(&mut self) {
+        if let Some(v) = &self.vault && self.saving.is_none() {
+            match v.autosave(&self.name, self.seed, &mut self.sim) {
+                Ok(task) => {
+                    self.saving = Some(task);
+                    self.since_save = 0.0;
+                }
+                Err(e) => {
+                    self.save_error = Some(e);
+                    self.since_save = 50.0;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn finish_autosave(&mut self) {
+        if let Some(task) = self.saving.take() && let Err(e) = task.finish() {
+            // A retry can reconstruct even a checkpoint interrupted before
+            // compression. Edits queued in the region cache are retained too.
+            for l in self.sim.world.columns.values_mut() { l.unsaved |= l.edited != 0; }
+            self.save_error = Some(e);
+            self.since_save = 50.0;
+        }
+    }
+
+    pub fn poll_autosave(&mut self) -> io::Result<()> {
+        if self.saving.as_ref().is_some_and(SaveTask::finished) { self.finish_autosave(); }
+        self.save_error.take().map_or(Ok(()), Err)
     }
 
     pub fn say(&mut self, s: impl Into<String>) {
@@ -199,49 +289,185 @@ impl Session {
 
     /// Ready to be shown: the ground around the player exists.
     pub fn arrived(&self) -> bool {
-        !self.landing && self.sim.world.ready(self.sim.player.pos.x.floor() as i32, self.sim.player.pos.z.floor() as i32) && self.stream.progress() > 0.90
+        self.stream.read_error.is_none() && !self.sim.landing && !self.sim.check_landing
+            && self.sim.world.ready(self.sim.player.pos.x.floor() as i32, self.sim.player.pos.z.floor() as i32) && self.stream.progress() > 0.90
+    }
+
+    pub fn retry_reads(&mut self) {
+        if let Some(v) = &self.vault { v.retry_reads(); }
+        self.stream.retry_reads();
     }
 
     /// Stream land around a point.
     pub fn stream_at(&mut self, p: DVec3) {
         if let Some(r) = &self.built {
             // A few per frame; each may redraw a piece of the distance.
-            for (p, k) in r.try_iter().take(16).collect::<Vec<_>>() {
+            for (p, k) in r.try_iter().take(16) {
                 self.stream.show_changes(p, k);
             }
         }
         self.stream.update(&mut self.sim.world, p.x, p.z);
+        // An edited column leaving memory may be requested again next
+        // frame. Its base must include all work from an older checkpoint.
+        if self.saving.is_some() && self.stream.unloaded.iter().any(|(_, l)| l.edited != 0) {
+            self.finish_autosave();
+        }
         for (_, l) in std::mem::take(&mut self.stream.unloaded) {
             if let (Some(v), true) = (&self.vault, l.unsaved) {
                 v.store(&l.col, l.edited);
             }
         }
-        if self.landing {
-            let p = self.sim.player.pos;
-            let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
-            if self.sim.world.ready(x, z) {
-                if let Some(y) = self.sim.world.ground(x, z) {
-                    let p = DVec3::new(p.x, y as f64 + 0.05, p.z);
-                    self.sim.player.pos = p;
-                    self.sim.player.last = p;
-                    self.sim.player.spawn = p;
-                    self.sim.player.peak = p.y;
+        if self.stream.read_error.is_none() && (self.sim.landing || self.sim.check_landing) && !self.is_backdrop() {
+            self.finish_landing();
+        }
+    }
+
+    /// A known bed or waystone might since have been walled in. Try the
+    /// nearest dry, walkable position before handing control to the player.
+    fn finish_landing(&mut self) {
+        let p = self.sim.player.pos;
+        let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
+        let w = &self.sim.world;
+        if ![-4, 4].iter().all(|i| [-4, 4].iter().all(|j| w.ready(x + i, z + j))) {
+            return;
+        }
+        let first = self.sim.landing;
+        let ground = |x, z| w.ground(x, z).filter(|&y| y > fellspar_core::chunk::Y_MIN + 1);
+        let mut home = p;
+        let mut best = f64::INFINITY;
+        let flying = self.sim.player.flying && self.sim.player.mode == Mode::Shape;
+        if !first && (if flying { !fellspar_core::player::BODY.stuck(w, p) } else { safe_stance(w, p) }) {
+            best = 0.0;
+        }
+        for r in 0i32..=4 {
+            if best <= (r * r) as f64 { break; }
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    if dx.abs().max(dz.abs()) != r { continue; }
+                    let (u, v) = (x + dx, z + dz);
+                    let top = ground(u, v);
+                    let y = if first { top.unwrap_or(p.y.floor() as i32) } else { p.y.floor() as i32 };
+                    for feet in [Some(y), Some(y + 1), Some(y - 1), Some(y + 2), Some(y - 2), top].into_iter().flatten() {
+                        if !dry_floor(w, u, feet, v) { continue; }
+                        let q = DVec3::new(u as f64 + 0.5, feet as f64 + 0.02, v as f64 + 0.5);
+                        let d = q.distance_squared(p);
+                        if d < best {
+                            home = q;
+                            best = d;
+                        }
+                    }
                 }
-                self.landing = false;
+            }
+        }
+        if !best.is_finite() && !first && p.distance_squared(self.sim.player.spawn) > 1.0 {
+            self.sim.player.relocate(self.sim.player.spawn);
+            return;
+        }
+        if !best.is_finite() {
+            // A player can mine away an entire island or flood the last
+            // bed. Try dry ground farther out before adding a safety ledge.
+            home = self.emergency_landing(p);
+        }
+        self.sim.player.relocate(home);
+        self.sim.check_landing = false;
+        self.sim.landing = false;
+        if first {
+            self.sim.player.spawn = home;
+            if self.sim.dimension() != Dimension::Surface {
+                // Both outlying landing platforms reserve a socket two steps east.
+                let at = (x + 2, home.y.floor() as i32, z);
+                let world = &mut self.sim.world;
+                if dry_floor(world, at.0, at.1, at.2)
+                    && [at.1, at.1 + 1].iter().all(|&y| reg().def(world.get(at.0, y, at.2)).replaceable) {
+                    world.set(at.0, at.1, at.2, id::WAYSTONE);
+                    world.set(at.0, at.1 + 1, at.2, id::WAYSTONE_TOP);
+                    self.sim.machines.insert(at, Machine::Waystone("Crossing".into()));
+                }
+            } else {
+                self.say("E  Crafting     M  Atlas and dimensions     H  Field guide");
             }
         }
     }
 
+    fn emergency_landing(&mut self, p: DVec3) -> DVec3 {
+        use fellspar_core::chunk::{Y_MAX, Y_MIN};
+        let sky = self.sim.dimension() == Dimension::Aether;
+        let w = &mut self.sim.world;
+        let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
+        let point = |x: i32, y: i32, z: i32| DVec3::new(x as f64 + 0.5, y as f64 + 0.02, z as f64 + 0.5);
+        for r in 5i32..=24 {
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    if dx.abs().max(dz.abs()) != r { continue; }
+                    let (u, v) = (x + dx, z + dz);
+                    if w.ready(u, v) && let Some(y) = w.ground(u, v) && dry_floor(w, u, y, v) {
+                        self.say("Your landing was blocked. Found dry ground nearby.");
+                        return point(u, y, v);
+                    }
+                }
+            }
+        }
+        // Only use empty air. Never carve through an existing build or
+        // overwrite a container to restore the way home.
+        let base = (p.y.floor() as i32 - 1).clamp(if sky { 0 } else { Y_MIN + 2 }, Y_MAX - 1);
+        for y in (base..Y_MAX).chain(((if sky { 0 } else { Y_MIN + 2 })..base).rev()) {
+            if !(-1..=1).all(|dx| (-1..=1).all(|dz|
+                (0..=2).all(|dy| w.get(x + dx, y + dy, z + dz) == id::AIR))) { continue; }
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    w.set(x + dx, y, z + dz, id::FELL_BRICK);
+                }
+            }
+            self.say("The old landing was gone. A new ledge caught you.");
+            return point(x, y + 1, z);
+        }
+        point(x, Y_MAX, z)
+    }
+
+    pub fn check_arrival(&mut self) {
+        self.sim.check_landing = true;
+        self.sim.rest();
+        self.sim.draw = 0.0;
+        self.move_left = 0.0;
+        self.jump_queued = false;
+    }
+
+    /// Below the lowest island there is nothing to land on. A gust
+    /// returns wanderers to the last safe bed with their equipment intact.
+    pub fn rescue_from_void(&mut self) -> bool {
+        if self.sim.dimension() != Dimension::Aether { return false; }
+        let p = &mut self.sim.player;
+        if p.dead || p.pos.y > VOID_LEVEL || (p.mode == Mode::Shape && p.flying) { return false; }
+        p.relocate(p.spawn);
+        if p.mode == Mode::Wander {
+            p.exhaust(3.0);
+        }
+        self.sim.events.push(Event::Teleported);
+        self.say("An updraft carried you home.");
+        true
+    }
+
+    pub fn autosave_due(&self) -> bool {
+        self.since_save > 60.0 && self.saving.is_none()
+    }
+
     /// Advance the world by one frame.
     pub fn update(&mut self, dt: f64, want: Intent, audio: &mut Option<Audio>, set: &Settings) {
+        let mut footstep = false;
         let p = &mut self.sim.player;
         if !p.dead {
+            // At high refresh rates a whole tap can occur between physics ticks.
+            self.jump_queued |= want.jump;
             self.move_left += dt.min(0.1);
             while self.move_left >= MOVE_DT {
                 self.move_left -= MOVE_DT;
-                if let Some(drop) = self.sim.player.travel(&self.sim.world, want, MOVE_DT) {
+                let movement = Intent { jump: want.jump | std::mem::take(&mut self.jump_queued), ..want };
+                let before = self.sim.player.stride;
+                if let Some(drop) = self.sim.player.travel(&self.sim.world, movement, MOVE_DT) {
                     self.sim.landed(drop);
                 }
+                let p = &self.sim.player;
+                footstep |= self.motion.travel((p.stride - before) as f32, p.sprinting);
             }
         }
         self.tick_left += dt.min(0.25);
@@ -252,38 +478,29 @@ impl Session {
         let eye = self.sim.player.eye();
         self.stream_at(eye);
         self.hear(audio);
-        self.walk_sounds(audio);
+        if footstep { self.walk_sounds(audio); }
         self.present(dt as f32, audio, set);
 
         self.since_save += dt as f32;
-        if self.since_save > 60.0 {
-            if let Err(e) = self.save() {
-                self.say(format!("Could not save: {e}"));
-            }
-        }
     }
 
     fn walk_sounds(&mut self, audio: &mut Option<Audio>) {
         let p = &self.sim.player;
-        let pace = if p.sprinting { 2.6 } else { 2.1 };
-        if p.stride - self.last_step > pace {
-            self.last_step = p.stride;
-            let c = p.pos.floor().as_ivec3();
-            // Thin covers sound like themselves, not like what is under them.
-            let on = self.sim.world.get(c.x, c.y, c.z);
-            let under = if reg().solid(on) || id_of(on) == id::SNOW_COVER { on } else { self.sim.world.get(c.x, (p.pos.y - 0.2).floor() as i32, c.z) };
-            if let Some(a) = audio {
-                let g = if p.sneaking { 0.25 } else if p.sprinting { 1.0 } else { 0.7 };
-                if p.wading.is_some() {
-                    a.play(Cue::Step(Sound::Fluid), g, 0.0, 1.0);
-                } else if under != id::AIR {
-                    a.play(Cue::Step(reg().def(under).sound), g, 0.0, 1.0);
-                }
+        let c = p.pos.floor().as_ivec3();
+        // Thin covers sound like themselves, not like what is under them.
+        let on = self.sim.world.get(c.x, c.y, c.z);
+        let under = if reg().solid(on) || id_of(on) == id::SNOW_COVER { on } else { self.sim.world.get(c.x, (p.pos.y - 0.2).floor() as i32, c.z) };
+        if let Some(a) = audio {
+            let g = if p.sneaking { 0.25 } else if p.sprinting { 1.0 } else { 0.7 };
+            if p.wading.is_some() {
+                a.play(Cue::Step(Sound::Fluid), g, 0.0, 1.0);
+            } else if under != id::AIR {
+                a.play(Cue::Step(reg().def(under).sound), g, 0.0, 1.0);
             }
-            if self.sim.player.sprinting && under != id::AIR {
-                let at = self.sim.player.pos;
-                self.particles.chips([at.x.floor() as i32, (at.y - 0.2).floor() as i32, at.z.floor() as i32], 2, under, 3);
-            }
+        }
+        if self.sim.player.sprinting && under != id::AIR {
+            let at = self.sim.player.pos;
+            self.particles.chips([at.x.floor() as i32, (at.y - 0.2).floor() as i32, at.z.floor() as i32], 2, under, 3);
         }
     }
 
@@ -316,17 +533,18 @@ impl Session {
                 }
                 Event::Placed { at, state } => {
                     play(Cue::Place(reg().def(state).sound), Some(mid(at)), 1.0, 1.0);
-                    self.swing = Some(0.0);
+                    self.hands.swing = Some(0.0);
                 }
                 Event::Dug { at, face, state } => {
                     play(Cue::Dig(reg().def(state).sound), Some(mid(at)), 1.0, 1.0);
                     self.particles.chips([at.0, at.1, at.2], face, state, 4);
-                    if self.swing.is_none_or(|s| s > 0.75) {
-                        self.swing = Some(0.0);
+                    if self.hands.swing.is_none_or(|s| s > 0.75) {
+                        self.hands.swing = Some(0.0);
                     }
                 }
                 Event::Step { .. } => {}
                 Event::Landed { drop } => {
+                    self.motion.land(drop as f32);
                     if drop > 1.4 {
                         play(Cue::Land, None, ((drop - 1.0) / 6.0).clamp(0.2, 1.0) as f32, 1.0);
                         self.particles.dust(self.sim.player.pos, (drop * 1.5) as usize, 1.6, 0xCFC4B0);
@@ -342,13 +560,17 @@ impl Session {
                     play(Cue::Fall, None, 1.0, 1.0);
                     self.sim.fall_apart();
                 }
-                Event::Ate => play(Cue::Eat, None, 1.0, 1.0),
-                Event::Drank => play(Cue::Drink, None, 1.0, 1.0),
+                Event::Ate(food) | Event::Drank(food) => {
+                    let sound = if matches!(e, Event::Drank(_)) { Cue::Drink } else { Cue::Eat };
+                    play(sound, None, 1.0, 1.0);
+                    self.hands.consume = Some((food, 0.0));
+                    self.hands.swing = None;
+                }
                 Event::Picked(s) => {
                     play(Cue::Pick, None, 0.8, 1.0);
                     match self.feed.iter_mut().find(|f| f.0.id == s.id) {
                         Some(f) => {
-                            f.0.n += s.n;
+                            f.0.n = f.0.n.saturating_add(s.n);
                             f.1 = 3.0;
                         }
                         None => self.feed.push((s, 3.0)),
@@ -403,8 +625,9 @@ impl Session {
                     self.particles.splash(at, 14);
                 }
                 Event::Swung => {
+                    self.hands.consume = None;
                     play(Cue::Swing, None, 1.0, 1.0);
-                    self.swing = Some(0.0);
+                    self.hands.swing = Some(0.0);
                 }
                 Event::Shot { at } => play(Cue::Shot, Some(at), 1.0, 1.0),
                 Event::Quench { at } => {
@@ -418,6 +641,7 @@ impl Session {
                     play(Cue::Thunder, None, 1.0 - far * 0.6, 1.05 - far * 0.25);
                 }
                 Event::Teleported => {
+                    self.motion = motion::Motion::default();
                     play(Cue::Warp, None, 1.0, 1.0);
                     let at = self.sim.player.pos + DVec3::Y;
                     self.particles.sparks(at, 40, 2.4, 0.6, 0x8CF2FF, 1.2, 0.08, -0.4);
@@ -428,8 +652,8 @@ impl Session {
     }
 
     /// Smooth values that only matter to the eye and ear.
-    fn present(&mut self, dt: f32, audio: &mut Option<Audio>, _set: &Settings) {
-        let sim = &self.sim;
+    fn present(&mut self, dt: f32, audio: &mut Option<Audio>, set: &Settings) {
+        let sim = &mut self.sim;
         let p = &sim.player;
         let eye = p.eye();
         let c = eye.floor().as_ivec3();
@@ -460,7 +684,7 @@ impl Session {
             let b = sim.world.biome_at(c.x, c.z);
             if self.here != Some(b) {
                 // Rivers and beaches are seams between places, not places.
-                if !matches!(b, Biome::River | Biome::Beach) && self.here.is_some() {
+                if sim.dimension() == Dimension::Surface && !matches!(b, Biome::River | Biome::Beach) && self.here.is_some() {
                     self.place = Some((b, 5.0));
                 }
                 self.here = Some(b);
@@ -474,40 +698,24 @@ impl Session {
         }
         // Chart the country as it comes into view.
         let cell = ((p.pos.x / 64.0).floor() as i32, (p.pos.z / 64.0).floor() as i32);
-        if !self.chart_seen.contains(&(cell.0 + 7, cell.1)) || !self.chart_seen.contains(&(cell.0 - 7, cell.1)) {
+        if self.last_chart_cell != Some(cell) {
+            self.last_chart_cell = Some(cell);
             for dz in -7i32..=7 {
                 for dx in -7i32..=7 {
                     if dx * dx + dz * dz <= 52 {
-                        self.chart_seen.insert((cell.0 + dx, cell.1 + dz));
+                        sim.chart_seen.insert((cell.0 + dx, cell.1 + dz));
                     }
                 }
             }
         }
 
-        // Hand.
-        let held = p.holding();
-        if held.id != self.in_hand.id || held.is_empty() != self.in_hand.is_empty() {
-            self.raise -= dt * 7.0;
-            if self.raise <= 0.0 {
-                self.in_hand = held;
-                self.raise = 0.0;
-                self.named = 2.2;
-            }
-        } else {
-            self.in_hand = held;
-            self.raise = (self.raise + dt * 6.0).min(1.0);
+        let drawing = sim.draw > 0.0;
+        if self.hands.update(dt, p.holding(), drawing) {
+            self.named = 2.2;
         }
-        if let Some(s) = &mut self.swing {
-            *s += dt / 0.27;
-            if *s >= 1.0 {
-                self.swing = None;
-            }
-        }
-        self.sway *= 1.0 - (dt * 9.0).min(1.0);
-        let walking = p.contact.floor && p.vel.x.hypot(p.vel.z) > 0.6;
-        self.bob += ((walking as i32 as f32) - self.bob) * (dt * 7.0).min(1.0);
+        self.motion.update(dt, p, set.bob, drawing);
         let lens = if p.sprinting && !p.flying { 1.09 } else if p.flying && p.sprinting { 1.14 } else { 1.0 } - sim.draw * 0.16;
-        self.lens += (lens - self.lens) * (dt * 9.0).min(1.0);
+        self.lens += (lens - self.lens) * (1.0 - (-9.0 * dt).exp());
 
         self.particles.ambient(&sim.world, eye, sim.night(), dt);
         self.particles.update(&sim.world, dt);
@@ -533,8 +741,8 @@ impl Session {
     }
 
     /// Let the hand lag behind quick turns.
-    pub fn nudge(&mut self, look: Vec2) {
-        self.sway = (self.sway + look * vec2(-0.00028, 0.00028)).clamp(Vec2::splat(-0.07), Vec2::splat(0.07));
+    pub fn nudge(&mut self, radians: Vec2) {
+        self.motion.turn(radians);
     }
 
     pub fn camera(&self, clock: f32, set: &Settings) -> Scene {
@@ -544,10 +752,10 @@ impl Session {
         let mut roll = 0.0;
         let (mut yaw, mut pitch) = (p.yaw, p.pitch);
         if set.bob && !p.flying {
-            let s = p.stride * 1.55;
+            let shift = self.motion.eye(k as f32);
             let right = DVec3::new((p.yaw as f64).cos(), 0.0, (p.yaw as f64).sin());
-            eye += right * (s.sin() * 0.040 * self.bob) as f64 - DVec3::Y * (s.cos().abs() * 0.052 * self.bob) as f64;
-            roll += s.sin() * 0.0028 * self.bob;
+            eye += right * shift.x as f64 + DVec3::Y * shift.y as f64;
+            roll += shift.x * 0.076;
         }
         if self.shake > 0.0 {
             let a = self.shake * self.shake;
@@ -573,6 +781,7 @@ impl Session {
             }
         }
         Scene {
+            dimension: self.sim.world.generator.dimension,
             eye,
             yaw,
             pitch,
@@ -590,7 +799,7 @@ impl Session {
                 Some(id::EMBERFLOW) => 2,
                 _ => 0,
             },
-            exposure: self.exposure,
+            exposure: self.exposure * set.brightness,
             horizon: set.horizon as f32,
             wash,
         }
@@ -621,7 +830,7 @@ impl Session {
         stage.flags = 0;
         stage.at = Mat4::IDENTITY;
         self.particles.draw(stage, w, eye, cam);
-        self.particles.weather(stage, w, eye, scene.clock, scene.rain, scene.snow, cam);
+        self.particles.weather(stage, w, eye, scene.clock, [scene.rain, scene.snow], cam);
         if show_hand {
             self.draw_target(stage, eye);
             self.draw_hand(stage, scene);
@@ -647,9 +856,8 @@ impl Session {
                 s.thing(c.item.id, 1.0);
             }
             _ => {
-                let mut m = Mat4::from_rotation_translation(Quat::from_rotation_y(-yaw), rel);
+                let m = Mat4::from_rotation_translation(Quat::from_rotation_y(-yaw), rel);
                 if c.hurt > 0.0 {
-                    m = m * Mat4::from_rotation_z((c.hurt * 14.0).sin() * 0.10);
                     s.flags = ((c.hurt / 0.45).min(1.0) * 255.0) as u32 * 0x1_0000;
                 }
                 s.at = m;
@@ -707,22 +915,24 @@ impl Session {
         let c = scene.eye.floor().as_ivec3();
         let mut l = light(self.sim.world.light_at(c.x, c.y, c.z));
         // Carried light falls on the carrier.
-        let e = if self.in_hand.is_empty() || self.in_hand.id >= 1024 { 0 } else { reg().emitted(self.in_hand.id) };
+        let e = if self.hands.held.is_empty() || self.hands.held.id >= 1024 { 0 } else { reg().emitted(self.hands.held.id) };
         l = l.max(light(e));
         s.light = l;
         s.flags = crate::render::actors::HAND;
         s.at = Mat4::IDENTITY;
-        let k = p.stride * 1.55;
-        let bob = vec2(k.sin() * 0.030, -k.cos().abs() * 0.030) * self.bob;
-        let pose = HandPose { swing: self.swing.unwrap_or(0.0), raise: self.raise, bob, draw: self.sim.draw, sway: self.sway };
-        models::hand(s, self.in_hand.id, !self.in_hand.is_empty(), &pose);
+        let k = (self.move_left / MOVE_DT).clamp(0.0, 1.0) as f32;
+        let pose = self.hands.pose(&self.motion, k, self.sim.draw);
+        models::hand(s, self.hands.held.id, !self.hands.held.is_empty(), &pose);
         s.flags = 0;
     }
 
     /// Draw or loose the bow. Returns whether a bow is being drawn.
-    pub fn bow(&mut self, held: bool, dt: f32) -> bool {
+    pub fn bow(&mut self, held: bool, fresh: bool, dt: f32) -> bool {
         let bow = matches!(self.sim.player.holding().def().does, Use::Bow) && !self.sim.player.holding().is_empty();
-        let ready = self.sim.player.mode == Mode::Shape || self.sim.player.pack.count(it::ARROW) > 0;
+        let ready = !bow || self.sim.player.mode == Mode::Shape || self.sim.player.pack.count(it::ARROW) > 0;
+        if !ready && fresh {
+            self.say("No arrows left.");
+        }
         if bow && held && ready {
             self.sim.draw = (self.sim.draw + dt / 0.85).min(1.0);
             return true;
@@ -731,9 +941,13 @@ impl Session {
             if bow && !held {
                 let pull = self.sim.draw;
                 self.sim.loose(pull);
+                self.motion.release(pull);
             }
             self.sim.draw = 0.0;
         }
         bow
     }
 }
+
+#[cfg(test)]
+mod tests;

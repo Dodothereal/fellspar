@@ -884,7 +884,7 @@ pub fn cuboids(s: State, joins: u8) -> Cuboids {
             }
             Model::PusherHead => {
                 let dir = (m & 7) as usize % 6;
-                let (axis, pos) = (dir / 2, dir % 2 == 0);
+                let (axis, pos) = (dir / 2, dir.is_multiple_of(2));
                 let axis = [0usize, 1, 2][axis];
                 let (mut a, mut b) = ([0i8; 3], [8i8; 3]);
                 if pos {

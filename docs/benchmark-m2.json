@@ -2,191 +2,396 @@
   {
     "name": "generate one column, one thread",
     "unit": "us",
-    "value": 925.9104765625
+    "value": 1029.3326796875
   },
   {
     "name": "generate, all cores",
     "unit": "columns/s",
-    "value": 5781.293225611581
+    "value": 5335.720957300872
   },
   {
     "name": "generate, all cores",
     "unit": "16x16 chunks/s",
-    "value": 23125.172902446324
+    "value": 21342.88382920349
   },
   {
     "name": "generate, all cores",
     "unit": "billion blocks/s",
-    "value": 3.7888283283368054
+    "value": 3.4968180865766993
   },
   {
     "name": "light one column, one thread",
     "unit": "us",
-    "value": 472.0457152777778
+    "value": 376.86284722222223
   },
   {
     "name": "mesh one 32x32x32 section, one thread",
     "unit": "us",
-    "value": 103.31293594771243
+    "value": 78.50057189542484
   },
   {
     "name": "mesh, one thread",
     "unit": "million quads/s",
-    "value": 9.600086018244511
+    "value": 12.634469379620272
   },
   {
     "name": "generate and mesh one distant column, one thread",
     "unit": "us",
-    "value": 436.3882952380953
+    "value": 368.8289666666667
   },
   {
     "name": "shared path field around the player",
     "unit": "us",
-    "value": 259.167
+    "value": 75.083
   },
   {
     "name": "one tick with 1000 creatures",
     "unit": "ms",
-    "value": 0.135959
+    "value": 0.09820899999999999
   },
   {
     "name": "one tick with 10000 creatures",
     "unit": "ms",
-    "value": 0.524083
+    "value": 0.508375
   },
   {
     "name": "one tick with 100000 creatures",
     "unit": "ms",
-    "value": 6.532333
+    "value": 5.446875
   },
   {
-    "name": "set one block and repair its light",
+    "name": "legacy set attempt (180 changes in 4000 calls)",
     "unit": "us",
-    "value": 5.8195625
+    "value": 3.198125
+  },
+  {
+    "name": "change one block and repair light (4000 mixed edits)",
+    "unit": "us",
+    "value": 24.13576025
   },
   {
     "name": "24 springs flooding, average tick",
     "unit": "ms",
-    "value": 0.011830731249999995
+    "value": 0.03319066249999997
   },
   {
     "name": "24 springs flooding, worst tick",
     "unit": "ms",
-    "value": 0.029084000000000002
+    "value": 0.84325
   },
   {
     "name": "1 km horizon",
     "unit": "ms",
-    "value": 303.27691699999997
+    "value": 261.28558400000003
   },
   {
     "name": "8 km horizon (default)",
     "unit": "ms",
-    "value": 376.904667
+    "value": 344.598208
   },
   {
     "name": "32 km horizon",
     "unit": "ms",
-    "value": 433.260208
+    "value": 393.415083
   },
   {
     "name": "full quality: meadow and sea",
     "unit": "frames/s",
-    "value": 142.4117226277839
+    "value": 180.2393871950955
   },
   {
     "name": "full quality: inside a dark forest",
     "unit": "frames/s",
-    "value": 141.39396358147636
+    "value": 199.29214340328448
   },
   {
     "name": "full quality: mountain overlook",
     "unit": "frames/s",
-    "value": 158.5172403229706
+    "value": 209.72280612692464
   },
   {
     "name": "full quality: high above everything",
     "unit": "frames/s",
-    "value": 180.4299985170909
+    "value": 217.51532650375992
   },
   {
     "name": "full quality: overall",
     "unit": "frames/s",
-    "value": 154.17163820696334
+    "value": 200.9785278236366
   },
   {
-    "name": "full quality: processor time per frame",
+    "name": "full quality: CPU submit median (cached, frozen view and clock)",
     "unit": "ms",
-    "value": 0.5730839999999999
+    "value": 0.269708
+  },
+  {
+    "name": "full quality: terrain shadow frames per 200 (cached, frozen view and clock)",
+    "unit": "frames",
+    "value": 1.0
+  },
+  {
+    "name": "full quality: CPU submit median (moving view, advancing clock)",
+    "unit": "ms",
+    "value": 0.646125
+  },
+  {
+    "name": "full quality: terrain shadow frames per 200 (moving view, advancing clock)",
+    "unit": "frames",
+    "value": 125.0
   },
   {
     "name": "first frame in a new place (whole view uploaded)",
     "unit": "ms",
-    "value": 48.149167
+    "value": 29.475167
   },
   {
     "name": "flying 120 blocks/s over new land, average",
     "unit": "frames/s",
-    "value": 153.6295979403541
+    "value": 162.15608488909032
   },
   {
     "name": "flying 120 blocks/s, slowest 1% of frames",
     "unit": "ms",
-    "value": 12.628458
+    "value": 15.210666
   },
   {
     "name": "flying 120 blocks/s, slowest frame",
     "unit": "ms",
-    "value": 17.597375
+    "value": 76.977416
+  },
+  {
+    "name": "flying 120 blocks/s, CPU submit p99",
+    "unit": "ms",
+    "value": 3.714333
+  },
+  {
+    "name": "flying 120 blocks/s, GPU wait p99",
+    "unit": "ms",
+    "value": 12.358125000000001
+  },
+  {
+    "name": "flying 120 blocks/s, streaming p99",
+    "unit": "ms",
+    "value": 0.16508400440216064
+  },
+  {
+    "name": "flying 120 blocks/s, upload p99",
+    "unit": "ms",
+    "value": 1.0371249914169312
+  },
+  {
+    "name": "flying 120 blocks/s, sampled frames",
+    "unit": "frames",
+    "value": 2433.0
+  },
+  {
+    "name": "flying 120 blocks/s, frames over 16.67 ms",
+    "unit": "frames",
+    "value": 15.0
+  },
+  {
+    "name": "flying 120 blocks/s, less than half the land in place",
+    "unit": "frames",
+    "value": 0.0
   },
   {
     "name": "land on the GPU",
     "unit": "MB",
-    "value": 116.36601257324219
+    "value": 117.30697631835938
   },
   {
     "name": "land in main memory",
     "unit": "MB",
-    "value": 384.2197265625
+    "value": 384.62890625
   },
   {
     "name": "light quality: meadow and sea",
     "unit": "frames/s",
-    "value": 223.1006189368921
+    "value": 246.18247906987335
   },
   {
     "name": "light quality: inside a dark forest",
     "unit": "frames/s",
-    "value": 281.30143653906464
+    "value": 290.87434464646674
   },
   {
     "name": "light quality: mountain overlook",
     "unit": "frames/s",
-    "value": 300.16970844891426
+    "value": 286.8745823383991
   },
   {
     "name": "light quality: high above everything",
     "unit": "frames/s",
-    "value": 323.23046220844986
+    "value": 316.4733683858868
   },
   {
     "name": "light quality: overall",
     "unit": "frames/s",
-    "value": 276.57918199031366
+    "value": 282.8356855238201
   },
   {
-    "name": "light quality: processor time per frame",
+    "name": "light quality: CPU submit median (cached, frozen view and clock)",
     "unit": "ms",
-    "value": 0.319667
+    "value": 0.105208
+  },
+  {
+    "name": "light quality: terrain shadow frames per 200 (cached, frozen view and clock)",
+    "unit": "frames",
+    "value": 0.0
+  },
+  {
+    "name": "light quality: CPU submit median (moving view, advancing clock)",
+    "unit": "ms",
+    "value": 0.33575
+  },
+  {
+    "name": "light quality: terrain shadow frames per 200 (moving view, advancing clock)",
+    "unit": "frames",
+    "value": 0.0
   },
   {
     "name": "256 blocks, full quality",
     "unit": "frames/s",
-    "value": 185.31611553932393
+    "value": 242.15480784182046
   },
   {
     "name": "256 blocks, light quality",
     "unit": "frames/s",
-    "value": 382.35909145994293
+    "value": 358.8359362228929
+  },
+  {
+    "name": "Surface: enter and settle",
+    "unit": "ms",
+    "value": 461.81479199999995
+  },
+  {
+    "name": "Surface: walking with HUD",
+    "unit": "frames/s",
+    "value": 215.85071872218532
+  },
+  {
+    "name": "Surface: CPU submit median",
+    "unit": "ms",
+    "value": 4.397666
+  },
+  {
+    "name": "Surface: CPU submit 99th percentile",
+    "unit": "ms",
+    "value": 8.757166999999999
+  },
+  {
+    "name": "Surface: slowest CPU submit",
+    "unit": "ms",
+    "value": 14.381833
+  },
+  {
+    "name": "Surface: game and encoding p99",
+    "unit": "ms",
+    "value": 1.7982079982757568
+  },
+  {
+    "name": "Surface: finish and queue p99",
+    "unit": "ms",
+    "value": 8.107917029087066
+  },
+  {
+    "name": "Surface: walking displacement",
+    "unit": "blocks",
+    "value": 21.7315424984343
+  },
+  {
+    "name": "Surface: walking frames with terrain shadows",
+    "unit": "frames",
+    "value": 432.0
+  },
+  {
+    "name": "Cinderdeep: enter and settle",
+    "unit": "ms",
+    "value": 794.472292
+  },
+  {
+    "name": "Cinderdeep: walking with HUD",
+    "unit": "frames/s",
+    "value": 137.33381263657947
+  },
+  {
+    "name": "Cinderdeep: CPU submit median",
+    "unit": "ms",
+    "value": 6.398041999999999
+  },
+  {
+    "name": "Cinderdeep: CPU submit 99th percentile",
+    "unit": "ms",
+    "value": 16.18875
+  },
+  {
+    "name": "Cinderdeep: slowest CPU submit",
+    "unit": "ms",
+    "value": 19.415249999999997
+  },
+  {
+    "name": "Cinderdeep: game and encoding p99",
+    "unit": "ms",
+    "value": 1.4512500762939453
+  },
+  {
+    "name": "Cinderdeep: finish and queue p99",
+    "unit": "ms",
+    "value": 14.455249959945677
+  },
+  {
+    "name": "Cinderdeep: walking displacement",
+    "unit": "blocks",
+    "value": 21.708681361466276
+  },
+  {
+    "name": "Cinderdeep: walking frames with terrain shadows",
+    "unit": "frames",
+    "value": 394.0
+  },
+  {
+    "name": "Skyreach: enter and settle",
+    "unit": "ms",
+    "value": 496.56179099999997
+  },
+  {
+    "name": "Skyreach: walking with HUD",
+    "unit": "frames/s",
+    "value": 230.71402205732255
+  },
+  {
+    "name": "Skyreach: CPU submit median",
+    "unit": "ms",
+    "value": 4.089416
+  },
+  {
+    "name": "Skyreach: CPU submit 99th percentile",
+    "unit": "ms",
+    "value": 6.837458
+  },
+  {
+    "name": "Skyreach: slowest CPU submit",
+    "unit": "ms",
+    "value": 9.385333
+  },
+  {
+    "name": "Skyreach: game and encoding p99",
+    "unit": "ms",
+    "value": 1.347749948501587
+  },
+  {
+    "name": "Skyreach: finish and queue p99",
+    "unit": "ms",
+    "value": 6.476249999046326
+  },
+  {
+    "name": "Skyreach: walking displacement",
+    "unit": "blocks",
+    "value": 21.80085571571324
+  },
+  {
+    "name": "Skyreach: walking frames with terrain shadows",
+    "unit": "frames",
+    "value": 395.0
   }
 ]

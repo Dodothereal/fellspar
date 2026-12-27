@@ -20,6 +20,8 @@ pub const CARD: u32 = 1;
 pub const HAND: u32 = 2;
 pub const UNLIT: u32 = 4;
 pub const WHOLE: u32 = 8;
+/// A solid cut from an icon. Each side picks up the colour at its own edge.
+pub const EXTRUDED: u32 = 16;
 
 pub fn rgb(c: u32) -> u32 {
     (c >> 16 & 255) | (c & 0xFF00) | (c & 255) << 16 | 0xFF00_0000
@@ -45,12 +47,14 @@ pub struct Stage {
     pub at: Mat4,
     pub light: Vec4,
     pub flags: u32,
+    /// Blend from a corner carry to the centre sight line when aiming.
+    pub hand_aim: f32,
     stack: Vec<Mat4>,
 }
 
 impl Default for Stage {
     fn default() -> Self {
-        Stage { list: Vec::new(), at: Mat4::IDENTITY, light: Vec4::new(1.0, 0.0, 0.0, 0.0), flags: 0, stack: Vec::new() }
+        Stage { list: Vec::new(), at: Mat4::IDENTITY, light: Vec4::new(1.0, 0.0, 0.0, 0.0), flags: 0, hand_aim: 0.0, stack: Vec::new() }
     }
 }
 
@@ -58,12 +62,13 @@ impl Stage {
     pub fn clear(&mut self) {
         self.list.clear();
         self.flags = 0;
+        self.hand_aim = 0.0;
     }
 
     /// Everything drawn inside `f` moves with a joint at `pivot`.
     pub fn joint(&mut self, pivot: Vec3, turn: glam::Quat, f: impl FnOnce(&mut Stage)) {
         self.stack.push(self.at);
-        self.at = self.at * Mat4::from_rotation_translation(turn, pivot);
+        self.at *= Mat4::from_rotation_translation(turn, pivot);
         f(self);
         self.at = self.stack.pop().unwrap();
     }
@@ -91,8 +96,8 @@ impl Stage {
         self.list.push(Actor { rows: [m.row(0), m.row(1), m.row(2)], light: self.light, tint, flags: flags | self.flags, layers, uv });
     }
 
-    /// A picture with a little thickness, for held and dropped items.
-    pub fn slab_card(&mut self, size: f32, layer: u32) {
+    /// Lightweight slices for distant drops. Held items use solid profiles.
+    fn slab_card(&mut self, size: f32, layer: u32) {
         for k in 0..5 {
             let z = (k as f32 - 2.0) * 0.012 * size;
             // Inner slices are darker so the edge reads as a side.
@@ -131,6 +136,21 @@ pub struct HandData {
     pub to_world: Mat4,
 }
 
+impl HandData {
+    /// Move the resting hand out on wide displays. On narrow windows scale
+    /// both axes together about the lower edge. Preserve the TAA jitter.
+    pub(crate) fn framed(mut self, aim: f32) -> Self {
+        let aspect = self.proj.y_axis.y / self.proj.x_axis.x;
+        let fit = (aspect / 1.65).min(1.0);
+        let wide = (1.0 - (16.0 / 9.0) / aspect).max(0.0);
+        self.proj.x_axis.x *= fit;
+        self.proj.y_axis.y *= fit;
+        self.proj.z_axis.x -= wide * 0.52 * (1.0 - aim);
+        self.proj.z_axis.y += 1.0 - fit - aim * (1.0 - fit).min(0.18);
+        self
+    }
+}
+
 pub struct ActorPass {
     buffer: wgpu::Buffer,
     pub hand: wgpu::Buffer,
@@ -138,6 +158,7 @@ pub struct ActorPass {
     pub pipe: wgpu::RenderPipeline,
     pub shadow: wgpu::RenderPipeline,
     pub count: u32,
+    shadow_count: u32,
 }
 
 pub struct Layouts<'a> {
@@ -185,18 +206,21 @@ impl ActorPass {
                 cache: None,
             })
         };
-        let pipe = make("actors", &[Some(l.frame), Some(&layout)], "vs_actor", "fs_actor", Some(super::SCENE), wgpu::CompareFunction::GreaterEqual, Default::default());
+        let pipe = make("actors", &[Some(l.frame), Some(&layout)], "vs_actor", "fs_actor", Some(gpu.scene_format()), wgpu::CompareFunction::GreaterEqual, Default::default());
         let slope = wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 };
         let shadow = make("actor shadows", &[Some(l.lite), Some(&layout), Some(l.cascade)], "vs_actor_shadow", "fs_actor_shadow", None, wgpu::CompareFunction::Less, slope);
-        ActorPass { buffer, hand, bind, pipe, shadow, count: 0 }
+        ActorPass { buffer, hand, bind, pipe, shadow, count: 0, shadow_count: 0 }
     }
 
     pub fn upload(&mut self, gpu: &Gpu, stage: &Stage, hand: &HandData) {
         self.count = stage.list.len() as u32;
+        // The entire view model comes last. Skip its vertices in every
+        // shadow cascade; the shader still handles any interleaved flags.
+        self.shadow_count = stage.list.iter().rposition(|a| a.flags & HAND == 0).map_or(0, |i| i as u32 + 1);
         if self.count > 0 {
             gpu.queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&stage.list));
         }
-        gpu.queue.write_buffer(&self.hand, 0, bytemuck::bytes_of(hand));
+        gpu.queue.write_buffer(&self.hand, 0, bytemuck::bytes_of(&hand.framed(stage.hand_aim)));
     }
 
     pub fn draw(&self, p: &mut wgpu::RenderPass) {
@@ -208,10 +232,10 @@ impl ActorPass {
     }
 
     pub fn draw_shadow(&self, p: &mut wgpu::RenderPass) {
-        if self.count > 0 {
+        if self.shadow_count > 0 {
             p.set_pipeline(&self.shadow);
             p.set_bind_group(1, &self.bind, &[]);
-            p.draw(0..36, 0..self.count);
+            p.draw(0..36, 0..self.shadow_count);
         }
     }
 }

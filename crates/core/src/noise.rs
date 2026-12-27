@@ -199,11 +199,8 @@ impl Fractal {
                 let mut ix = 0;
                 while ix < g.nx {
                     let m = LANES.min(g.nx - ix);
-                    let mut xs = [0.0f32; LANES];
+                    let mut xs: [f32; LANES] = std::array::from_fn(|i| ox + (ix + i) as f32 * step);
                     let mut zs = [oz; LANES];
-                    for i in 0..LANES {
-                        xs[i] = ox + (ix + i) as f32 * step;
-                    }
                     if let Some((wx, wz)) = warp {
                         for i in 0..m {
                             xs[i] += wx[row + ix + i] * fq;

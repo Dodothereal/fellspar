@@ -1,5 +1,8 @@
 //! The running world: time, weather, machines, growth and everything alive.
 
+mod realm;
+pub use realm::Realm;
+
 use crate::block::{self, FACE_DIR, Model, Shape, State, id, id_of, meta_of, reg, with_meta};
 use crate::chunk::*;
 use crate::creature::{Creature, Deed, FlowField, Kind, Scene, birth_seed, step_all, who_lives_here};
@@ -12,6 +15,7 @@ use crate::player::{Mode, Player, REACH};
 use crate::recipe::{self, Recipe, Station};
 use crate::resonance::{self, Effect, Pos};
 use crate::world::World;
+use crate::worldgen::Dimension;
 use glam::DVec3;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -33,8 +37,8 @@ pub enum Event {
     Landed { drop: f64 },
     Hurt,
     Died,
-    Ate,
-    Drank,
+    Ate(Stack),
+    Drank(Stack),
     Picked(Stack),
     ToolBroke,
     Voice { kind: Kind, at: DVec3 },
@@ -86,9 +90,28 @@ pub struct Mining {
     pub done: f32,
 }
 
+/// Events whose terrain has streamed out. Kept off the active tick heap
+/// so a distant flood cannot starve the player's machines every tick.
+#[derive(Default)]
+struct SleepingColumn {
+    ticks: Vec<Pos>,
+    neighbours: Vec<Pos>,
+}
+
 pub struct Sim {
     pub world: World,
     pub player: Player,
+    /// One exploration record per dimension, in 64-block cells.
+    pub chart_seen: FxHashSet<(i32, i32)>,
+    /// A player marker in this dimension, stored in block coordinates.
+    pub pin: Option<(i32, i32)>,
+    pub(crate) away: Vec<Realm>,
+    /// First landing still needs to choose a safe floor. Also saved if the
+    /// game closes while the first columns are streaming.
+    pub landing: bool,
+    /// Recheck a return point or waystone when its terrain arrives, even
+    /// if the game closed during transit. This is not a new spawn.
+    pub check_landing: bool,
     pub creatures: Vec<Creature>,
     pub machines: FxHashMap<Pos, Machine>,
     pub days: f64,
@@ -98,11 +121,14 @@ pub struct Sim {
     pub mining: Option<Mining>,
     /// Seconds until the player may swing or place again.
     pub busy: f32,
+    /// Suppress repeated fullness messages while the button stays down.
+    last_food_use: Option<u64>,
     pub draw: f32,
     pub rules: Rules,
     flow: FlowField,
     later: BinaryHeap<Reverse<(u64, Pos)>>,
     queued: FxHashSet<Pos>,
+    sleeping: FxHashMap<ColPos, SleepingColumn>,
     seed: u32,
     pub stats: SimStats,
 }
@@ -135,6 +161,11 @@ impl Sim {
         Sim {
             world,
             player,
+            chart_seen: FxHashSet::default(),
+            pin: None,
+            away: Vec::new(),
+            landing: false,
+            check_landing: false,
             creatures: Vec::new(),
             machines: FxHashMap::default(),
             days: 0.34,
@@ -143,11 +174,13 @@ impl Sim {
             events: Vec::new(),
             mining: None,
             busy: 0.0,
+            last_food_use: None,
             draw: 0.0,
             rules: Rules::default(),
             flow: FlowField::default(),
             later: BinaryHeap::new(),
             queued: FxHashSet::default(),
+            sleeping: FxHashMap::default(),
             seed,
             stats: SimStats::default(),
         }
@@ -181,18 +214,21 @@ impl Sim {
         self.change_weather();
         self.busy = (self.busy - DT as f32).max(0.0);
 
+        if !self.sleeping.is_empty() && self.tick.is_multiple_of(5) {
+            self.wake_columns();
+        }
         self.react();
         self.run_later();
         self.grow();
         self.run_machines();
         self.live();
-        if self.rules.spawns && self.tick % 10 == 0 {
+        if self.rules.spawns && self.tick.is_multiple_of(10) {
             self.populate();
         }
         if self.player.endure(DT as f32) {
             self.events.push(if self.player.dead { Event::Died } else { Event::Hurt });
         }
-        if self.tick % 5 == 0 {
+        if self.tick.is_multiple_of(5) {
             self.tread();
         }
         self.stats.creatures = self.creatures.len() as u32;
@@ -200,7 +236,7 @@ impl Sim {
     }
 
     fn change_weather(&mut self) {
-        if !self.rules.weather {
+        if !self.rules.weather || self.dimension() == Dimension::Cinder {
             return;
         }
         let w = &mut self.weather;
@@ -222,12 +258,26 @@ impl Sim {
         }
     }
 
+    /// Restore work when the corresponding columns are resident again.
+    fn wake_columns(&mut self) {
+        self.sleeping.retain(|col, events| {
+            if !self.world.ready(col.x * 32, col.z * 32) { return true; }
+            self.world.changed.append(&mut events.neighbours);
+            self.later.extend(events.ticks.iter().map(|&p| Reverse((self.tick, p))));
+            false
+        });
+    }
+
     /// Follow up on blocks that changed since the last tick.
     fn react(&mut self) {
         let changed = std::mem::take(&mut self.world.changed);
         self.stats.updates = changed.len() as u32;
         let mut fx = Vec::new();
         for &p in &changed {
+            if !self.world.ready(p.0, p.2) {
+                self.sleeping.entry(ColPos::of_block(p.0, p.2)).or_default().neighbours.push(p);
+                continue;
+            }
             for d in [[0, 0, 0]].iter().chain(FACE_DIR.iter()) {
                 let q = (p.0 + d[0], p.1 + d[1], p.2 + d[2]);
                 let s = self.world.get(q.0, q.1, q.2);
@@ -240,7 +290,7 @@ impl Sim {
                     if let Some(f) = wet {
                         self.schedule(q, fluid::pace(f));
                     }
-                } else if s != 0 && !reg().solid(s) {
+                } else if s != 0 && fluid::floods(s) {
                     self.schedule(q, 5);
                 }
             }
@@ -342,12 +392,10 @@ impl Sim {
                 self.spill(st, DVec3::new(p.0 as f64 + 0.5, p.1 as f64 + 0.5, p.2 as f64 + 0.5));
             }
         }
-        if let Some(m) = self.machines.remove(&p) {
-            if let Machine::Coffer(inv) | Machine::Kiln { slots: inv, .. } = m {
-                for st in inv.slots {
-                    if !st.is_empty() {
-                        self.spill(st, DVec3::new(p.0 as f64 + 0.5, p.1 as f64 + 0.5, p.2 as f64 + 0.5));
-                    }
+        if let Some(Machine::Coffer(inv) | Machine::Kiln { slots: inv, .. }) = self.machines.remove(&p) {
+            for st in inv.slots {
+                if !st.is_empty() {
+                    self.spill(st, DVec3::new(p.0 as f64 + 0.5, p.1 as f64 + 0.5, p.2 as f64 + 0.5));
                 }
             }
         }
@@ -355,13 +403,17 @@ impl Sim {
 
     /// Put an item on the ground.
     pub fn spill(&mut self, s: Stack, at: DVec3) {
+        self.drop_stack(s, at, false);
+    }
+
+    fn drop_stack(&mut self, s: Stack, at: DVec3, lost: bool) {
         if s.is_empty() {
             return;
         }
         let (a, v) = (self.roll() as f64 * std::f64::consts::TAU, 1.0 + self.roll() as f64);
         let vel = DVec3::new(a.cos() * v, 3.2, a.sin() * v);
         let seed = birth_seed(at, self.tick) ^ self.seed;
-        self.creatures.push(Creature::drop(s, at, vel, seed));
+        self.creatures.push(Creature { lost, ..Creature::drop(s, at, vel, seed) });
     }
 
     fn run_later(&mut self) {
@@ -373,16 +425,19 @@ impl Sim {
                 break;
             }
             self.later.pop();
-            self.queued.remove(&p);
             if !self.world.ready(p.0, p.2) {
+                self.sleeping.entry(ColPos::of_block(p.0, p.2)).or_default().ticks.push(p);
                 continue;
             }
+            self.queued.remove(&p);
             let s = self.world.get(p.0, p.1, p.2);
             if id_of(s) == id::TREADLE {
                 self.release_treadle(p, s);
                 continue;
             }
-            if resonance::tick(&mut self.world, p, &mut fx) {
+            if resonance::tick_around(&mut self.world, p, &mut fx, |q, state| {
+                obstructed(&self.player, &self.creatures, q, state)
+            }) {
                 continue;
             }
             let hot = id_of(s) == id::EMBERFLOW;
@@ -458,10 +513,9 @@ impl Sim {
             i if (id::SUN_SWARD..=id::SNOW_SWARD).contains(&i) && (r.opaque(up) || crate::mesh::fluid_in(up).is_some()) => {
                 self.world.set(x, y, z, id::LOAM);
             }
-            id::LANTERN_LEAF | id::DUSK_LEAF | id::CINDER_LEAF | id::RIME_LEAF | id::FEN_LEAF if self.world.column(x, z).is_some_and(|c| c.edited != 0) => {
-                if !self.leaf_is_fed(x, y, z) {
-                    self.shatter((x, y, z), s, &Stack::EMPTY, true);
-                }
+            id::LANTERN_LEAF | id::DUSK_LEAF | id::CINDER_LEAF | id::RIME_LEAF | id::FEN_LEAF if self.world.column(x, z).is_some_and(|c| c.edited != 0)
+                && !self.leaf_is_fed(x, y, z) => {
+                self.shatter((x, y, z), s, &Stack::EMPTY, true);
             }
             _ => {}
         }
@@ -494,6 +548,10 @@ impl Sim {
             let Machine::Kiln { slots, burn, burn_max, done } = m else { continue };
             let was = *burn > 0.0;
             let input = slots.slots[KILN_IN];
+            // Kilns keep cooking in unloaded columns. Reconcile their light
+            // after streaming back in, even if the fire went out while away.
+            let sync = self.tick.is_multiple_of(20);
+            if input.is_empty() && !was && *done == 0.0 && !sync { continue; }
             let result = recipe::smelt(input.id).filter(|_| !input.is_empty());
             let out = slots.slots[KILN_OUT];
             let fits = result.is_some_and(|(r, _)| out.is_empty() || (out.id == r && out.n < out.def().stack));
@@ -529,8 +587,9 @@ impl Sim {
             } else {
                 *done = (*done - DT as f32 * 0.5).max(0.0);
             }
-            if was != (*burn > 0.0) {
-                flips.push((p, *burn > 0.0));
+            let lit = *burn > 0.0;
+            if was != lit || (sync && self.world.ready(p.0, p.2) && (id_of(self.world.get(p.0, p.1, p.2)) == id::KILN_LIT) != lit) {
+                flips.push((p, lit));
             }
         }
         for (p, lit) in flips {
@@ -542,7 +601,7 @@ impl Sim {
     }
 
     fn live(&mut self) {
-        if self.tick % 8 == 0 && self.creatures.iter().any(|c| c.kind.traits().hostile) {
+        if self.tick.is_multiple_of(8) && self.creatures.iter().any(|c| c.kind.traits().hostile) {
             self.flow.rebuild(&self.world, self.player.pos);
         }
         let deeds = {
@@ -574,7 +633,10 @@ impl Sim {
                 Deed::Voice { kind, at } => self.events.push(Event::Voice { kind, at }),
                 Deed::Fade { at } => self.events.push(Event::Faded { at }),
                 Deed::Slam { at } => self.events.push(Event::Slam { at }),
-                Deed::Pierce { target, power, push } => self.wound(target, power, push, self.player.pos),
+                Deed::Pierce { target, power, push } => {
+                    // Later missiles still refer to the original creature indices.
+                    self.apply_wound(target, power, push, self.player.pos);
+                }
                 Deed::Land { at, state } => self.come_to_rest(at, state),
             }
         }
@@ -592,6 +654,10 @@ impl Sim {
                 }
             }
         }
+        self.reap();
+    }
+
+    fn reap(&mut self) {
         let mut spoils = Vec::new();
         for c in &mut self.creatures {
             if c.dead && c.kind.is_living() && c.health <= 0.0 && c.hurt > 0.0 {
@@ -618,14 +684,23 @@ impl Sim {
         }
     }
 
-    /// Damage a creature by index.
+    /// An attack between ticks can be followed immediately by a save or a
+    /// crossing. Turn the kill into ordinary drops before either can happen.
     pub fn wound(&mut self, i: usize, power: f32, push: DVec3, from: DVec3) {
-        let Some(c) = self.creatures.get_mut(i) else { return };
-        if !c.kind.is_living() || c.hurt > 0.25 {
-            return;
+        if self.apply_wound(i, power, push, from) {
+            self.reap();
+        }
+    }
+
+    /// Returns whether this hit killed the target, without moving any indices.
+    fn apply_wound(&mut self, i: usize, power: f32, push: DVec3, from: DVec3) -> bool {
+        let Some(c) = self.creatures.get_mut(i) else { return false };
+        if c.dead || !c.kind.is_living() || c.hurt > 0.25 {
+            return false;
         }
         c.harm(power, push, from);
         self.events.push(Event::Wounded { kind: c.kind, at: c.pos });
+        c.dead
     }
 
     /// Bring in new life out of sight and let distant life go.
@@ -646,6 +721,9 @@ impl Sim {
                 continue;
             }
             let top = self.world.sky_at(x, z);
+            if top < Y_MIN + 6 {
+                continue;
+            }
             // Half the tries look underground near the player's own depth.
             let y = if self.roll() < 0.5 { top } else { (me.y as i32 + (self.roll() * 40.0) as i32 - 20).clamp(Y_MIN + 6, top) };
             let Some(y) = self.footing(x, y, z) else { continue };
@@ -653,7 +731,22 @@ impl Sim {
             let glow = (l >> 4 & 15).max(l >> 8 & 15).max(l >> 12);
             let water = crate::mesh::fluid_in(self.world.get(x, y, z)) == Some(id::WATER);
             let h = (self.roll() * 65536.0) as u32;
-            let Some(kind) = who_lives_here(self.world.biome_at(x, z), y, l & 15, glow, self.night(), water, h) else { continue };
+            let kind = match self.dimension() {
+                Dimension::Surface => {
+                    let Some(k) = who_lives_here(self.world.biome_at(x, z), y, l & 15, glow, self.night(), water, h) else { continue };
+                    k
+                }
+                Dimension::Cinder if water || glow > 11 => continue,
+                Dimension::Cinder => match h % 8 {
+                    0..=2 => Kind::Cinderhound,
+                    3..=4 => Kind::Shardback,
+                    _ => Kind::Lanternmoth,
+                },
+                Dimension::Aether if water => Kind::Glimmerfin,
+                Dimension::Aether if self.night() && h.is_multiple_of(3) => Kind::Gloam,
+                Dimension::Aether if h.is_multiple_of(5) => Kind::Tuftling,
+                Dimension::Aether => Kind::Lanternmoth,
+            };
             let hostile = kind.traits().hostile;
             if (hostile && (foes >= self.rules.crowd / 2 || self.player.mode == Mode::Shape)) || (!hostile && calm >= self.rules.crowd / 2) {
                 continue;
@@ -740,11 +833,15 @@ impl Sim {
 
     /// The creature under the crosshair, if nearer than any block.
     pub fn target_creature(&self) -> Option<usize> {
+        self.creature_at(self.target().as_ref())
+    }
+
+    fn creature_at(&self, block: Option<&Hit>) -> Option<usize> {
         let (eye, dir) = (self.player.eye(), self.player.look());
-        let limit = self.target().map_or(4.2, |h| h.distance.min(4.2));
+        let limit = block.map_or(4.2, |h| h.distance.min(4.2));
         let mut best: Option<(f64, usize)> = None;
         for (i, c) in self.creatures.iter().enumerate() {
-            if !c.kind.is_living() {
+            if c.dead || !c.kind.is_living() {
                 continue;
             }
             let b = c.kind.traits().body;
@@ -771,25 +868,27 @@ impl Sim {
         if self.player.dead {
             return;
         }
-        if fresh {
-            if let Some(i) = self.target_creature() {
-                self.mining = None;
-                if self.busy > 0.0 {
-                    return;
-                }
-                self.busy = 0.42;
-                self.events.push(Event::Swung);
-                let held = self.player.holding();
-                let falling = !self.player.contact.floor && self.player.vel.y < -1.0;
-                let power = item::attack_power(&held) * if falling { 1.4 } else { 1.0 };
-                let push = self.player.look().with_y(0.0).normalize_or_zero() * 7.0 + DVec3::Y * 3.8;
-                self.wound(i, power, push, self.player.pos);
-                self.use_up();
-                self.player.vigor = (self.player.vigor - 0.05).max(0.0);
-                return;
-            }
+        let target = self.target();
+        if let Some(i) = self.creature_at(target.as_ref()) {
+            self.mining = None;
+            // Keep the hold on the creature. Never tunnel into the wall
+            // behind it between the initial hit and button release.
+            if !fresh || self.busy > 0.0 { return; }
+            self.busy = 0.42;
+            self.events.push(Event::Swung);
+            let held = self.player.holding();
+            let falling = !self.player.contact.floor && self.player.vel.y < -1.0;
+            let power = item::attack_power(&held) * if falling { 1.4 } else { 1.0 };
+            let push = self.player.look().with_y(0.0).normalize_or_zero() * 7.0 + DVec3::Y * 3.8;
+            self.wound(i, power, push, self.player.pos);
+            self.use_up();
+            self.player.exhaust(0.05);
+            return;
         }
-        let Some(h) = self.target() else {
+        // A miss still moves the arm, without consuming food, durability
+        // or a combat cooldown. Mining starts on this very same frame.
+        if fresh { self.events.push(Event::Swung); }
+        let Some(h) = target else {
             self.mining = None;
             return;
         };
@@ -798,6 +897,7 @@ impl Sim {
         if self.player.mode == Mode::Shape {
             if (fresh || self.busy <= 0.0) && reg().def(s).hardness >= 0.0 {
                 self.busy = 0.18;
+                if !fresh { self.events.push(Event::Swung); }
                 self.break_block(p, s, false);
             }
             return;
@@ -814,6 +914,10 @@ impl Sim {
             time *= 1.8;
         }
         let m = self.mining.filter(|m| m.at == h.block && m.state == s).unwrap_or(Mining { at: h.block, state: s, done: 0.0 });
+        // Charge only time actually spent digging. A good tool saves food
+        // even on a partial dig, and an instant harvest is free.
+        let work = dt.min((1.0 - m.done) * time);
+        self.player.exhaust(work * 0.02);
         let before = (m.done * time / 0.22) as i32;
         let done = m.done + dt / time.max(1e-3);
         if (done * time / 0.22) as i32 != before {
@@ -824,8 +928,8 @@ impl Sim {
             self.break_block(p, s, true);
             if reg().def(s).hardness > 0.0 {
                 self.use_up();
+                self.player.exhaust(0.01);
             }
-            self.player.vigor = (self.player.vigor - 0.012).max(0.0);
         } else {
             self.mining = Some(Mining { done, ..m });
         }
@@ -863,6 +967,9 @@ impl Sim {
                 || matches!((id_of(s), id_of(t)), (id::WAYSTONE, id::WAYSTONE_TOP) | (id::WAYSTONE_TOP, id::WAYSTONE) | (id::PUSHER, id::PUSHER_HEAD) | (id::PUSHER_HEAD, id::PUSHER));
             if pair {
                 self.world.set(q.0, q.1, q.2, id::AIR);
+                if id_of(t) == id::WAYSTONE {
+                    self.machines.remove(&q);
+                }
                 if yields {
                     for d in item::drops(t, &held, || 0.5) {
                         self.spill(d, DVec3::new(q.0 as f64 + 0.5, q.1 as f64 + 0.3, q.2 as f64 + 0.5));
@@ -887,11 +994,10 @@ impl Sim {
         let hit = self.target();
         if let Some(h) = hit {
             let p = (h.block[0], h.block[1], h.block[2]);
-            if !self.player.sneaking {
-                if let Some(r) = self.touch(p) {
-                    self.busy = 0.22;
-                    return r;
-                }
+            if !self.player.sneaking
+                && let Some(r) = self.touch(p) {
+                self.busy = 0.22;
+                return r;
             }
         }
         if held.is_empty() {
@@ -903,14 +1009,16 @@ impl Sim {
                     self.place(b, h);
                 }
             }
-            Use::Food { vigor, heal } => {
-                let p = &mut self.player;
-                if p.vigor < crate::player::MAX_VIGOR - 0.5 || (heal > 0.0 && p.health < crate::player::MAX_HEALTH) {
-                    p.vigor = (p.vigor + vigor).min(crate::player::MAX_VIGOR);
-                    p.health = (p.health + heal).min(crate::player::MAX_HEALTH);
-                    self.spend(1);
-                    self.busy = 0.5;
-                    self.events.push(if held.id == it::TONIC || held.id == it::STEW { Event::Drank } else { Event::Ate });
+            Use::Food { .. } => {
+                let previous = self.last_food_use.replace(self.tick);
+                if let Some(serving) = self.player.eat() {
+                    // The hand and audio respond on press. The same busy
+                    // gate as placement paces repeat servings while held.
+                    let drink = matches!(serving.id, it::TONIC | it::STEW);
+                    self.busy = if drink { 1.0 } else if serving.id == it::BRAMBLEBERRIES { 0.55 } else { 0.75 };
+                    self.events.push(if drink { Event::Drank(serving) } else { Event::Ate(serving) });
+                } else if self.player.mode == Mode::Wander && previous.is_none_or(|t| self.tick.saturating_sub(t) > 30) {
+                    self.events.push(Event::Say(if held.id == it::TONIC { "Already at full health." } else { "You're full." }));
                 }
             }
             Use::Seed(crop) => {
@@ -942,6 +1050,7 @@ impl Sim {
                         self.world.set(h.block[0], h.block[1], h.block[2], id::TILLED);
                         self.events.push(Event::Placed { at: (h.block[0], h.block[1], h.block[2]), state: id::TILLED });
                         self.use_up();
+                        self.player.exhaust(0.02);
                         self.busy = 0.3;
                     }
                 }
@@ -982,8 +1091,10 @@ impl Sim {
             Use::Material if held.id == it::OLD_CORE => {
                 // A core set on carved stone wakes what sleeps beneath.
                 if let Some(h) = hit.filter(|h| id_of(self.world.get(h.block[0], h.block[1], h.block[2])) == id::FELL_CARVED) {
-                    self.wake_colossus(DVec3::new(h.block[0] as f64 + 0.5, h.block[1] as f64 + 1.0, h.block[2] as f64 + 0.5));
-                    self.spend(1);
+                    let near = DVec3::new(h.block[0] as f64 + 0.5, h.block[1] as f64 + 1.0, h.block[2] as f64 + 0.5);
+                    if self.wake_colossus(near) {
+                        self.spend(1);
+                    }
                     self.busy = 1.0;
                 }
             }
@@ -992,7 +1103,7 @@ impl Sim {
         None
     }
 
-    pub fn wake_colossus(&mut self, near: DVec3) {
+    pub fn wake_colossus(&mut self, near: DVec3) -> bool {
         for k in 0..12 {
             let a = k as f64 * 0.52;
             let p = near + DVec3::new(a.cos() * 7.0, 0.0, a.sin() * 7.0);
@@ -1002,10 +1113,11 @@ impl Sim {
                 self.creatures.push(Creature::new(Kind::Colossus, q, birth_seed(q, self.tick)));
                 self.events.push(Event::Slam { at: q });
                 self.events.push(Event::Say("The ground remembers how to walk."));
-                return;
+                return true;
             }
         }
         self.events.push(Event::Say("There is no room for it to rise here."));
+        false
     }
 
     fn spend(&mut self, n: u16) {
@@ -1042,7 +1154,7 @@ impl Sim {
 
     /// Release a drawn bow. `pull` is 0..1.
     pub fn loose(&mut self, pull: f32) {
-        if pull < 0.15 || !matches!(self.player.holding().def().does, Use::Bow) {
+        if self.player.dead || pull < 0.15 || !matches!(self.player.holding().def().does, Use::Bow) {
             return;
         }
         if self.player.mode == Mode::Wander && self.player.pack.remove(it::ARROW, 1) == 0 {
@@ -1054,6 +1166,7 @@ impl Sim {
         let c = Creature { vel, friendly: true, ..Creature::new(Kind::Arrow, at, birth_seed(at, self.tick)) };
         self.creatures.push(c);
         self.use_up();
+        self.player.exhaust(0.04 * pull);
         self.events.push(Event::Shot { at });
     }
 
@@ -1093,7 +1206,7 @@ impl Sim {
             }
             id::ECHO => {
                 // Four delays, shown by the block's own metadata.
-                self.world.set(p.0, p.1, p.2, with_meta(id::ECHO, m & 7 | ((m >> 3) + 1 & 3) << 3));
+                self.world.set(p.0, p.1, p.2, with_meta(id::ECHO, m & 7 | (((m >> 3) + 1) & 3) << 3));
                 self.events.push(Event::Click { at: p });
                 Some(None)
             }
@@ -1238,20 +1351,16 @@ impl Sim {
             }
         }
         let state = with_meta(b, meta);
-        // Do not wall anyone in.
-        if d.solid {
-            let base = DVec3::new(p.0 as f64, p.1 as f64, p.2 as f64);
-            let hits = |lo: DVec3, hi: DVec3| {
-                block::cuboids(state, 0).as_slice().iter().any(|c| {
-                    let a = base + DVec3::from_array(c.min.map(|v| v as f64 / 8.0));
-                    let b = base + DVec3::from_array(c.max.map(|v| v as f64 / 8.0));
-                    (0..3).all(|k| lo[k] < b[k] - 1e-6 && hi[k] > a[k] + 1e-6)
-                })
-            };
-            let (lo, hi) = self.player.body().bounds(self.player.pos);
-            if hits(lo, hi) || self.creatures.iter().any(|c| c.kind.is_living() && { let (lo, hi) = c.kind.traits().body.bounds(c.pos); hits(lo, hi) }) {
-                return;
-            }
+        if obstructed(&self.player, &self.creatures, p, state) {
+            return;
+        }
+        let crown = match b {
+            id::DOOR | id::DOOR_IRON => with_meta(b, meta | 8),
+            id::WAYSTONE => id::WAYSTONE_TOP,
+            _ => id::AIR,
+        };
+        if crown != id::AIR && obstructed(&self.player, &self.creatures, (p.0, p.1 + 1, p.2), crown) {
+            return;
         }
         self.finish_place(p, state);
         match id_of(state) {
@@ -1307,10 +1416,7 @@ impl Sim {
     }
 
     pub fn travel_to(&mut self, p: Pos) {
-        self.player.pos = DVec3::new(p.0 as f64 + 1.6, p.1 as f64 + 0.1, p.2 as f64 + 0.5);
-        self.player.last = self.player.pos;
-        self.player.vel = DVec3::ZERO;
-        self.player.peak = self.player.pos.y;
+        self.player.relocate(DVec3::new(p.0 as f64 + 1.5, p.1 as f64 + 0.05, p.2 as f64 + 0.5));
         self.events.push(Event::Teleported);
     }
 
@@ -1325,13 +1431,30 @@ impl Sim {
         }
     }
 
-    /// Scatter belongings and mark the spot where the player fell.
+    /// Scatter the pack and equipment. Recovery markers follow actual drops:
+    /// items may slide, fall, burn or be picked up one pile at a time.
     pub fn fall_apart(&mut self) {
-        let at = self.player.pos + DVec3::Y * 0.6;
-        let all: Vec<Stack> = self.player.pack.slots.iter_mut().chain(self.player.gear.iter_mut()).map(std::mem::take).filter(|s| !s.is_empty()).collect();
-        for s in all {
-            self.spill(s, at);
+        for slot in 0..self.player.pack.slots.len() {
+            let item = std::mem::take(&mut self.player.pack.slots[slot]);
+            self.lose(item);
         }
+        for slot in 0..self.player.gear.len() {
+            let item = std::mem::take(&mut self.player.gear[slot]);
+            self.lose(item);
+        }
+    }
+
+    pub fn lose(&mut self, stack: Stack) {
+        self.drop_stack(stack, self.player.pos + DVec3::Y * 0.6, true);
+    }
+
+    pub fn lost_pack(&self) -> Option<&Creature> {
+        self.creatures.iter()
+            .filter(|c| c.lost && !c.dead && c.kind == Kind::Drop && !c.item.is_empty())
+            .min_by(|a, b| {
+                let d = |c: &Creature| c.pos.distance_squared(self.player.pos);
+                d(a).total_cmp(&d(b))
+            })
     }
 }
 
@@ -1342,6 +1465,30 @@ pub fn waystone_name(p: Pos) -> String {
     let h = mix(p.0, p.1, p.2, 0x3A7E);
     format!("{}{}", A[(h & 15) as usize], B[(h >> 8) as usize % 12])
 }
+
+/// Placement and powered machinery use the same sub-block collision test.
+fn obstructed(player: &Player, creatures: &[Creature], p: Pos, state: State) -> bool {
+    if !reg().solid(state) {
+        return false;
+    }
+    let base = DVec3::new(p.0 as f64, p.1 as f64, p.2 as f64);
+    let shapes = block::cuboids(state, 0);
+    let hits = |(lo, hi): (DVec3, DVec3)| {
+        if hi.x <= base.x || lo.x >= base.x + 1.0 || hi.z <= base.z || lo.z >= base.z + 1.0 {
+            return false;
+        }
+        shapes.as_slice().iter().any(|c| {
+            let a = base + DVec3::from_array(c.min.map(|v| v as f64 / 8.0));
+            let b = base + DVec3::from_array(c.max.map(|v| v as f64 / 8.0));
+            (0..3).all(|k| lo[k] < b[k] - 1e-6 && hi[k] > a[k] + 1e-6)
+        })
+    };
+    (!player.dead && hits(player.body().bounds(player.pos)))
+        || creatures.iter().any(|c| !c.dead && c.kind.is_living() && hits(c.kind.traits().body.bounds(c.pos)))
+}
+
+#[cfg(test)]
+mod food;
 
 #[cfg(test)]
 mod tests {
@@ -1358,6 +1505,232 @@ mod tests {
         let d = at - s.player.eye();
         s.player.yaw = d.x.atan2(-d.z) as f32;
         s.player.pitch = (d.y / d.length()).asin() as f32;
+    }
+
+    #[test]
+    fn lethal_strike_keeps_one_reward_through_instant_save_and_crossing() {
+        let mut s = sim();
+        let pos = s.player.pos + DVec3::X * 3.0;
+        let boss = Creature { health: 1.0, ..Creature::new(Kind::Colossus, pos, 17) };
+        let expected = boss.clone().spoils();
+        assert!(expected.contains(&Stack::new(it::OLD_CORE, 1)));
+        s.creatures.push(boss);
+        aim(&mut s, pos + DVec3::Y * 2.0);
+        s.strike(0.016, true);
+        assert_eq!(s.target_creature(), None);
+        assert_eq!(s.events.iter().filter(|e| matches!(e, Event::Slain { kind: Kind::Colossus, .. })).count(), 1);
+        s.events.clear();
+
+        // The atlas can pause play here, before the next simulation tick.
+        let saved = serde_json::to_vec(&Realm::snapshot(&s, false)).unwrap();
+        let loaded = serde_json::from_slice::<Realm>(&saved).unwrap().resume(1, s.player.clone());
+        let mut aether = s.crossing(1, Dimension::Aether).unwrap();
+        assert!(aether.creatures.is_empty());
+        assert_eq!(aether.away[0].stacks().copied().collect::<Vec<_>>(), expected);
+        aether.landing = false;
+        let returned = aether.crossing(1, Dimension::Surface).unwrap();
+        for mut run in [s, loaded, returned] {
+            run.world = stage(0);
+            run.step();
+            run.step();
+            assert!(!run.events.iter().any(|e| matches!(e, Event::Slain { .. })));
+            assert!(run.creatures.iter().all(|c| c.kind == Kind::Drop && !c.lost));
+            assert_eq!(run.creatures.iter().map(|c| c.item).collect::<Vec<_>>(), expected);
+            for c in &mut run.creatures {
+                c.age = 1.0;
+                c.pos = run.player.pos + DVec3::Y * 0.8;
+            }
+            run.step();
+            assert_eq!(run.player.pack.count(it::OLD_CORE), 1);
+            assert!(Realm::snapshot(&run, false).stacks().next().is_none());
+        }
+    }
+
+    #[test]
+    fn simultaneous_arrows_keep_target_indices_and_reward_each_kill_once() {
+        let mut s = sim();
+        for z in [8.5, 12.5] {
+            let pos = DVec3::new(13.5, 0.0, z);
+            s.creatures.push(Creature { health: 1.0, ..Creature::new(Kind::Glimmerfin, pos, 17) });
+        }
+        // Removing the first victim early would move the second out of both shots.
+        for z in [8.5, 12.5, 12.5] {
+            s.creatures.push(Creature {
+                vel: DVec3::X * 40.0,
+                friendly: true,
+                ..Creature::new(Kind::Arrow, DVec3::new(12.0, 0.2, z), 11)
+            });
+        }
+        s.step();
+        assert_eq!(s.events.iter().filter(|e| matches!(e, Event::Slain { .. })).count(), 2);
+        assert_eq!(s.creatures.iter().map(|c| c.item).collect::<Vec<_>>(), [Stack::new(it::RAW_FIN, 1); 2]);
+    }
+
+    #[test]
+    fn summoning_only_spends_a_core_if_the_colossus_can_rise() {
+        let mut s = sim();
+        s.player.pack.slots[0] = Stack::new(it::OLD_CORE, 1);
+        // An isolated carved stone high above the floor has no nearby footing.
+        for (y, remaining) in [(30, 1), (0, 0)] {
+            s.player.pos.y = y as f64;
+            s.world.set(12, y, 10, id::FELL_CARVED);
+            aim(&mut s, DVec3::new(12.5, y as f64 + 0.5, 10.5));
+            s.busy = 0.0;
+            s.interact();
+            assert!(s.busy > 0.0);
+            assert_eq!(s.creatures.iter().any(|c| c.kind == Kind::Colossus), remaining == 0);
+            assert_eq!(s.player.pack.count(it::OLD_CORE), remaining);
+        }
+    }
+
+    #[test]
+    fn recovery_follows_only_unclaimed_belongings_across_saves() {
+        let mut s = sim();
+        let pos = s.player.pos;
+        s.spill(Stack::new(id::MARBLE, 2), pos);
+        assert!(s.lost_pack().is_none());
+        s.player.pack.slots[0] = Stack::new(it::FLINT_PICK, 1);
+        s.player.gear[1] = Stack::new(id::SKYFLAX, 1);
+        s.fall_apart();
+        s.lose(Stack::new(id::RUBBLE, 30));
+        assert_eq!(s.creatures.iter().filter(|c| c.lost).count(), 3);
+        s.creatures[1].pos.x += 7.0;
+        s.creatures[2].dead = true;
+        let saved = serde_json::to_string(&Realm::snapshot(&s, false)).unwrap();
+        let mut s = serde_json::from_str::<Realm>(&saved).unwrap().resume(2026, s.player);
+        s.world = stage(2);
+        let nearest = s.lost_pack().unwrap();
+        assert_eq!(nearest.item, Stack::new(id::RUBBLE, 30));
+        for c in &mut s.creatures { c.age = 1.0; }
+        s.live();
+        assert_eq!(s.player.pack.count(id::RUBBLE), 30);
+        assert_eq!(s.lost_pack().unwrap().item.id, it::FLINT_PICK);
+        for c in &mut s.creatures { c.age = crate::creature::DROP_LIFETIME; }
+        s.live();
+        assert!(s.lost_pack().is_none());
+    }
+
+    #[test]
+    fn echo_delays_survive_neighbour_and_fluid_scheduling() {
+        let mut s = sim();
+        for delay in 0..4 {
+            s.world.set(5, 0, 4 + delay * 3, with_meta(id::ECHO, 1 | (delay as u16) << 3));
+            s.world.set(4, 0, 4 + delay * 3, id::CELL);
+        }
+        s.react();
+        for t in 1..=16 {
+            s.tick = t;
+            s.run_later();
+            s.react();
+            for delay in 0..4 {
+                let on = meta_of(s.world.get(5, 0, 4 + delay * 3)) & 4 != 0;
+                assert_eq!(on, t >= 4 + delay as u64 * 4, "delay {delay}, tick {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn pushers_wait_for_people_and_creatures_to_clear_the_row() {
+        let mut s = sim();
+        s.world.set(8, 0, 10, id::PUSHER);
+        s.world.set(9, 0, 10, id::MARBLE);
+        s.world.set(7, 0, 10, id::CELL);
+        s.react();
+        s.tick = 2;
+        s.run_later();
+        assert_eq!(s.world.get(9, 0, 10), id::MARBLE);
+        s.creatures.push(Creature::new(Kind::Mossback, s.player.pos, 11));
+        s.player.pos.x += 3.0;
+        s.tick = 6;
+        s.run_later();
+        assert_eq!(s.world.get(10, 0, 10), id::AIR);
+        s.creatures[0].pos.z += 3.0;
+        s.tick = 10;
+        s.run_later();
+        assert_eq!(s.world.get(10, 0, 10), id::MARBLE);
+        assert_eq!(id_of(s.world.get(9, 0, 10)), id::PUSHER_HEAD);
+    }
+
+    #[test]
+    fn primary_press_moves_the_arm_immediately_without_wearing_tools_on_air() {
+        let mut s = sim();
+        s.player.pack.slots[0] = Stack::new(it::FLINT_PICK, 1);
+        aim(&mut s, DVec3::new(10.5, 8.0, 6.0));
+        s.strike(0.008, true);
+        s.strike(0.008, false);
+        assert!(matches!(s.events.as_slice(), [Event::Swung]));
+        assert_eq!(s.busy, 0.0);
+        assert_eq!(s.player.pack.slots[0].wear, 0);
+        s.events.clear();
+        s.world.set(12, 0, 10, id::FELLSTONE);
+        aim(&mut s, DVec3::new(12.1, 0.5, 10.5));
+        s.strike(0.008, true);
+        assert!(s.mining.is_some());
+        assert!(matches!(s.events.as_slice(), [Event::Swung]));
+        s.player.mode = Mode::Shape;
+        s.events.clear();
+        s.strike(0.008, true);
+        assert!(s.events.iter().any(|e| matches!(e, Event::Swung)));
+        assert_eq!(s.world.get(12, 0, 10), id::AIR);
+    }
+
+    #[test]
+    fn a_living_target_shields_blocks_and_a_dead_one_cannot_be_hit_again() {
+        let mut s = sim();
+        let pos = DVec3::new(12.5, 0.0, 10.5);
+        s.creatures.push(Creature::new(Kind::Mossback, pos, 17));
+        for y in 0..3 { s.world.set(14, y, 10, id::FELLSTONE); }
+        aim(&mut s, pos + DVec3::Y * 0.95);
+        assert_eq!(s.target_creature(), Some(0));
+        s.strike(0.016, true);
+        for _ in 0..60 { s.strike(0.016, false); }
+        assert!(s.mining.is_none());
+        s.creatures[0].dead = true;
+        s.creatures[0].hurt = 0.0;
+        s.events.clear();
+        s.wound(0, 1.0, DVec3::ZERO, pos);
+        assert!(s.events.is_empty());
+        assert_eq!(s.target_creature(), None);
+        s.strike(0.016, true);
+        assert!(s.mining.is_some());
+    }
+
+    #[test]
+    fn unloaded_updates_sleep_and_survive_serialization() {
+        let mut s = sim();
+        let p = (43, 0, 3);
+        s.world.set(p.0, p.1, p.2, with_meta(id::TREADLE, 1));
+        s.schedule(p, 1);
+        let pos = ColPos::of_block(p.0, p.2);
+        let away = s.world.columns.remove(&pos).unwrap();
+        s.step();
+        assert_eq!(s.sleeping[&pos].ticks, [p]);
+        assert!(s.sleeping[&pos].neighbours.contains(&p));
+        assert!(s.later.is_empty() && s.queued.contains(&p));
+        let saved = serde_json::to_vec(&Realm::snapshot(&s, false)).unwrap();
+        let mut t = serde_json::from_slice::<Realm>(&saved).unwrap().resume(1, s.player);
+        t.rules.spawns = false;
+        t.step();
+        assert_eq!(t.sleeping[&pos].ticks, [p]);
+        t.world.columns.insert(pos, away);
+        for _ in 0..15 { t.step(); }
+        assert!(t.sleeping.is_empty());
+        assert_eq!(t.world.get(p.0, p.1, p.2), id::TREADLE);
+        assert!(t.events.iter().any(|e| matches!(e, Event::Click { at } if *at == p)));
+    }
+
+    #[test]
+    fn kiln_does_not_glow_forever_after_streaming_away() {
+        let mut s = sim();
+        let p = (43, 0, 3);
+        s.world.set(p.0, p.1, p.2, id::KILN_LIT);
+        s.machines.insert(p, Machine::Kiln { slots: Inventory::with_size(3), burn: 0.05, burn_max: 1.0, done: 0.0 });
+        let pos = ColPos::of_block(p.0, p.2);
+        let away = s.world.columns.remove(&pos).unwrap();
+        s.step();
+        s.world.columns.insert(pos, away);
+        for _ in 0..20 { s.step(); }
+        assert_eq!(id_of(s.world.get(p.0, p.1, p.2)), id::KILN);
     }
 
     #[test]

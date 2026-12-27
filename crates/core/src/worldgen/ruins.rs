@@ -36,6 +36,9 @@ pub struct Site {
 
 /// The ruin of a cell, if the ground there suits one.
 fn site(g: &Generator, cx: i32, cz: i32) -> Option<Site> {
+    if g.dimension != super::Dimension::Surface {
+        return None;
+    }
     let h = mix(cx, 401, cz, g.seed);
     if h & 7 == 0 {
         return None;
@@ -60,13 +63,12 @@ fn site(g: &Generator, cx: i32, cz: i32) -> Option<Site> {
 }
 
 /// Every ruin whose reach touches a square of ground.
-fn near(g: &Generator, x0: i32, z0: i32, x1: i32, z1: i32, mut f: impl FnMut(Site)) {
+pub(super) fn near(g: &Generator, x0: i32, z0: i32, x1: i32, z1: i32, mut f: impl FnMut(Site)) {
     for cz in (z0 - REACH).div_euclid(CELL)..=(z1 + REACH).div_euclid(CELL) {
         for cx in (x0 - REACH).div_euclid(CELL)..=(x1 + REACH).div_euclid(CELL) {
-            if let Some(s) = site(g, cx, cz) {
-                if s.x + REACH >= x0 && s.x - REACH <= x1 && s.z + REACH >= z0 && s.z - REACH <= z1 {
-                    f(s);
-                }
+            if let Some(s) = site(g, cx, cz)
+                && s.x + REACH >= x0 && s.x - REACH <= x1 && s.z + REACH >= z0 && s.z - REACH <= z1 {
+                f(s);
             }
         }
     }
@@ -116,6 +118,9 @@ fn coffer(s: &Site) -> (i32, i32, i32) {
 
 /// What lies in a coffer nobody has opened yet, if a ruin put it there.
 pub fn loot(g: &Generator, x: i32, y: i32, z: i32) -> Option<Vec<Stack>> {
+    if g.dimension != super::Dimension::Surface {
+        return super::realms::loot(g, x, y, z);
+    }
     let mut found = None;
     near(g, x, z, x, z, |s| {
         if coffer(&s) == (x, y, z) {

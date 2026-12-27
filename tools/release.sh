@@ -26,10 +26,18 @@ Fellspar $version | Windows x64
 
 Extract the entire ZIP, then open Fellspar.exe.
 Use a GPU with DirectX 12 or Vulkan. Worlds are stored in %APPDATA%\Fellspar.
-Press E to craft, M for the atlas, and Esc for the menu.
 
-Controls and source code
-https://github.com/Dodothereal/fellspar/tree/v$version
+H opens the field guide. Press Esc to pause or adjust settings.
+Move with WASD, jump with Space, crouch with Shift and sprint with Ctrl.
+Left click to mine or strike. Right click to use, eat or place.
+Choose an item with 1 through 0 or the mouse wheel.
+E opens the satchel and recipe book. Click a missing ingredient for its recipe.
+
+Press M near home or use a waystone to travel to Cinderdeep or Skyreach.
+You can always return to the Surface through the atlas.
+
+Back up the whole world folder before upgrading an older save.
+Keep the realms folder with the world and use the newer game to reopen it.
 EOF
 (cd "$stage" && zip -q -X -r "downloads/$win.zip" Fellspar)
 ditto --noextattr --norsrc "$app" "$stage/mac/Fellspar.app"

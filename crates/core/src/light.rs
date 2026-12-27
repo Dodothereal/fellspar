@@ -13,14 +13,19 @@ use std::sync::Arc;
 pub const SUN: u16 = 15;
 
 const D: usize = 64;
-const M: i32 = 16;
+const M: usize = 16;
+
+/// Low bit of every nonzero light channel.
+#[inline(always)]
+fn active(l: u16) -> u16 {
+    (l | l >> 1 | l >> 2 | l >> 3) & 0x1111
+}
 
 /// Subtract `loss` from every nibble, stopping at zero.
 #[inline(always)]
 pub fn dim(l: u16, loss: u8) -> u16 {
     if loss <= 1 {
-        let any = (l | l >> 1 | l >> 2 | l >> 3) & 0x1111;
-        return l - any;
+        return l - active(l);
     }
     let s = loss as u16;
     let f = |sh: u16| (l >> sh & 15).saturating_sub(s) << sh;
@@ -39,6 +44,7 @@ struct Scratch {
     glow: Vec<u16>,
     queue: Vec<u32>,
     cells: Vec<u16>,
+    shade: Vec<[i32; 2]>,
 }
 
 thread_local! {
@@ -47,6 +53,7 @@ thread_local! {
         glow: vec![0; D * D * HEIGHT],
         queue: Vec::new(),
         cells: vec![0; CS3],
+        shade: vec![[0; 2]; D * D],
     });
 }
 
@@ -59,21 +66,21 @@ enum Sec<'a> {
 
 /// Light loss lookup over the 64×64 neighbourhood.
 struct Field<'a> {
-    secs: Vec<Sec<'a>>,
+    secs: [Sec<'a>; 9 * SY],
     absorb: &'static [u8; block::MAX_BLOCKS],
 }
 
 impl<'a> Field<'a> {
     fn new(cols: &[&'a Column; 9]) -> Self {
         let absorb = &*reg().absorb;
-        let mut secs = Vec::with_capacity(9 * SY);
-        for c in cols {
-            for s in &c.blocks {
-                secs.push(match &**s {
+        let mut secs = [Sec::Uniform(0); 9 * SY];
+        for (c, dst) in cols.iter().zip(secs.as_chunks_mut::<SY>().0) {
+            for (s, slot) in c.blocks.iter().zip(dst) {
+                *slot = match &**s {
                     Blocks::Uniform(u) => Sec::Uniform(absorb[id_of(*u) as usize]),
                     Blocks::Byte(b) => Sec::Byte(b),
                     Blocks::Wide(b) => Sec::Wide(b),
-                });
+                };
             }
         }
         Field { secs, absorb }
@@ -96,11 +103,30 @@ impl<'a> Field<'a> {
 /// trip is not worth tracking.
 #[inline(always)]
 fn reach(i: usize) -> i32 {
-    let (x, z) = ((i & 63) as i32, (i >> 6 & 63) as i32);
-    (M - x).max(x - (M + 31)).max(0) + (M - z).max(z - (M + 31)).max(0)
+    const DISTANCE: [u8; D * D] = {
+        const fn dist(x: usize) -> usize {
+            M.saturating_sub(x) + x.saturating_sub(M + CS - 1)
+        }
+        let mut table = [0; D * D];
+        let mut i = 0;
+        while i < D * D {
+            table[i] = (dist(i % D) + dist(i / D)) as u8;
+            i += 1;
+        }
+        table
+    };
+    DISTANCE[i & (D * D - 1)] as i32
 }
 
-const STEP: [isize; 6] = [1, -1, 64, -64, 4096, -4096];
+/// Queued cells are within 14 steps of the centre, so x and z always
+/// have padding. At the top and bottom, a self-edge never improves light.
+#[inline(always)]
+fn neighbors(i: usize) -> [usize; 6] {
+    const LAYER: usize = D * D;
+    let above = if i < LAYER * (HEIGHT - 1) { i + LAYER } else { i };
+    let below = if i >= LAYER { i - LAYER } else { i };
+    [i + 1, i - 1, i + D, i - D, above, below]
+}
 
 /// Compute light for the centre of nine columns, ordered z-major.
 pub fn light_column(cols: &[&Column; 9]) -> [Arc<Light>; SY] {
@@ -123,8 +149,9 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
 
     // Dim air under floating isles, as (floor, roof) in domain layers.
     let shady = cols.iter().any(|c| c.shade.is_some());
-    let mut shade = vec![[0i32; 2]; if shady { D * D } else { 0 }];
+    let shade = &mut sc.shade;
     if shady {
+        shade.fill([0; 2]);
         for z in 0..D {
             for x in 0..D {
                 let (wx, wz) = (x + 16, z + 16);
@@ -146,35 +173,49 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
     for z in 1..D - 1 {
         for x in 1..D - 1 {
             let c = z * D + x;
+            // Visit each receiving cell once, even at a cliff with several
+            // open sides. A higher neighbour cannot add another sky source.
+            if reach(c) >= SUN as i32 - 1 {
+                continue;
+            }
             let h = sky[c];
-            let mut push = |i: usize, from: u8| {
-                let a = f.loss(i);
-                if a >= 15 {
-                    return;
-                }
-                let l = from - a.max(1);
-                if l > sun[i] && l as i32 > reach(i) && !(l <= SHADE as u8 && dim_air(i)) {
+            let sides = [c + 1, c - 1, c + D, c - D];
+            let start = sides.iter().fold(h - 1, |y, &n| y.min(sky[n]));
+            let mut push = |y: i32, from: u8| {
+                let i = (y as usize) << 12 | c;
+                let l = from.saturating_sub(f.loss(i).max(1));
+                if l > sun[i] && l as i32 > reach(c) && !(l <= SHADE as u8 && dim_air(i)) {
                     sun[i] = l;
                     queue.push(i as u32);
                 }
             };
-            if h > 0 && h <= top {
-                push((h as usize - 1) << 12 | c, 15);
+            for y in start.max(0)..h.min(top) {
+                push(y, SUN as u8);
             }
-            for n in [c + 1, c - 1, c + D, c - D] {
-                for y in h.max(0)..sky[n].min(top) {
-                    push((y as usize) << 12 | n, 15);
-                }
+            if !shady || reach(c) >= SHADE as i32 - 1 {
+                continue;
             }
-            if shady && shade[c][0] < shade[c][1] {
-                let [lo, hi] = shade[c];
+            let [lo, hi] = shade[c];
+            if lo < hi {
                 if lo > 0 {
-                    push((lo as usize - 1) << 12 | c, SHADE as u8);
+                    push(lo - 1, SHADE as u8);
                 }
-                for n in [c + 1, c - 1, c + D, c - D] {
-                    for y in lo..hi.min(sky[n]) {
-                        push((y as usize) << 12 | n, SHADE as u8);
-                    }
+                // A hanging canopy or an edited roof can pass dim light up.
+                if hi < h {
+                    push(hi, SHADE as u8);
+                }
+            }
+            // Neighbouring isles often overlap for hundreds of layers.
+            // A dim source cannot brighten another dim source. Only their
+            // exposed edges need to seed the flood.
+            for n in sides {
+                let [a, b] = shade[n];
+                let end = b.min(h);
+                for y in a..end.min(lo) {
+                    push(y, SHADE as u8);
+                }
+                for y in a.max(hi)..end {
+                    push(y, SHADE as u8);
                 }
             }
         }
@@ -187,18 +228,7 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
         if l <= 1 {
             continue;
         }
-        let (x, z, y) = (i & 63, i >> 6 & 63, i >> 12);
-        for (d, st) in STEP.iter().enumerate() {
-            match d {
-                0 if x == 63 => continue,
-                1 if x == 0 => continue,
-                2 if z == 63 => continue,
-                3 if z == 0 => continue,
-                4 if y == HEIGHT - 1 => continue,
-                5 if y == 0 => continue,
-                _ => {}
-            }
-            let n = (i as isize + st) as usize;
+        for n in neighbors(i) {
             if sun[n] + 1 >= l || (n >> 12) as i32 >= sky[n & 4095] {
                 continue;
             }
@@ -248,27 +278,17 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
         if next == 0 {
             continue;
         }
-        let (x, z, y) = (i & 63, i >> 6 & 63, i >> 12);
-        for (d, st) in STEP.iter().enumerate() {
-            match d {
-                0 if x == 63 => continue,
-                1 if x == 0 => continue,
-                2 if z == 63 => continue,
-                3 if z == 0 => continue,
-                4 if y == HEIGHT - 1 => continue,
-                5 if y == 0 => continue,
-                _ => {}
-            }
-            let n = (i as isize + st) as usize;
+        for n in neighbors(i) {
             let old = glow[n];
-            if brighter(old, next) == old {
+            let combined = brighter(old, next);
+            if combined == old {
                 continue;
             }
             let a = f.loss(n);
             if a >= 15 {
                 continue;
             }
-            let v = brighter(old, if a <= 1 { next } else { dim(l, a) });
+            let v = if a <= 1 { combined } else { brighter(old, dim(l, a)) };
             if v == old {
                 continue;
             }
@@ -281,27 +301,41 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
     }
 
     // Which sections of the centre column were touched?
-    let mut touched = 0u32;
-    for &q in queue.iter() {
-        let i = q as usize;
-        if (i & 63).wrapping_sub(16) < 32 && (i >> 6 & 63).wrapping_sub(16) < 32 {
-            touched |= 1 << (i >> 17);
+    let mut sunlit = [false; SY];
+    let mut glowing = [false; SY];
+    for (part, touched) in [(&queue[..sun_end], &mut sunlit), (&queue[sun_end..], &mut glowing)] {
+        for &q in part {
+            let i = q as usize;
+            if reach(i) == 0 {
+                touched[i >> 17] = true;
+            }
         }
     }
     let (lo, hi) = centre.sky.iter().fold((i16::MAX, i16::MIN), |(l, h), &v| (l.min(v), h.max(v)));
     let (lo, hi) = (lo as i32 - Y_MIN, hi as i32 - Y_MIN);
+    let (floor, roof) = centre.shade.iter()
+        .flat_map(|ranges| ranges.iter())
+        .filter(|r| r[0] < r[1])
+        .fold((HEIGHT as i32, 0), |(l, h), r| (l.min(r[0] as i32 - Y_MIN), h.max(r[1] as i32 - Y_MIN)));
     let bright = Arc::new(Light::Uniform(SUN));
     let dark = Arc::new(Light::Uniform(0));
     let out = std::array::from_fn(|s| {
         let (y0, y1) = ((s * CS) as i32, (s * CS + CS) as i32);
-        let hit = touched >> s & 1 != 0;
-        if !hit && y0 >= hi {
+        if !glowing[s] && y0 >= hi {
             return bright.clone();
         }
-        if !hit && !shady && y1 <= lo {
+        let has_shade = y1 > floor && y0 < roof;
+        let underground = !has_shade && !sunlit[s] && y1 <= lo;
+        if !glowing[s] && underground {
             return dark.clone();
         }
-        let cells = &mut sc.cells[..];
+        // Fill coloured sections directly in their final buffer. Unless all
+        // cells have the same colour they need full-width storage.
+        let mut full = glowing[s].then(boxed::<u16, CS3>);
+        let cells = match &mut full {
+            Some(data) => &mut data[..],
+            None => &mut sc.cells[..],
+        };
         for y in 0..CS {
             let wy = y0 + y as i32;
             for z in 0..CS {
@@ -309,23 +343,34 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
                 let (su, gl) = (&sun[from..from + CS], &glow[from..from + CS]);
                 let h = &sky[(z + 16) * D + 16..(z + 16) * D + 48];
                 let row = &mut cells[vi(0, y, z)..vi(0, y, z) + CS];
+                if underground {
+                    row.copy_from_slice(gl);
+                    continue;
+                }
                 for x in 0..CS {
                     row[x] = if wy >= h[x] { SUN } else { su[x] as u16 } | gl[x];
                 }
-                if shady {
-                    for x in 0..CS {
-                        if (row[x] & 15) < SHADE && dim_air(from + x) {
-                            row[x] = row[x] & !15 | SHADE;
+                if has_shade {
+                    let start = from & 4095;
+                    for (cell, &[lo, hi]) in row.iter_mut().zip(&shade[start..start + CS]) {
+                        if wy >= lo && wy < hi {
+                            *cell = (*cell & !15) | (*cell & 15).max(SHADE);
                         }
                     }
                 }
             }
         }
-        Arc::new(Light::from_cells(cells))
+        Arc::new(match full {
+            Some(b) if b[0] > SUN && b.iter().all(|&l| l == b[0]) => Light::Uniform(b[0]),
+            Some(b) => Light::Full(b),
+            None => Light::from_cells(&sc.cells),
+        })
     });
 
-    for &q in queue.iter() {
+    for &q in &queue[..sun_end] {
         sun[q as usize] = 0;
+    }
+    for &q in &queue[sun_end..] {
         glow[q as usize] = 0;
     }
     out
@@ -370,18 +415,23 @@ impl Relight {
 
     fn forget(&mut self, w: &mut impl LightWorld, x: i32, y: i32, z: i32) {
         let l = w.light(x, y, z);
-        w.set_light(x, y, z, 0);
+        if l != 0 {
+            w.set_light(x, y, z, 0);
+        }
         self.dark.push((x, y, z, l));
     }
 
     fn settle(&mut self, w: &mut impl LightWorld) {
         let r = reg();
+        let forgotten = self.dark.len();
         let mut at = 0;
         while at < self.dark.len() {
             let (x, y, z, l) = self.dark[at];
+            // The edit itself can open a path for any channel. Elsewhere,
+            // refill only channels cleared by the removal wave. In particular,
+            // a lamp removed in daylight need not flood the sky all over again.
+            let channels = if at < forgotten { 0xFFFF } else { active(l) * 15 };
             at += 1;
-            // Any cell cleared here may still be a source in its own right.
-            self.lit.push((x, y, z));
             for (dx, dy, dz) in DIR {
                 let (nx, ny, nz) = (x + dx, y + dy, z + dz);
                 if !(Y_MIN..Y_MAX).contains(&ny) || !w.loaded(nx, nz) {
@@ -391,12 +441,11 @@ impl Relight {
                 if n == 0 {
                     continue;
                 }
-                let own = w.source(nx, ny, nz);
                 let mut keep = n;
                 let mut lost = 0;
                 for sh in [0, 4, 8, 12] {
                     let (a, b) = (n >> sh & 15, l >> sh & 15);
-                    if a != 0 && a < b && !(sh == 0 && a <= own) {
+                    if a != 0 && a < b && (sh != 0 || a > w.source(nx, ny, nz)) {
                         keep &= !(15 << sh);
                         lost |= a << sh;
                     }
@@ -405,17 +454,23 @@ impl Relight {
                     w.set_light(nx, ny, nz, keep);
                     self.dark.push((nx, ny, nz, lost));
                 }
-                if keep != 0 {
+                // A level of one cannot travel another step.
+                if keep & channels & 0xEEEE != 0 {
                     self.lit.push((nx, ny, nz));
                 }
             }
         }
-        // Re-seed sources, then flood outward again.
-        for i in 0..self.lit.len() {
-            let (x, y, z) = self.lit[i];
-            let v = brighter(w.light(x, y, z), r.emitted(w.state(x, y, z)) | w.source(x, y, z));
-            if v != w.light(x, y, z) {
-                w.set_light(x, y, z, v);
+        // Boundary cells retained their own light. Only cleared cells
+        // need to check their sources, once the removal wave has settled.
+        for &(x, y, z, _) in &self.dark {
+            let own = r.emitted(w.state(x, y, z)) | w.source(x, y, z);
+            if own != 0 {
+                let old = w.light(x, y, z);
+                let v = brighter(old, own);
+                if v != old {
+                    w.set_light(x, y, z, v);
+                    self.lit.push((x, y, z));
+                }
             }
         }
         let mut at = 0;
@@ -423,7 +478,8 @@ impl Relight {
             let (x, y, z) = self.lit[at];
             at += 1;
             let l = w.light(x, y, z);
-            if dim(l, 1) == 0 {
+            let next = dim(l, 1);
+            if next == 0 {
                 continue;
             }
             for (dx, dy, dz) in DIR {
@@ -431,12 +487,13 @@ impl Relight {
                 if !(Y_MIN..Y_MAX).contains(&ny) || !w.loaded(nx, nz) {
                     continue;
                 }
-                let a = r.absorb[id_of(w.state(nx, ny, nz)) as usize];
-                if a >= 15 {
+                let old = w.light(nx, ny, nz);
+                let combined = brighter(old, next);
+                if combined == old {
                     continue;
                 }
-                let old = w.light(nx, ny, nz);
-                let v = brighter(old, dim(l, a.max(1)));
+                let a = r.absorb[id_of(w.state(nx, ny, nz)) as usize];
+                let v = if a <= 1 { combined } else { brighter(old, dim(l, a)) };
                 if v != old {
                     w.set_light(nx, ny, nz, v);
                     self.lit.push((nx, ny, nz));
@@ -450,7 +507,7 @@ impl Relight {
 mod tests {
     use super::*;
     use crate::block::id;
-    use crate::worldgen::{Generator, column::generate};
+    use crate::worldgen::{Dimension, Generator, column::generate};
 
     #[test]
     fn nibble_maths() {
@@ -519,8 +576,14 @@ mod tests {
 
     #[test]
     fn column_light_matches_brute_force() {
-        for (seed, cx, cz) in [(1, 0, 0), (77, 12, -40), isle_column()] {
-            let g = Generator::new(seed);
+        for (dimension, (seed, cx, cz)) in [
+            (Dimension::Surface, (1, 0, 0)),
+            (Dimension::Surface, (77, 12, -40)),
+            (Dimension::Surface, isle_column()),
+            (Dimension::Aether, (7, 0, 0)),
+            (Dimension::Cinder, (7, 0, 0)),
+        ] {
+            let g = Generator::in_dimension(seed, dimension);
             let cols: [Column; 9] = std::array::from_fn(|i| generate(&g, ColPos::new(cx + i as i32 % 3 - 1, cz + i as i32 / 3 - 1)));
             let light = light_column(&std::array::from_fn(|i| &cols[i]));
             let want = reference(&cols);
@@ -534,11 +597,56 @@ mod tests {
                             continue;
                         }
                         let got = light[((y - Y_MIN) >> 5) as usize].get(vi(x, (y & 31) as usize, z));
-                        assert_eq!(got, want(x as i32, y, z as i32), "seed {seed} at {x},{y},{z} block {}", reg().def(cols[4].get(x, y, z)).name);
+                        assert_eq!(got, want(x as i32, y, z as i32), "{dimension:?} seed {seed} at {x},{y},{z} block {}", reg().def(b).name);
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn dim_air_lights_a_translucent_roof_from_below() {
+        let mut c = generate(&Generator::new(1), ColPos::new(0, 0));
+        c.blocks.fill(Arc::new(Blocks::Uniform(id::AIR)));
+        c.glow = Arc::default();
+        c.sky = Arc::new([6; CS2]);
+        c.shade = Some(Arc::new([[Y_MIN as i16, 0]; CS2]));
+        let mut b = vec![id::AIR as u8; CS3];
+        b[..CS2].fill(id::WATER as u8);
+        b[5 * CS2..6 * CS2].fill(id::FELLSTONE as u8);
+        let s = section_of(0).unwrap();
+        c.blocks[s] = Arc::new(Blocks::from_bytes(&b));
+        let light = light_column(&[&c; 9]);
+        assert_eq!(light[0].get(0), SHADE);
+        assert_eq!(light[s].get(vi(0, 0, 31)), SHADE - 1);
+        assert_eq!(light[s].get(vi(16, 1, 16)), SHADE - 2);
+        assert_eq!(light[s].get(vi(16, 6, 16)), SUN);
+    }
+
+    #[test]
+    fn last_reachable_glow_crosses_a_seam_at_both_world_limits() {
+        let mut c = generate(&Generator::new(1), ColPos::new(0, 0));
+        c.blocks.fill(Arc::new(Blocks::Uniform(id::AIR)));
+        c.glow = Arc::default();
+        c.sky = Arc::new([Y_MIN as i16; CS2]);
+        c.shade = None;
+        let mut west = c.clone();
+        for y in [Y_MIN, Y_MAX - 1] {
+            let s = section_of(y).unwrap();
+            let i = vi(18, (y & 31) as usize, 8);
+            Arc::make_mut(&mut west.blocks[s]).set(i, id::LANTERN_CYAN);
+            Arc::make_mut(&mut west.glow).push(pack_local(18, y, 8));
+        }
+        let mut patch = [&c; 9];
+        patch[3] = &west;
+        let light = light_column(&patch);
+        for (s, y) in [(0, 0), (SY - 1, CS - 1)] {
+            assert_eq!(light[s].get(vi(0, y, 8)), SUN | 0x1000);
+            assert_eq!(light[s].get(vi(1, y, 8)), SUN);
+        }
+        // The same worker must forget both waves before its next job.
+        let next = light_column(&[&c; 9]);
+        assert!(next.iter().all(|l| matches!(**l, Light::Uniform(SUN))));
     }
 
     /// A tiny world for edit tests.
@@ -577,6 +685,27 @@ mod tests {
     }
 
     #[test]
+    fn removing_one_lamp_restores_the_other_colour_in_daylight() {
+        let n = 12;
+        let size = (n * n * HEIGHT as i32) as usize;
+        let mut w = Box3 { n, b: vec![id::AIR; size], l: vec![SUN; size] };
+        let mut r = Relight::default();
+        for (x, block) in [(3, id::LANTERN_CYAN), (7, id::LANTERN_ROSE), (3, id::AIR)] {
+            let i = w.i(x, 0, 6);
+            w.b[i] = block;
+            r.update(&mut w, x, 0, 6, 0..0);
+        }
+        let rose = reg().emitted(id::LANTERN_ROSE);
+        for x in 0..n {
+            for y in -15i32..=15 {
+                let steps = x.abs_diff(7) + y.abs_diff(0);
+                let expected = if steps == 0 { rose } else { dim(rose, steps as u8) };
+                assert_eq!(w.light(x, y, 6), SUN | expected);
+            }
+        }
+    }
+
+    #[test]
     fn edits_match_a_fresh_computation() {
         let n = 12;
         let size = (n * n * HEIGHT as i32) as usize;
@@ -602,7 +731,11 @@ mod tests {
             for z in 0..n {
                 for x in 0..n {
                     for y in Y_MIN..40 {
-                        r.lit.push((x, y, z));
+                        let source = reg().emitted(f.state(x, y, z)) | f.source(x, y, z);
+                        if source != 0 {
+                            f.set_light(x, y, z, source);
+                            r.lit.push((x, y, z));
+                        }
                     }
                 }
             }

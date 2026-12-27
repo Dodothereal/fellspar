@@ -1,22 +1,27 @@
 //! Terrain on the GPU: one big quad buffer, a section table, and per-frame
 //! lists of visible quad runs.
 
+mod caves;
+mod upload;
+
 use super::gpu::{Gpu, Ranges};
 use super::horizon::{Horizon, Plot};
-use fellspar_core::chunk::{ColPos, SY, SY_MIN};
-use fellspar_core::mesh::{G_BLEND, G_CUTOUT, G_FOLIAGE, GROUPS, Links, SectionMesh};
+use fellspar_core::chunk::{ColPos, SY_MIN};
+use fellspar_core::mesh::{G_BLEND, G_CUTOUT, G_FOLIAGE, GROUPS, SectionMesh};
 use fellspar_core::stream::{Node, SceneEvent, Streamer};
-use glam::{IVec3, Mat4, Vec2, Vec3, Vec4};
+use glam::{DVec3, IVec3, Mat4, Vec2, Vec3, Vec4};
 use rustc_hash::FxHashMap;
 
 pub const QUADS_START: u32 = 6 << 20;
-pub const MAX_SECTIONS: u32 = 32_768;
-/// Quads all passes of one frame may draw together.
-pub const MAX_VISIBLE: u32 = 6 << 20;
+const MAX_SECTIONS: u32 = 65_536;
+const VISIBLE_START: u32 = 2 << 20;
 /// Batches per dispatch row; must match the shader.
 const ROW: usize = 32_768;
-const MAX_BATCHES: usize = ROW * 5;
+const MAX_BATCHES: usize = ROW * 64;
 const BATCH: u32 = 64;
+// Group adjacent section metadata writes into 1 KiB pages.
+const PAGE: usize = 64;
+const PAGES: usize = MAX_SECTIONS as usize / PAGE;
 /// Quads per draw call, limited by the shared index buffer.
 pub const PER_DRAW: u32 = 65_536;
 
@@ -36,6 +41,23 @@ struct Batch {
     out: u32,
 }
 
+struct Batches {
+    entries: Vec<Batch>,
+    limit: u32,
+    clipped: bool,
+}
+
+fn expansion_bind(gpu: &Gpu, pipeline: &wgpu::ComputePipeline, batches: &wgpu::Buffer, visible: &wgpu::Buffer) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("expand"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: batches.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: visible.as_entire_binding() },
+        ],
+    })
+}
+
 /// One drawable section.
 #[derive(Clone)]
 struct Part {
@@ -44,13 +66,9 @@ struct Part {
     first: u32,
     start: [u32; GROUPS + 1],
     sunlit: bool,
-    /// Has its own allocation because it was rebuilt after an edit.
-    own: bool,
 }
 
 struct NodeGpu {
-    at: u32,
-    len: u32,
     parts: Vec<Part>,
 }
 
@@ -75,6 +93,7 @@ struct Stand {
     z: i32,
     size: f32,
     wall: f32,
+    distance2: f32,
     first: u32,
     count: u32,
 }
@@ -109,6 +128,31 @@ pub struct TerrainStats {
     pub quads_total: u32,
     pub quads_drawn: u32,
     pub quads_shadow: u32,
+    /// High-water mark across frames, including a full four-cascade update.
+    pub peak_visible: u32,
+    /// An upload is still blocked, or a visibility list hit the GPU limit.
+    pub clipped: bool,
+}
+
+/// Eye-space data depends on position and terrain, but not on yaw, pitch
+/// or temporal jitter. Keep it through camera turns.
+struct Candidate {
+    index: u32,
+    faces: u32,
+    distance2: f32,
+    centre: Vec3,
+}
+
+#[derive(Default)]
+struct Visibility {
+    eye: Option<(IVec3, Vec3)>,
+    candidates: Vec<Candidate>,
+    main: Vec<(u32, u32, f32)>,
+    blend: Vec<(f32, u32)>,
+    cut: Vec<u32>,
+    // The main passes occupy a stable prefix of the GPU visibility buffer.
+    // Shadows are always written after it and never invalidate the prefix.
+    prefix: Option<(Frustum, DrawLists, u32)>,
 }
 
 pub struct Terrain {
@@ -118,17 +162,20 @@ pub struct Terrain {
     pub index: wgpu::Buffer,
     batches: wgpu::Buffer,
     ranges: Ranges,
+    quad_limit: u32,
+    pending: upload::Pending,
     slots: Vec<u32>,
+    section_data: Vec<SectionGpu>,
+    pages: upload::Pages,
+    visibility: Visibility,
     nodes: FxHashMap<Node, NodeGpu>,
     items: Vec<Item>,
     stands: Vec<Stand>,
     horizon: Horizon,
-    /// Open sky is reachable, so distant land may be in view.
-    outdoors: bool,
+    caves: caves::Caves,
     list_version: u64,
-    seen_from: Option<IVec3>,
     stale: bool,
-    batch_data: Vec<Batch>,
+    batch_data: Batches,
     expand: wgpu::ComputePipeline,
     expand_bind: wgpu::BindGroup,
     pub stats: TerrainStats,
@@ -137,7 +184,7 @@ pub struct Terrain {
 }
 
 /// View volume in camera-relative space.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Frustum {
     planes: [Vec4; 5],
 }
@@ -171,11 +218,17 @@ pub struct ViewSet<'a> {
 
 impl Terrain {
     pub fn new(gpu: &Gpu) -> Terrain {
+        Self::with_capacity(gpu, QUADS_START)
+    }
+
+    fn with_capacity(gpu: &Gpu, capacity: u32) -> Terrain {
         use wgpu::BufferUsages as U;
-        let quads = gpu.buffer("quads", QUADS_START as u64 * 16, U::STORAGE | U::COPY_DST | U::COPY_SRC);
+        let quad_limit = (gpu.storage_limit() / 16) as u32;
+        let capacity = capacity.min(quad_limit);
+        let quads = gpu.buffer("quads", capacity as u64 * 16, U::STORAGE | U::COPY_DST | U::COPY_SRC);
         let sections = gpu.buffer("sections", MAX_SECTIONS as u64 * 16, U::STORAGE | U::COPY_DST);
-        let visible = gpu.buffer("visible quads", MAX_VISIBLE as u64 * 8, U::STORAGE);
-        let batches = gpu.buffer("batches", (MAX_BATCHES * 16) as u64, U::STORAGE | U::COPY_DST);
+        let visible = gpu.buffer("visible quads", VISIBLE_START as u64 * 8, U::STORAGE | U::COPY_SRC | U::COPY_DST);
+        let batches = gpu.buffer("batches", (ROW * 16) as u64, U::STORAGE | U::COPY_DST);
         let index = gpu.buffer("quad indices", PER_DRAW as u64 * 24, U::INDEX | U::COPY_DST);
         let mut idx = Vec::with_capacity(PER_DRAW as usize * 6);
         for q in 0..PER_DRAW {
@@ -191,31 +244,28 @@ impl Terrain {
             compilation_options: Default::default(),
             cache: None,
         });
-        let expand_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("expand"),
-            layout: &expand.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: batches.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: visible.as_entire_binding() },
-            ],
-        });
+        let expand_bind = expansion_bind(gpu, &expand, &batches, &visible);
         Terrain {
             quads,
             sections,
             visible,
             index,
             batches,
-            ranges: Ranges::new(QUADS_START),
+            ranges: Ranges::new(capacity),
+            quad_limit,
+            pending: upload::Pending::default(),
             slots: (0..MAX_SECTIONS).rev().collect(),
+            section_data: vec![SectionGpu { origin: [0; 3], level: 0 }; MAX_SECTIONS as usize],
+            pages: upload::Pages::new(),
+            visibility: Visibility::default(),
             nodes: FxHashMap::default(),
             items: Vec::new(),
             stands: Vec::new(),
             horizon: Horizon::new(),
-            outdoors: true,
+            caves: caves::Caves::default(),
             list_version: u64::MAX,
-            seen_from: None,
             stale: true,
-            batch_data: Vec::new(),
+            batch_data: Batches { entries: Vec::new(), limit: (gpu.storage_limit() / 8) as u32, clipped: false },
             expand,
             expand_bind,
             stats: TerrainStats::default(),
@@ -223,143 +273,73 @@ impl Terrain {
         }
     }
 
-    /// Space for `n` quads, growing the buffer when full.
-    fn reserve(&mut self, gpu: &Gpu, n: u32) -> Option<u32> {
-        if let Some(at) = self.ranges.alloc(n) {
-            return Some(at);
-        }
-        let limit = (gpu.device.limits().max_storage_buffer_binding_size as u64 / 16).min(u32::MAX as u64) as u32;
-        let want = (self.ranges.capacity + self.ranges.capacity / 2).max(self.ranges.capacity + n).min(limit);
-        if want < self.ranges.capacity + n {
-            return None;
-        }
-        use wgpu::BufferUsages as U;
-        let bigger = gpu.buffer("quads", want as u64 * 16, U::STORAGE | U::COPY_DST | U::COPY_SRC);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&self.quads, 0, &bigger, 0, self.ranges.capacity as u64 * 16);
-        gpu.queue.submit([enc.finish()]);
-        self.quads = bigger;
-        self.ranges.grow(want);
-        self.generation += 1;
-        self.ranges.alloc(n)
-    }
-
-    fn slot(&mut self, gpu: &Gpu, node: Node, sy: i32) -> Option<u32> {
-        let slot = self.slots.pop()?;
-        let s = node.size();
-        let data = SectionGpu { origin: [node.x * s, sy * s, node.z * s], level: node.level as u32 };
-        gpu.queue.write_buffer(&self.sections, slot as u64 * 16, bytemuck::bytes_of(&data));
-        Some(slot)
-    }
-
-    fn release(&mut self, n: NodeGpu) {
-        self.ranges.free(n.at, n.len);
-        for p in n.parts {
-            self.slots.push(p.slot);
-            if p.own {
-                self.ranges.free(p.first, p.start[GROUPS]);
-            }
-        }
-    }
-
     /// Drop everything, for switching worlds.
     pub fn clear(&mut self) {
-        for n in std::mem::take(&mut self.nodes).into_values() {
-            self.release(n);
-        }
+        self.nodes.clear();
+        self.pending = upload::Pending::default();
+        self.ranges = Ranges::new(self.ranges.capacity);
+        self.slots.clear();
+        self.slots.extend((0..MAX_SECTIONS).rev());
+        self.batch_data.clipped = false;
         self.items.clear();
         self.stands.clear();
         self.stale = true;
+        self.stats = TerrainStats::default();
+        self.caves.invalidate();
     }
 
-    pub fn apply(&mut self, gpu: &Gpu, events: Vec<SceneEvent>) {
-        if !events.is_empty() {
-            self.stale = true;
+    /// Test both the new mesh and the one it will replace. A removed wall
+    /// can change the light even if its replacement is completely empty.
+    /// Use the stored light-space projection and its own camera origin, just
+    /// like the shadow drawing code. A distant streamed tile can usually be
+    /// rejected by all but the widest cascade.
+    pub(super) fn affects_shadow(&self, stream: &Streamer, changes: &[SceneEvent], matrix: &Mat4, eye: DVec3) -> bool {
+        // A release can unblock a different node, including in an otherwise
+        // idle frame when a bounded retry pass carries over.
+        if self.pending.due() || (!self.pending.is_empty() && !changes.is_empty()) { return true; }
+        if changes.is_empty() {
+            return self.list_version != stream.drawn_version;
         }
-        for e in events {
-            match e {
-                SceneEvent::Put(node, sections) => {
-                    if let Some(old) = self.nodes.remove(&node) {
-                        self.release(old);
-                    }
-                    self.put(gpu, node, sections);
+        let volume = Frustum::new(matrix);
+        let block = eye.floor().as_ivec3();
+        let frac = (eye - eye.floor()).as_vec3();
+        let hits = |n: Node, y: i32| {
+            let size = n.size();
+            let origin = IVec3::new(n.x, y, n.z) * size;
+            let half = size as f32 * 0.5;
+            volume.touches((origin - block).as_vec3() - frac + half, half + 1.0)
+        };
+        changes.iter().any(|e| {
+            let n = match e {
+                SceneEvent::PutSection(n, sy, _) => return hits(*n, *sy),
+                SceneEvent::Put(n, parts) => {
+                    if parts.iter().any(|(y, m)| m.sunlit && hits(*n, *y)) { return true; }
+                    n
                 }
-                SceneEvent::PutSection(node, sy, mesh) => self.put_section(gpu, node, sy, mesh),
-                SceneEvent::Drop(node) => {
-                    if let Some(old) = self.nodes.remove(&node) {
-                        self.release(old);
-                    }
-                }
-            }
-        }
-    }
-
-    fn put(&mut self, gpu: &Gpu, node: Node, sections: Vec<(i32, SectionMesh)>) {
-        let len: usize = sections.iter().map(|s| s.1.quads.len()).sum();
-        let mut out = NodeGpu { at: 0, len: 0, parts: Vec::with_capacity(sections.len()) };
-        if len > 0 {
-            let Some(at) = self.reserve(gpu, len as u32) else { return };
-            out.at = at;
-            out.len = len as u32;
-            let mut first = at;
-            // One upload per node keeps queue overhead low while streaming.
-            if let Some(size) = wgpu::BufferSize::new(len as u64 * 16) {
-                if let Some(mut dst) = gpu.queue.write_buffer_with(&self.quads, at as u64 * 16, size) {
-                    let mut o = 0;
-                    for (_, m) in &sections {
-                        let b: &[u8] = bytemuck::cast_slice(&m.quads);
-                        dst.slice(o..o + b.len()).copy_from_slice(b);
-                        o += b.len();
-                    }
-                }
-            }
-            for (sy, m) in &sections {
-                if let Some(slot) = self.slot(gpu, node, *sy) {
-                    out.parts.push(Part { sy: *sy, slot, first, start: m.start, sunlit: m.sunlit, own: false });
-                }
-                first += m.quads.len() as u32;
-            }
-        }
-        self.nodes.insert(node, out);
-    }
-
-    fn put_section(&mut self, gpu: &Gpu, node: Node, sy: i32, m: SectionMesh) {
-        let Some(mut n) = self.nodes.remove(&node) else { return };
-        if let Some(i) = n.parts.iter().position(|p| p.sy == sy) {
-            let p = n.parts.swap_remove(i);
-            self.slots.push(p.slot);
-            if p.own {
-                self.ranges.free(p.first, p.start[GROUPS]);
-            }
-        }
-        let len = m.quads.len() as u32;
-        if len > 0 {
-            if let (Some(first), Some(slot)) = (self.reserve(gpu, len), self.slot(gpu, node, sy)) {
-                gpu.queue.write_buffer(&self.quads, first as u64 * 16, bytemuck::cast_slice(&m.quads));
-                n.parts.push(Part { sy, slot, first, start: m.start, sunlit: m.sunlit, own: true });
-            }
-        }
-        self.nodes.insert(node, n);
+                SceneEvent::Drop(n) => n,
+            };
+            self.nodes.get(n).is_some_and(|g| g.parts.iter().any(|p| p.sunlit && hits(*n, p.sy)))
+        })
     }
 
     /// Refresh the flat draw list and cave visibility if anything changed.
     fn refresh(&mut self, s: &Streamer, cam: IVec3) {
         let sec = IVec3::new(cam.x >> 5, cam.y >> 5, cam.z >> 5);
         let changed = self.stale || self.list_version != s.drawn_version;
-        if !changed && self.seen_from == Some(sec) {
+        if !changed && self.caves.current(s.links_version, sec) {
             return;
         }
         self.stale = false;
+        self.visibility.eye = None;
+        self.visibility.prefix = None;
         self.list_version = s.drawn_version;
-        self.seen_from = Some(sec);
-        let (seen, outdoors) = reachable(s, sec);
-        self.outdoors = outdoors;
+        self.caves.trace(&s.links, s.links_version, sec, |p| self.pending.contains(Node { level: 0, x: p.x, z: p.z }));
         self.items.clear();
         self.stands.clear();
         for n in &s.drawn {
             let Some(g) = self.nodes.get(n) else { continue };
             let size = n.size();
-            let mask = if n.level == 0 { seen.get(&ColPos::new(n.x, n.z)).copied().unwrap_or(0) } else { !0 };
+            let mask = if n.level == 0 { self.caves.seen(ColPos::new(n.x, n.z)) } else { !0 };
             let first = self.items.len() as u32;
             for p in &g.parts {
                 self.items.push(Item {
@@ -373,54 +353,74 @@ impl Terrain {
                     near: n.level == 0,
                 });
             }
-            let wall = s.walls.get(n).copied().unwrap_or(i32::MIN / 2) as f32;
-            self.stands.push(Stand { x: n.x * size, z: n.z * size, size: size as f32, wall, first, count: self.items.len() as u32 - first });
+            // Streamer walls and portals already describe the incoming mesh.
+            // A retained older version cannot safely occlude its neighbours.
+            let wall = if self.pending.contains(*n) { None } else { s.walls.get(n) };
+            let wall = wall.copied().unwrap_or(i32::MIN / 2) as f32;
+            self.stands.push(Stand { x: n.x * size, z: n.z * size, size: size as f32, wall, distance2: 0.0, first, count: self.items.len() as u32 - first });
         }
     }
 
-    /// Cull and list what each pass should draw, then queue the expansion.
-    pub fn prepare(&mut self, gpu: &Gpu, s: &Streamer, v: &ViewSet) -> DrawLists {
-        self.refresh(s, v.cam_block);
-        let mut lists = DrawLists::default();
-        let data = &mut self.batch_data;
-        data.clear();
-        let mut out = 0u32;
-
-        // Walk outward so near hills can hide what lies behind them.
+    /// Rebuild the horizon when the eye moves or a mesh changes.
+    fn sight_lines(&mut self, v: &ViewSet) {
+        let vis = &mut self.visibility;
+        let eye = (v.cam_block, v.cam_frac);
+        if vis.eye == Some(eye) { return; }
+        vis.eye = Some(eye);
+        vis.prefix = None;
+        vis.candidates.clear();
         let cy = v.cam_block.y as f32 + v.cam_frac.y;
         let plot = |s: &Stand| {
             let lo = Vec2::new((s.x - v.cam_block.x) as f32 - v.cam_frac.x, (s.z - v.cam_block.z) as f32 - v.cam_frac.z);
             Plot { lo, hi: lo + s.size }
         };
-        // Mostly sorted already from the last frame, so this is quick.
-        self.stands.sort_by(|a, b| plot(a).span().0.total_cmp(&plot(b).span().0));
+        // Most columns retain the same order as we walk. Compute the key
+        // once per column instead of twice for each sort comparison.
+        for st in &mut self.stands {
+            st.distance2 = plot(st).nearest_squared();
+        }
+        self.stands.sort_by(|a, b| a.distance2.total_cmp(&b.distance2));
         self.horizon.reset();
-        // (item, faces turned this way, distance)
-        let mut main: Vec<(u32, u32, f32)> = Vec::with_capacity(self.items.len());
         for st in &self.stands {
-            let p = plot(st);
+            let sight = self.horizon.visit(&plot(st), st.distance2, st.wall - cy);
             for i in st.first..st.first + st.count {
                 let it = &self.items[i as usize];
-                if !it.seen || !(it.near || self.outdoors) {
-                    continue;
-                }
+                if !it.seen || !(it.near || self.caves.outside) { continue; }
                 let lo = (it.origin - v.cam_block).as_vec3() - v.cam_frac;
-                let half = it.size * 0.5;
-                if !v.main.touches(lo + half, half + 1.0) || !self.horizon.shows(&p, lo.y + it.size + 1.0) {
-                    continue;
-                }
                 let hi = lo + it.size;
+                if !sight.shows(hi.y + 1.0) { continue; }
                 // A +X face can only be seen from its +X side, and so on.
                 let toward = [lo.x < 0.0, hi.x > 0.0, lo.y < 0.0, hi.y > 0.0, lo.z < 0.0, hi.z > 0.0];
                 let faces = toward.iter().enumerate().fold(0u32, |m, (f, &t)| m | (t as u32) << f);
-                let near = Vec3::ZERO.clamp(lo, hi).length();
-                main.push((i, faces, near));
+                let distance2 = Vec3::ZERO.clamp(lo, hi).length_squared();
+                vis.candidates.push(Candidate { index: i, faces, distance2, centre: lo + it.size * 0.5 });
             }
-            self.horizon.block(&p, st.wall - cy);
+        }
+    }
+
+    fn main_passes(&mut self, v: &ViewSet) -> (DrawLists, u32) {
+        let vis = &mut self.visibility;
+        if let Some((frustum, lists, out)) = vis.prefix && frustum == v.main {
+            return (lists, out);
+        }
+        let mut lists = DrawLists::default();
+        let data = &mut self.batch_data;
+        let mut out = 0u32;
+        let main = &mut vis.main;
+        let blend = &mut vis.blend;
+        main.clear();
+        blend.clear();
+        for c in &vis.candidates {
+            let it = &self.items[c.index as usize];
+            if !v.main.touches(c.centre, it.size * 0.5 + 1.0) { continue; }
+            main.push((c.index, c.faces, c.distance2));
+            if it.start[G_BLEND + 1] > it.start[G_BLEND] {
+                blend.push((c.centre.length_squared(), c.index));
+            }
         }
         for close in [true, false] {
             let start = out;
-            for &(i, faces, d) in main.iter().filter(|m| (m.2 < CLOSE) == close) {
+            for &(i, faces, d) in main.iter().filter(|m| (m.2 < CLOSE * CLOSE) == close) {
                 let it = &self.items[i as usize];
                 let mut g = 0;
                 while g < 6 {
@@ -435,7 +435,7 @@ impl Terrain {
                     push(data, &mut out, it, g, e);
                     g = e;
                 }
-                if d >= CLOSE {
+                if d >= CLOSE * CLOSE {
                     push(data, &mut out, it, G_CUTOUT, G_CUTOUT + 1);
                 }
             }
@@ -443,10 +443,10 @@ impl Terrain {
             if close { lists.opaque = run } else { lists.far = run }
         }
         let start = out;
-        for &(i, _, d) in main.iter().filter(|m| m.2 < CLOSE) {
+        for &(i, _, d) in main.iter().filter(|m| m.2 < CLOSE * CLOSE) {
             let it = &self.items[i as usize];
             push(data, &mut out, it, G_CUTOUT, G_CUTOUT + 1);
-            if d < FOLIAGE_REACH {
+            if d < FOLIAGE_REACH * FOLIAGE_REACH {
                 push(data, &mut out, it, G_FOLIAGE, G_FOLIAGE + 1);
             }
         }
@@ -454,32 +454,31 @@ impl Terrain {
 
         // Blended surfaces go back to front.
         let start = out;
-        let mut blend: Vec<(f32, u32)> = main
-            .iter()
-            .filter(|(i, ..)| {
-                let it = &self.items[*i as usize];
-                it.start[G_BLEND + 1] > it.start[G_BLEND]
-            })
-            .map(|&(i, ..)| {
-                let it = &self.items[i as usize];
-                let c = (it.origin - v.cam_block).as_vec3() - v.cam_frac + it.size * 0.5;
-                (c.length_squared(), i)
-            })
-            .collect();
         blend.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, i) in blend {
+        for &(_, i) in blend.iter() {
             push(data, &mut out, &self.items[i as usize], G_BLEND, G_BLEND + 1);
         }
         lists.blend = Run { start, count: out - start };
-        self.stats.quads_drawn = out;
+        vis.prefix = Some((v.main, lists, out));
+        (lists, out)
+    }
 
+    /// Cull and list what each pass should draw, then queue the expansion.
+    pub fn prepare(&mut self, gpu: &Gpu, s: &Streamer, v: &ViewSet) -> DrawLists {
+        self.refresh(s, v.cam_block);
+        self.sight_lines(v);
+        self.batch_data.entries.clear();
+        let (mut lists, mut out) = self.main_passes(v);
+        self.stats.quads_drawn = out;
+        let data = &mut self.batch_data;
+        let cut = &mut self.visibility.cut;
         // The ground is closed, so the faces turned toward the light are all
         // that is needed to cast its shadow.
         let l = v.light;
         let lit = [l.x > 0.0, l.x < 0.0, l.y > 0.0, l.y < 0.0, l.z > 0.0, l.z < 0.0];
         for &(c, ref f) in v.shadows {
             let start = out;
-            let mut cut: Vec<u32> = Vec::new();
+            cut.clear();
             for (i, it) in self.items.iter().enumerate() {
                 if !it.sunlit {
                     continue;
@@ -502,29 +501,66 @@ impl Terrain {
             }
             lists.shadow[c] = Run { start, count: out - start };
             let start = out;
-            for i in cut {
+            for &i in cut.iter() {
                 push(data, &mut out, &self.items[i as usize], G_CUTOUT, if c == 0 { G_FOLIAGE + 1 } else { G_CUTOUT + 1 });
             }
             lists.shadow_cut[c] = Run { start, count: out - start };
         }
         self.stats = TerrainStats {
             sections: self.items.len() as u32,
-            sections_drawn: main.len() as u32,
+            sections_drawn: self.visibility.main.len() as u32,
             quads_total: self.ranges.used,
             quads_drawn: self.stats.quads_drawn,
             quads_shadow: out - self.stats.quads_drawn,
+            peak_visible: self.stats.peak_visible.max(out),
+            clipped: !self.pending.is_empty() || data.clipped,
         };
+        let data = &mut data.entries;
         // Long lists dispatch as whole rows; pad with empty batches so the last
         // row never replays entries from an earlier frame.
         if data.len() > ROW {
             data.resize(data.len().next_multiple_of(ROW), Batch { first: 0, count: 0, section: 0, out: 0 });
         }
-        gpu.queue.write_buffer(&self.batches, 0, bytemuck::cast_slice(data));
+        if !data.is_empty() {
+            let prefix = data[0].out;
+            self.ensure_expansion(gpu, prefix, out);
+            gpu.queue.write_buffer(&self.batches, 0, bytemuck::cast_slice(&self.batch_data.entries));
+        }
         lists
     }
 
+    /// A wide view plus all four shadow cascades can exceed the old
+    /// six-million-quad limit. Grow the two buffers independently on demand.
+    fn ensure_expansion(&mut self, gpu: &Gpu, prefix: u32, count: u32) {
+        use wgpu::BufferUsages as U;
+        let commands = (self.batch_data.entries.len() * size_of::<Batch>()) as u64;
+        let size = count as u64 * 8;
+        if commands <= self.batches.size() && size <= self.visible.size() { return; }
+        if commands > self.batches.size() {
+            self.batches = gpu.buffer("batches", commands.next_power_of_two(), U::STORAGE | U::COPY_DST);
+        }
+        if size > self.visible.size() {
+            let cap = (size + size / 4).next_multiple_of(1 << 20).min(gpu.storage_limit());
+            let next = gpu.buffer("visible quads", cap, U::STORAGE | U::COPY_SRC | U::COPY_DST);
+            if prefix > 0 {
+                // A stationary view may only be dispatching shadows today.
+                // Its main list is still valid, including across this resize.
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                enc.copy_buffer_to_buffer(&self.visible, 0, &next, 0, prefix as u64 * 8);
+                gpu.queue.submit([enc.finish()]);
+            }
+            self.visible = next;
+            self.generation += 1;
+        }
+        self.expand_bind = expansion_bind(gpu, &self.expand, &self.batches, &self.visible);
+    }
+
+    pub fn needs_expansion(&self) -> bool {
+        !self.batch_data.entries.is_empty()
+    }
+
     pub fn expand(&self, pass: &mut wgpu::ComputePass) {
-        let n = self.batch_data.len() as u32;
+        let n = self.batch_data.entries.len() as u32;
         if n == 0 {
             return;
         }
@@ -545,63 +581,16 @@ impl Terrain {
 
 /// Queue groups `g..e` of a section, split into compute-sized batches.
 #[inline]
-fn push(data: &mut Vec<Batch>, out: &mut u32, it: &Item, g: usize, e: usize) {
+fn push(data: &mut Batches, out: &mut u32, it: &Item, g: usize, e: usize) {
     let (mut a, b) = (it.start[g], it.start[e]);
     while a < b {
         let n = (b - a).min(BATCH);
-        if data.len() >= MAX_BATCHES || *out + n > MAX_VISIBLE {
+        if data.entries.len() >= MAX_BATCHES || *out + n > data.limit {
+            data.clipped = true;
             return;
         }
-        data.push(Batch { first: it.first + a, count: n, section: it.slot, out: *out });
+        data.entries.push(Batch { first: it.first + a, count: n, section: it.slot, out: *out });
         *out += n;
         a += n;
     }
-}
-
-/// Flood outward from the camera through open section faces. Returns a bit per
-/// section for every full-detail column, and whether the way leads outside.
-fn reachable(s: &Streamer, cam: IVec3) -> (FxHashMap<ColPos, u32>, bool) {
-    let mut outside = false;
-    let mut seen: FxHashMap<ColPos, u32> = FxHashMap::default();
-    let mut queue: Vec<(ColPos, i32, u8, u8)> = Vec::with_capacity(4096);
-    let top = SY as i32 - 1;
-    let sy = cam.y - SY_MIN;
-    let here = ColPos::new(cam.x, cam.z);
-    if (0..=top).contains(&sy) && s.links.contains_key(&here) {
-        seen.insert(here, 1 << sy);
-        queue.push((here, sy, 6, 0));
-    } else {
-        // Above, below or outside: anything touching the open air may show.
-        outside = true;
-        let edge = if sy < 0 { 0 } else { top };
-        for p in s.links.keys() {
-            seen.insert(*p, 1 << edge);
-            queue.push((*p, edge, if sy < 0 { 3 } else { 2 }, 0));
-        }
-    }
-    const STEP: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)];
-    let mut at = 0;
-    while at < queue.len() {
-        let (p, y, from, went) = queue[at];
-        at += 1;
-        let links = s.links.get(&p).map_or(Links::ALL, |l| l[y as usize]);
-        for (f, &(dx, dy, dz)) in STEP.iter().enumerate() {
-            // Never double back along an axis, and only leave through open faces.
-            if went >> (f ^ 1) & 1 != 0 || (from < 6 && !links.joined(from as usize, f)) {
-                continue;
-            }
-            let (np, ny) = (p.offset(dx, dz), y + dy);
-            if !(0..=top).contains(&ny) || !s.links.contains_key(&np) {
-                outside |= ny > 0;
-                continue;
-            }
-            let m = seen.entry(np).or_insert(0);
-            if *m >> ny & 1 != 0 {
-                continue;
-            }
-            *m |= 1 << ny;
-            queue.push((np, ny, (f ^ 1) as u8, went | 1 << f));
-        }
-    }
-    (seen, outside)
 }
