@@ -54,34 +54,55 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     let px = vec2<i32>(i.pos.xy);
     let hi = vec2<i32>(F.viewport.xy) - 1;
     let cur = textureLoad(src, px, 0).rgb;
-    // Neighbourhood from a cross plus corners; depth from the corners alone.
-    var m1 = vec3<f32>(0.0);
-    var m2 = vec3<f32>(0.0);
-    var at = array<vec2<i32>, 9>(
-        vec2<i32>(0, 0), vec2<i32>(1, 0), vec2<i32>(-1, 0), vec2<i32>(0, 1), vec2<i32>(0, -1),
-        vec2<i32>(1, 1), vec2<i32>(-1, 1), vec2<i32>(1, -1), vec2<i32>(-1, -1));
-    var near = textureLoad(depth_tex, px, 0);
-    for (var k = 0; k < 9; k++) {
-        let q = clamp(px + at[k], vec2<i32>(0), hi);
-        let c = ycocg(squash(textureLoad(src, q, 0).rgb));
-        m1 += c;
-        m2 += c * c;
-        // Follow the nearest surface so edges keep their history.
-        if k > 4 { near = max(near, textureLoad(depth_tex, q, 0)); }
+    if F.frame_index.y == 0u { return vec4<f32>(cur, 1.0); }
+
+    let x0 = max(px.x - 1, 0);
+    let y0 = max(px.y - 1, 0);
+    let x1 = min(px.x + 1, hi.x);
+    let y1 = min(px.y + 1, hi.y);
+    var here = i.uv;
+    var prev: vec3<f32>;
+    if F.jitter.w > 0.5 {
+        // With identical views, the cubic filter lands on the texel centre.
+        prev = textureLoad(aux, px, 0).rgb;
+    } else {
+        var near = textureLoad(depth_tex, px, 0);
+        // Translation causes parallax. Follow the closest surface on
+        // silhouettes. Pure rotation only needs to separate the hand.
+        if F.jitter.z < 0.5 {
+            near = max(near, textureLoad(depth_tex, vec2<i32>(x0, y0), 0));
+            near = max(near, textureLoad(depth_tex, vec2<i32>(x1, y0), 0));
+            near = max(near, textureLoad(depth_tex, vec2<i32>(x0, y1), 0));
+            near = max(near, textureLoad(depth_tex, vec2<i32>(x1, y1), 0));
+        }
+        if near > 0.9 {
+            prev = textureLoad(aux, px, 0).rgb;
+        } else {
+            let ndc = i.uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+            let q = F.reproject * vec4<f32>(ndc, max(near, 1e-7), 1.0);
+            here = q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5 + F.jitter.xy;
+            if q.w <= 0.0 || any(here < vec2<f32>(0.0)) || any(here > vec2<f32>(1.0)) {
+                return vec4<f32>(cur, 1.0);
+            }
+            prev = history(here);
+        }
     }
-    m1 /= 9.0;
-    let dev = sqrt(max(m2 / 9.0 - m1 * m1, vec3<f32>(0.0)));
-    let ndc = vec2<f32>(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0);
-    let h = F.inv_view_proj * vec4<f32>(ndc, max(near, 1e-7), 1.0);
-    let q = F.reproject * vec4<f32>(h.xyz / h.w, 1.0);
-    let puv = q.xy / q.w * vec2<f32>(0.5, -0.5) + 0.5 + F.jitter.xy;
-    // The hand moves with the eye, so its history is where it already is.
-    let here = select(puv, i.uv, near > 0.9);
+
+    // Fixed taps keep the nine samples in registers. Reuse the centre.
     let c = squash(cur);
-    if F.frame_index.y == 0u || q.w <= 0.0 || any(here < vec2<f32>(0.0)) || any(here > vec2<f32>(1.0)) {
-        return vec4<f32>(cur, 1.0);
-    }
-    var old = ycocg(squash(history(here)));
+    let a0 = ycocg(c);
+    let a1 = ycocg(squash(textureLoad(src, vec2<i32>(x1, px.y), 0).rgb));
+    let a2 = ycocg(squash(textureLoad(src, vec2<i32>(x0, px.y), 0).rgb));
+    let a3 = ycocg(squash(textureLoad(src, vec2<i32>(px.x, y1), 0).rgb));
+    let a4 = ycocg(squash(textureLoad(src, vec2<i32>(px.x, y0), 0).rgb));
+    let a5 = ycocg(squash(textureLoad(src, vec2<i32>(x1, y1), 0).rgb));
+    let a6 = ycocg(squash(textureLoad(src, vec2<i32>(x0, y1), 0).rgb));
+    let a7 = ycocg(squash(textureLoad(src, vec2<i32>(x1, y0), 0).rgb));
+    let a8 = ycocg(squash(textureLoad(src, vec2<i32>(x0, y0), 0).rgb));
+    let m1 = (a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8) / 9.0;
+    let m2 = a0*a0 + a1*a1 + a2*a2 + a3*a3 + a4*a4 + a5*a5 + a6*a6 + a7*a7 + a8*a8;
+    let dev = sqrt(max(m2 / 9.0 - m1 * m1, vec3<f32>(0.0)));
+    var old = ycocg(squash(prev));
     let ext = dev * 1.35 + 0.0015;
     // Pull stale history toward the current neighbourhood instead of clamping hard.
     let off = old - m1;
@@ -139,25 +160,35 @@ fn film(x: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_final(i: POut) -> @location(0) vec4<f32> {
-    let px = vec2<i32>(i.uv * F.viewport.xy);
-    let hi = vec2<i32>(F.viewport.xy) - 1;
-    var c = textureSampleLevel(src, src_smp, i.uv, 0.0).rgb;
-    // Restore the bite that temporal smoothing takes away.
-    let n = textureLoad(src, clamp(px + vec2<i32>(0, -1), vec2<i32>(0), hi), 0).rgb;
-    let s = textureLoad(src, clamp(px + vec2<i32>(0, 1), vec2<i32>(0), hi), 0).rgb;
-    let e = textureLoad(src, clamp(px + vec2<i32>(1, 0), vec2<i32>(0), hi), 0).rgb;
-    let w = textureLoad(src, clamp(px + vec2<i32>(-1, 0), vec2<i32>(0), hi), 0).rgb;
-    let lo = min(c, min(min(n, s), min(e, w)));
-    let up = max(c, max(max(n, s), max(e, w)));
-    c = clamp(c + (c * 4.0 - n - s - e - w) * 0.16, lo, up);
-    let bloom = textureSampleLevel(aux, src_smp, i.uv, 0.0).rgb;
-    c = mix(c, bloom, 0.055);
+    var c: vec3<f32>;
+    if (F.frame_index.w & 2u) == 0u {
+        // At native resolution without TAA, keep the exact source texel.
+        // No neighbour reads or artificial halos on fine details.
+        c = textureLoad(src, vec2<i32>(i.pos.xy), 0).rgb;
+    } else {
+        let px = vec2<i32>(i.uv * F.viewport.xy);
+        let hi = vec2<i32>(F.viewport.xy) - 1;
+        c = textureSampleLevel(src, src_smp, i.uv, 0.0).rgb;
+        let n = textureLoad(src, vec2<i32>(px.x, max(px.y - 1, 0)), 0).rgb;
+        let s = textureLoad(src, vec2<i32>(px.x, min(px.y + 1, hi.y)), 0).rgb;
+        let e = textureLoad(src, vec2<i32>(min(px.x + 1, hi.x), px.y), 0).rgb;
+        let w = textureLoad(src, vec2<i32>(max(px.x - 1, 0), px.y), 0).rgb;
+        let lo = min(c, min(min(n, s), min(e, w)));
+        let up = max(c, max(max(n, s), max(e, w)));
+        c = clamp(c + (c * 4.0 - n - s - e - w) * 0.16, lo, up);
+    }
+    if (F.frame_index.w & 1u) != 0u {
+        let bloom = textureSampleLevel(aux, src_smp, i.uv, 0.0).rgb;
+        c = mix(c, bloom, 0.055);
+    }
     c *= F.weather.w;
     let v = i.uv - 0.5;
     c *= 1.0 - dot(v, v) * 0.34;
     // Wash gathers at the edges of sight first.
-    let ring = smoothstep(0.05, 0.75, length(v) * 1.2);
-    c = mix(c, F.wash.rgb, F.wash.w * mix(ring, 1.0, smoothstep(0.6, 1.0, F.wash.w)));
+    if F.wash.w > 0.0 {
+        let ring = smoothstep(0.05, 0.75, length(v) * 1.2);
+        c = mix(c, F.wash.rgb, F.wash.w * mix(ring, 1.0, smoothstep(0.6, 1.0, F.wash.w)));
+    }
     c = film(max(c, vec3<f32>(0.0)));
     // A touch of dither hides banding in the evening sky.
     c += (dither(i.pos.xy) - 0.5) / 255.0;

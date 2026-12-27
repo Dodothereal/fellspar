@@ -3,7 +3,7 @@
 use crate::block::{self, State, id, id_of, reg};
 use crate::chunk::*;
 use crate::light::{LightWorld, Relight, SUN};
-use crate::worldgen::Generator;
+use crate::worldgen::{Dimension, Generator};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
@@ -36,8 +36,12 @@ pub struct World {
 
 impl World {
     pub fn new(seed: u64) -> World {
+        Self::in_dimension(seed, Dimension::Surface)
+    }
+
+    pub fn in_dimension(seed: u64, dimension: Dimension) -> World {
         World {
-            generator: Arc::new(Generator::new(seed)),
+            generator: Arc::new(Generator::in_dimension(seed, dimension)),
             columns: FxHashMap::default(),
             dirty: FxHashSet::default(),
             changed: Vec::new(),
@@ -144,8 +148,19 @@ impl World {
             }
         }
 
+        // Future light passes in neighbouring columns seed from these
+        // positions. Keep in-flight workers' snapshots intact.
+        let (old_emit, emit) = (r.emitted(old), r.emitted(s));
+        if old_emit != emit {
+            let p = pack_local(lx, y, lz);
+            if emit == 0 {
+                Arc::make_mut(&mut col.glow).retain(|&v| v != p);
+            } else if !col.glow.contains(&p) {
+                Arc::make_mut(&mut col.glow).push(p);
+            }
+        }
         // Light only needs repair when opacity or emission changed.
-        if was != now || r.emitted(old) != r.emitted(s) {
+        if was != now || old_emit != emit {
             let mut fix = std::mem::take(&mut self.relight);
             fix.update(self, x, y, z, span);
             self.relight = fix;
@@ -274,22 +289,7 @@ mod tests {
             w.set(x, y, z, b);
         }
         // The centre column must agree with a from-scratch pass.
-        let fresh = {
-            let mut cols: Vec<Column> = (0..9).map(|i| (*w.columns[&ColPos::new(i % 3 - 1, i / 3 - 1)].col).clone()).collect();
-            for c in &mut cols {
-                // Edits add lights that the generator's list does not know.
-                let mut glow = (*c.glow).clone();
-                for s in 0..SY {
-                    for i in 0..CS3 {
-                        if reg().emitted(c.blocks[s].get(i)) != 0 {
-                            glow.push(i as u32 & 1023 | ((s as u32 * 32 + (i as u32 >> 10)) << 10));
-                        }
-                    }
-                }
-                c.glow = Arc::new(glow);
-            }
-            light_column(&std::array::from_fn(|i| &cols[i]))
-        };
+        let fresh = light_column(&std::array::from_fn(|i| &*w.columns[&ColPos::new(i as i32 % 3 - 1, i as i32 / 3 - 1)].col));
         let c = &w.columns[&ColPos::new(0, 0)];
         for s in 0..SY {
             for i in 0..CS3 {
@@ -299,6 +299,24 @@ mod tests {
             }
         }
         assert!(!w.dirty.is_empty());
+    }
+
+    #[test]
+    fn filament_power_updates_glow_without_mutating_worker_snapshots() {
+        let mut w = patch(5);
+        let pos = ColPos::new(-1, -1);
+        let p = pack_local(31, 350, 29);
+        let off = id::FILAMENT;
+        let on = block::with_meta(off, 1);
+        w.set(-1, 350, -3, off).unwrap();
+        let before = w.columns[&pos].col.clone();
+        w.set(-1, 350, -3, on).unwrap();
+        let lit = w.columns[&pos].col.clone();
+        assert!(!before.glow.contains(&p));
+        assert!(lit.glow.contains(&p));
+        w.set(-1, 350, -3, off).unwrap();
+        assert!(lit.glow.contains(&p));
+        assert_eq!(w.columns[&pos].col.glow, before.glow);
     }
 
     #[test]

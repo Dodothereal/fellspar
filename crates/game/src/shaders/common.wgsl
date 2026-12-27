@@ -4,7 +4,7 @@
 struct Frame {
     view_proj: mat4x4<f32>,
     inv_view_proj: mat4x4<f32>,
-    // Camera-relative position to last frame's clip space, for temporal reuse.
+    // Current clip space to last frame's clip space, for temporal reuse.
     reproject: mat4x4<f32>,
     shadow: array<mat4x4<f32>, 4>,
     shadow_texel: vec4<f32>,
@@ -31,8 +31,9 @@ struct Frame {
     weather: vec4<f32>,
     // x rain, y snow, z lightning, w shadow cascades in use
     storm: vec4<f32>,
+    // Noise phase, history age, dimension, finish flags (bloom 1, sharpen 2).
     frame_index: vec4<u32>,
-    // Sub-pixel offset of this frame, in texture coordinates
+    // xy sub-pixel offset in texture coordinates, z same eye, w same view
     jitter: vec4<f32>,
     // Full-screen tint: rgb and strength
     wash: vec4<f32>,
@@ -88,15 +89,15 @@ fn world_y(rel: vec3<f32>) -> f32 {
 
 // Sky colour without sun disc, moons, stars or clouds. Also the fog colour.
 fn atmosphere(dir: vec3<f32>) -> vec3<f32> {
-    let up = max(dir.y, 0.0);
+    let up = clamp(dir.y, 0.0, 1.0);
     let t = 1.0 - pow(1.0 - up, 3.2);
     var c = mix(F.horizon.rgb, F.zenith.rgb, t);
-    let s = max(dot(dir, F.sun_dir.xyz), 0.0);
+    let s = clamp(dot(dir, F.sun_dir.xyz), 0.0, 1.0);
     // Warm light gathers low around the sun.
     let low = exp(-up * 5.0);
     c += F.glow.rgb * (pow(s, 5.0) * 0.40 * low + pow(s, 40.0) * 0.35 + pow(s, 300.0) * 0.5);
     // Below the horizon settle into haze.
-    c = mix(c, F.horizon.rgb * 0.82, smoothstep(0.0, -0.35, dir.y));
+    c = mix(c, F.horizon.rgb * 0.82, smoothstep(0.0, 0.35, -dir.y));
     return c;
 }
 
@@ -140,7 +141,7 @@ fn sun_shadow(rel: vec3<f32>, n: vec3<f32>, px: vec2<f32>) -> f32 {
             s += sample_shadow(c, uv - r, p.z);
             s += sample_shadow(c, uv + q, p.z);
             s += sample_shadow(c, uv - q * 0.7, p.z);
-            return s * 0.25;
+            return mix(1.0, s * 0.25, F.light_dir.w);
         }
     }
     return 1.0;
@@ -154,7 +155,7 @@ fn far_shadow(rel: vec3<f32>, n: vec3<f32>) -> f32 {
         let texel = F.shadow_texel[c];
         let p = F.shadow[c] * vec4<f32>(rel + n * texel * 1.6 + F.light_dir.xyz * texel * 0.6, 1.0);
         if max(abs(p.x), abs(p.y)) < 0.96 && p.z > 0.0 && p.z < 1.0 {
-            return sample_shadow(c, p.xy * vec2<f32>(0.5, -0.5) + 0.5, p.z);
+            return mix(1.0, sample_shadow(c, p.xy * vec2<f32>(0.5, -0.5) + 0.5, p.z), F.light_dir.w);
         }
     }
     return 1.0;
@@ -208,7 +209,7 @@ fn shade(s: Surface, rel: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
     let ao = s.ao;
     var c = s.albedo * (amb * ao + sun * mix(ao, 1.0, 0.6) + block * mix(ao, 1.0, 0.25));
     // Polished things mirror a little sky.
-    let rim = pow(1.0 - max(dot(view, s.normal), 0.0), 4.0) * s.gloss;
+    let rim = sq(sq(1.0 - clamp(dot(view, s.normal), 0.0, 1.0))) * s.gloss;
     c += atmosphere(reflect(-view, s.normal)) * rim * 0.22 * sky * ao;
     // Eyes adapted to daylight barely notice a glowing crystal.
     c += s.albedo * s.glow * mix(2.6, 1.05, F.sun_dir.w * sky);
@@ -230,8 +231,17 @@ fn fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     let y0 = f32(F.cam_block.y) + F.cam_frac.y;
     let k = F.fog.z;
     let dy = rel.y * k;
-    let fall = exp(-max(y0, 0.0) * k) * select((1.0 - exp(-dy)) / dy, 1.0, abs(dy) < 0.001);
-    var f = 1.0 - exp(-pow(d * F.fog.x * fall, 1.35));
+    let vertical = select(dy, 1.0, abs(dy) < 0.001);
+    let fall = exp(-max(y0, 0.0) * k) * select((1.0 - exp(-dy)) / vertical, 1.0, abs(dy) < 0.001);
+    let air = d * fall;
+    var f = 1.0 - exp(-pow(air * F.fog.x, 1.35));
+    // Aerial perspective belongs to the terrain. A longer draw distance
+    // should not collapse successive ridges into the same flat silhouette.
+    // In Skyreach the cloud sea reaches between the islands. Use path
+    // length there, even when the camera is high above sea level.
+    let islands = F.frame_index.z == 2u;
+    let valley = sq(select(air * (1.0 / 900.0), d * (1.0 / 650.0), islands));
+    f += (1.0 - f) * select(0.28, 0.94, islands) * valley / (1.0 + valley);
     f = max(f, smoothstep(F.fog.y * 0.80, F.fog.y * 0.985, d));
     let haze = atmosphere(normalize(vec3<f32>(dir.x, max(dir.y, 0.015), dir.z)));
     return mix(c, haze, clamp(f, 0.0, 1.0));

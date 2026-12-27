@@ -12,7 +12,7 @@ use crate::mesh::{Links, Patch, SectionMesh, Volume, mesh, mesh_far};
 use crate::world::{LightStack, Loaded, World};
 use crate::worldgen::column::generate;
 use crate::worldgen::far::{MAX_LEVEL, Overlay, Skyline, generate_far};
-use crate::worldgen::Generator;
+use crate::worldgen::{Dimension, Generator};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::BinaryHeap;
@@ -29,6 +29,12 @@ pub struct Node {
 }
 
 impl Node {
+    fn column(p: ColPos) -> Self {
+        Self { level: 0, x: p.x, z: p.z }
+    }
+    fn parent(self) -> Self {
+        Self { level: self.level + 1, x: self.x >> 1, z: self.z >> 1 }
+    }
     pub fn size(self) -> i32 {
         32 << self.level
     }
@@ -48,19 +54,63 @@ impl Node {
 
 /// Saved player edits for a column, applied on top of generated terrain.
 pub type EditSource = Arc<dyn Fn(&mut Column) -> u32 + Send + Sync>;
+pub type CheckedEditSource = Arc<dyn Fn(&mut Column) -> std::io::Result<u32> + Send + Sync>;
+
+type MeshInputs = ([Arc<Column>; 9], [Arc<LightStack>; 9]);
 
 enum Job {
     Generate(ColPos),
     Light(ColPos, Box<[Arc<Column>; 9]>, u32),
-    Mesh(ColPos, Box<([Arc<Column>; 9], [Arc<LightStack>; 9])>, u32),
+    Mesh(ColPos, Box<MeshInputs>, u32),
     Far(Node),
 }
 
 enum Done {
-    Generate(Column, u32),
+    ReadFailed(ColPos, String),
+    Generate(Column, u32, Option<Arc<Skyline>>, Option<Box<Skyline>>),
     Light(ColPos, LightStack, u32),
     Mesh(ColPos, Vec<(u8, SectionMesh)>, [Links; SY], u32),
     Far(Node, Vec<(i32, SectionMesh)>, i32),
+}
+
+/// Identity without the (potentially large) inputs or output of a job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Generate(ColPos),
+    Light(ColPos),
+    Mesh(Node),
+}
+
+impl Request {
+    fn node(self) -> Node {
+        match self {
+            Self::Generate(p) | Self::Light(p) => Node::column(p),
+            Self::Mesh(n) => n,
+        }
+    }
+}
+
+impl Job {
+    fn request(&self) -> Request {
+        match self {
+            Self::Generate(p) => Request::Generate(*p),
+            Self::Light(p, ..) => Request::Light(*p),
+            Self::Mesh(p, ..) => Request::Mesh(Node::column(*p)),
+            Self::Far(n) => Request::Mesh(*n),
+        }
+    }
+}
+
+impl Done {
+    fn request(&self) -> Request {
+        match self {
+            Self::Generate(col, ..) => Request::Generate(col.pos),
+            Self::ReadFailed(p, _) => Request::Generate(*p),
+            Self::Light(p, ..) => Request::Light(*p),
+            Self::Mesh(p, ..) => Request::Mesh(Node::column(*p)),
+            Self::Far(n, ..) => Request::Mesh(*n),
+        }
+    }
 }
 
 struct Entry {
@@ -95,13 +145,37 @@ pub struct Counters {
     pub busy_ns: AtomicU64,
 }
 
+/// A replan sees every request in exactly one of these three places. A worker
+/// whose slot was cleared cannot publish, even if we have since flown back.
+#[derive(Default)]
+struct Queue {
+    pending: BinaryHeap<Entry>,
+    running: Vec<Option<Request>>,
+    done: Vec<Done>,
+    quads: usize,
+}
+
+impl Queue {
+    /// About 4 MiB of uploads or 128 results per frame, plus jobs already
+    /// running. Put backpressure on production instead of stockpiling meshes
+    /// and whole columns when the game is busy or paused.
+    fn full(&self) -> bool {
+        self.done.len() >= 128 || self.quads >= 262_144
+    }
+
+    fn take_done(&mut self) -> Vec<Done> {
+        self.quads = 0;
+        std::mem::take(&mut self.done)
+    }
+}
+
 struct Shared {
-    queue: Mutex<BinaryHeap<Entry>>,
+    queue: Mutex<Queue>,
+    cancelled: Vec<AtomicBool>,
     wake: Condvar,
-    done: Mutex<Vec<Done>>,
     stop: AtomicBool,
     generator: Arc<Generator>,
-    edits: EditSource,
+    edits: CheckedEditSource,
     /// What players have built, for land shown from afar.
     overlay: Overlay,
     counters: Counters,
@@ -154,16 +228,28 @@ pub struct Streamer {
     /// Leaves the current position asks for.
     wanted: FxHashSet<Node>,
     interior: FxHashSet<Node>,
+    /// Branches with old, finer meshes available as stand-ins.
+    finer: FxHashSet<Node>,
+    /// Ready meshes outside the wanted set, kept only while visible.
+    stand_ins: FxHashSet<Node>,
     roots: Vec<Node>,
     /// Columns that must be generated / lit to support the full-detail leaves.
     want_lit: FxHashSet<ColPos>,
     want_blocks: FxHashSet<ColPos>,
 
     stage: FxHashMap<ColPos, Stage>,
+    /// Pristine outlines for resident Cinder and Aether columns only.
+    natural: FxHashMap<ColPos, Box<Skyline>>,
     meshing: FxHashSet<Node>,
+    /// An edit arrived after a distant job could have sampled the overlay.
+    refresh_far: FxHashSet<Node>,
     ready: FxHashSet<Node>,
+    /// Submit newly unblocked neighbours together, once per update.
+    pending: Vec<Entry>,
     /// Face links of full-detail sections, for cave culling.
     pub links: FxHashMap<ColPos, [Links; SY]>,
+    /// Far terrain swaps do not change near cave connectivity.
+    pub links_version: u64,
     /// Height below which each distant node is solid, for hiding land behind it.
     pub walls: FxHashMap<Node, i32>,
     /// Nodes to draw this frame.
@@ -174,14 +260,20 @@ pub struct Streamer {
     /// Columns leaving the active area; the owner should save them.
     pub unloaded: Vec<(ColPos, Loaded)>,
     pub in_flight: usize,
+    /// The first missing base. Failed columns are never admitted to World.
+    pub read_error: Option<String>,
 }
 
 impl Streamer {
     pub fn new(config: StreamConfig, generator: Arc<Generator>, edits: EditSource) -> Streamer {
+        Self::checked(config, generator, Arc::new(move |c| Ok(edits(c))))
+    }
+
+    pub fn checked(config: StreamConfig, generator: Arc<Generator>, edits: CheckedEditSource) -> Streamer {
         let shared = Arc::new(Shared {
-            queue: Mutex::new(BinaryHeap::new()),
+            queue: Mutex::new(Queue { running: vec![None; config.workers], ..Queue::default() }),
+            cancelled: (0..config.workers).map(|_| AtomicBool::new(false)).collect(),
             wake: Condvar::new(),
-            done: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             generator,
             edits,
@@ -191,7 +283,7 @@ impl Streamer {
         let threads = (0..config.workers)
             .map(|i| {
                 let s = shared.clone();
-                std::thread::Builder::new().name(format!("land-{i}")).stack_size(4 << 20).spawn(move || worker(&s)).expect("spawn worker")
+                std::thread::Builder::new().name(format!("land-{i}")).stack_size(4 << 20).spawn(move || worker(&s, i)).expect("spawn worker")
             })
             .collect();
         Streamer {
@@ -202,13 +294,19 @@ impl Streamer {
             focus: (0.0, 0.0),
             wanted: FxHashSet::default(),
             interior: FxHashSet::default(),
+            finer: FxHashSet::default(),
+            stand_ins: FxHashSet::default(),
             roots: Vec::new(),
             want_lit: FxHashSet::default(),
             want_blocks: FxHashSet::default(),
             stage: FxHashMap::default(),
+            natural: FxHashMap::default(),
             meshing: FxHashSet::default(),
+            refresh_far: FxHashSet::default(),
             ready: FxHashSet::default(),
+            pending: Vec::new(),
             links: FxHashMap::default(),
+            links_version: 0,
             walls: FxHashMap::default(),
             drawn: Vec::new(),
             drawn_version: 0,
@@ -216,6 +314,7 @@ impl Streamer {
             dirty_tree: false,
             unloaded: Vec::new(),
             in_flight: 0,
+            read_error: None,
         }
     }
 
@@ -223,9 +322,15 @@ impl Streamer {
         &self.shared.counters
     }
 
+    /// Leave healthy work intact. Replanning will request just the gaps.
+    pub fn retry_reads(&mut self) {
+        self.read_error = None;
+        self.centre = None;
+    }
+
     /// Whether everything wanted from here is on screen.
     pub fn settled(&self) -> bool {
-        self.in_flight == 0 && self.centre.is_some() && self.wanted.iter().all(|n| self.ready.contains(n))
+        self.read_error.is_none() && self.in_flight == 0 && self.centre.is_some() && self.ready.len() - self.stand_ins.len() == self.wanted.len()
     }
 
     /// Fraction of wanted leaves that are ready.
@@ -233,7 +338,7 @@ impl Streamer {
         if self.wanted.is_empty() {
             return 0.0;
         }
-        self.wanted.iter().filter(|n| self.ready.contains(n)).count() as f32 / self.wanted.len() as f32
+        (self.ready.len() - self.stand_ins.len()) as f32 / self.wanted.len() as f32
     }
 
     /// Change distances; takes effect on the next update.
@@ -247,14 +352,20 @@ impl Streamer {
     pub fn update(&mut self, world: &mut World, px: f64, pz: f64) {
         self.focus = (px, pz);
         let here = ((px / 16.0).floor() as i32, (pz / 16.0).floor() as i32);
-        if self.centre != Some(here) {
+        let done = if self.centre != Some(here) {
             self.centre = Some(here);
-            self.plan(world);
-        }
-        let done = std::mem::take(&mut *self.shared.done.lock().unwrap());
+            self.plan(world)
+        } else {
+            let mut queue = self.shared.queue.lock().unwrap();
+            if queue.full() {
+                self.shared.wake.notify_all();
+            }
+            queue.take_done()
+        };
         if !done.is_empty() {
             self.collect(world, done);
         }
+        self.submit();
         if !world.dirty.is_empty() {
             self.remesh(world);
         }
@@ -272,38 +383,52 @@ impl Streamer {
 
     /// Show a changed column in distant land, redoing whatever already covers it.
     pub fn show_changes(&mut self, p: ColPos, s: Skyline) {
-        self.shared.overlay.write().unwrap().insert(p, Arc::new(s));
-        let mut jobs = Vec::new();
+        self.set_skyline(p, Some(Arc::new(s)), &[]);
+        self.submit();
+    }
+
+    fn set_skyline(&mut self, p: ColPos, line: Option<Arc<Skyline>>, batch: &[Done]) {
+        let mut overlay = self.shared.overlay.write().unwrap();
+        if let Some(line) = line {
+            // The save loader may have supplied this same outline already.
+            if overlay.get(&p).is_some_and(|s| s.top == line.top && s.block == line.block) {
+                return;
+            }
+            overlay.insert(p, line);
+        } else if overlay.remove(&p).is_none() {
+            return;
+        }
+        drop(overlay);
         for level in 1..=MAX_LEVEL as u8 {
             let n = Node { level, x: p.x >> level, z: p.z >> level };
-            if self.ready.contains(&n) && self.wanted.contains(&n) && self.meshing.insert(n) {
-                jobs.push((n, Job::Far(n)));
+            if self.meshing.contains(&n) {
+                // A queued job will already read the latest value. Coalesce
+                // changes to an active or completed job into one follow-up.
+                let q = self.shared.queue.lock().unwrap();
+                if q.running.contains(&Some(Request::Mesh(n))) || q.done.iter().chain(batch).any(|d| d.request() == Request::Mesh(n)) {
+                    self.refresh_far.insert(n);
+                }
+            } else if self.ready.contains(&n) {
+                self.refresh_far.insert(n);
             }
         }
-        self.submit(jobs);
     }
 
     /// Recompute wanted leaves around the focus and request missing work.
-    fn plan(&mut self, world: &mut World) {
+    fn plan(&mut self, world: &mut World) -> Vec<Done> {
         // Note what was built before any distant view of it is made.
         for l in world.columns.values_mut() {
             if l.edited != 0 && l.shown != l.rev {
                 l.shown = l.rev;
-                let line = Skyline::of(&self.shared.generator, &l.col);
-                let mut o = self.shared.overlay.write().unwrap();
-                match line {
-                    Some(s) => {
-                        o.insert(l.col.pos, Arc::new(s));
-                    }
-                    None => {
-                        o.remove(&l.col.pos);
-                    }
-                }
+                let natural = self.natural.get(&l.col.pos).map(Box::as_ref);
+                let line = Skyline::changes(&self.shared.generator, &l.col, natural);
+                self.set_skyline(l.col.pos, line.map(Arc::new), &[]);
             }
         }
         let (px, pz) = self.focus;
         self.wanted.clear();
         self.interior.clear();
+        let old_top = self.roots.first().map_or(0, |r| r.level);
         self.roots.clear();
         let top = (0..=MAX_LEVEL).find(|&l| self.config.detail * 32.0 * (1 << l) as f64 >= self.config.horizon).unwrap_or(MAX_LEVEL).max(1) as u8;
         let size = (32i32 << top) as f64;
@@ -321,14 +446,39 @@ impl Streamer {
             }
         }
         while let Some(n) = stack.pop() {
-            if n.level > 0 && n.distance(px, pz) < self.config.detail * 32.0 * (1u32 << (n.level - 1)) as f64 {
+            let distance = n.distance(px, pz);
+            if distance > h {
+                continue;
+            }
+            if n.level > 0 && distance < self.config.detail * 32.0 * (1u32 << (n.level - 1)) as f64 {
                 self.interior.insert(n);
                 stack.extend(n.children());
-            } else if n.distance(px, pz) <= h {
-                self.wanted.insert(n);
             } else {
-                // Beyond the horizon: counts as covered.
-                self.interior.insert(n);
+                self.wanted.insert(n);
+            }
+        }
+        // A shorter horizon can put the old stand-in *above* a new root.
+        // Keep it eligible until all the wanted ground below it is ready.
+        for _ in top..old_top {
+            for n in self.roots.drain(..) {
+                let parent = n.parent();
+                if self.interior.insert(parent) {
+                    stack.push(parent);
+                }
+            }
+            std::mem::swap(&mut stack, &mut self.roots);
+        }
+
+        // Only meshes already here can be finer than a wanted leaf. Index
+        // their paths once, so a missing 4 km tile doesn't trigger a search
+        // through all 16,384 full-detail columns below it on every frame.
+        self.finer.clear();
+        self.stand_ins.clear();
+        for &n in self.ready.difference(&self.wanted) {
+            self.stand_ins.insert(n);
+            let mut child = n;
+            while child.level < MAX_LEVEL as u8 && self.finer.insert(child.parent()) {
+                child = child.parent();
             }
         }
 
@@ -351,37 +501,7 @@ impl Streamer {
             }
         }
 
-        // Forget queued work nobody wants any more.
-        {
-            let mut q = self.shared.queue.lock().unwrap();
-            let old = std::mem::take(&mut *q);
-            let mut keep = Vec::with_capacity(old.len());
-            for e in old.into_vec() {
-                let (wanted, node) = match &e.job {
-                    Job::Generate(p) => (self.want_blocks.contains(p), Node { level: 0, x: p.x, z: p.z }),
-                    Job::Light(p, ..) => (self.want_lit.contains(p), Node { level: 0, x: p.x, z: p.z }),
-                    Job::Mesh(p, ..) => (self.wanted.contains(&Node { level: 0, x: p.x, z: p.z }), Node { level: 0, x: p.x, z: p.z }),
-                    Job::Far(n) => (self.wanted.contains(n), *n),
-                };
-                if wanted {
-                    keep.push(Entry { rank: self.rank(node), job: e.job });
-                    continue;
-                }
-                self.in_flight -= 1;
-                match e.job {
-                    Job::Generate(p) => {
-                        self.stage.remove(&p);
-                    }
-                    Job::Light(p, ..) => {
-                        self.stage.insert(p, Stage::Generated);
-                    }
-                    Job::Mesh(..) | Job::Far(_) => {
-                        self.meshing.remove(&node);
-                    }
-                }
-            }
-            *q = keep.into();
-        }
+        let done = self.reprioritize();
 
         // Drop full-detail data that is no longer needed, with some slack so
         // pacing across a border does not thrash.
@@ -389,37 +509,33 @@ impl Streamer {
         let gone: Vec<ColPos> = world
             .columns
             .keys()
-            .filter(|p| !self.want_blocks.contains(p) && Node { level: 0, x: p.x, z: p.z }.distance(px, pz) > slack)
+            .filter(|p| !self.want_blocks.contains(p) && Node::column(**p).distance(px, pz) > slack)
             .copied()
             .collect();
         for p in gone {
             if matches!(self.stage.get(&p), Some(Stage::Generated | Stage::Lit)) {
                 self.stage.remove(&p);
+                self.natural.remove(&p);
                 if let Some(l) = world.columns.remove(&p) {
                     self.unloaded.push((p, l));
                 }
-                let n = Node { level: 0, x: p.x, z: p.z };
-                if self.ready.contains(&n) {
-                    // Its mesh may still be on screen as a stand-in; it can stay
-                    // until the coarser replacement arrives.
-                    self.links.remove(&p);
-                }
+                // Keep the mesh's cave links until the stand-in is dropped.
             }
         }
 
-        let mut jobs = Vec::new();
         for &p in &self.want_blocks {
             if let std::collections::hash_map::Entry::Vacant(v) = self.stage.entry(p) {
                 v.insert(Stage::Generating);
-                jobs.push((Node { level: 0, x: p.x, z: p.z }, Job::Generate(p)));
+                self.pending.push(Entry { rank: self.rank(Node::column(p)), job: Job::Generate(p) });
+                self.in_flight += 1;
             }
         }
         for &n in &self.wanted {
             if n.level > 0 && !self.ready.contains(&n) && self.meshing.insert(n) {
-                jobs.push((n, Job::Far(n)));
+                self.pending.push(Entry { rank: self.rank(n), job: Job::Far(n) });
+                self.in_flight += 1;
             }
         }
-        self.submit(jobs);
         let lit: Vec<ColPos> = self.want_lit.iter().copied().collect();
         for p in lit {
             self.try_light(world, p);
@@ -429,17 +545,96 @@ impl Streamer {
             self.try_mesh(world, ColPos::new(n.x, n.z));
         }
         self.dirty_tree = true;
+        done
     }
 
-    fn submit(&mut self, jobs: Vec<(Node, Job)>) {
-        if jobs.is_empty() {
+    /// Cancel obsolete work before evicting columns, including a light pass
+    /// that would otherwise keep its entire neighbourhood alive after a jump.
+    fn retain_request(&mut self, request: Request) -> bool {
+        match request {
+            Request::Generate(p) if !self.want_blocks.contains(&p) => {
+                self.stage.remove(&p);
+            }
+            Request::Light(p) if !self.want_lit.contains(&p) => {
+                self.stage.insert(p, Stage::Generated);
+            }
+            Request::Mesh(n) if !self.wanted.contains(&n) => {
+                self.meshing.remove(&n);
+                if n.level > 0 && self.ready.contains(&n) {
+                    self.refresh_far.insert(n);
+                } else {
+                    self.refresh_far.remove(&n);
+                }
+            }
+            _ => return true,
+        }
+        self.in_flight -= 1;
+        false
+    }
+
+    fn reprioritize(&mut self) -> Vec<Done> {
+        let shared = self.shared.clone();
+        let mut queue = shared.queue.lock().unwrap();
+        for (i, slot) in queue.running.iter_mut().enumerate() {
+            if slot.is_some_and(|r| !self.retain_request(r)) {
+                *slot = None;
+                shared.cancelled[i].store(true, Ordering::Relaxed);
+            }
+        }
+        let mut done = queue.take_done();
+        let mut entries = std::mem::take(&mut queue.pending).into_vec();
+        drop(queue);
+        done.retain(|d| self.retain_request(d.request()));
+        entries.retain_mut(|e| {
+            let r = e.job.request();
+            if !self.retain_request(r) {
+                return false;
+            }
+            e.rank = self.rank(r.node());
+            true
+        });
+        debug_assert!(self.pending.is_empty());
+        self.pending = entries;
+        done
+    }
+
+    fn enqueue(&mut self, job: Job) {
+        self.pending.push(Entry { rank: self.rank(job.request().node()), job });
+        self.in_flight += 1;
+    }
+
+    fn submit(&mut self) {
+        if !self.refresh_far.is_empty() {
+            let redo: Vec<_> = self.refresh_far.iter().copied().filter(|n| self.wanted.contains(n) && !self.meshing.contains(n)).collect();
+            for n in redo {
+                self.refresh_far.remove(&n);
+                self.meshing.insert(n);
+                self.enqueue(Job::Far(n));
+            }
+        }
+        if self.pending.is_empty() {
             return;
         }
-        self.in_flight += jobs.len();
-        let ranked: Vec<Entry> = jobs.into_iter().map(|(n, job)| Entry { rank: self.rank(n), job }).collect();
-        let many = ranked.len() > 1;
-        self.shared.queue.lock().unwrap().extend(ranked);
+        let many = self.pending.len() > 1;
+        let mut queue = self.shared.queue.lock().unwrap();
+        if queue.pending.is_empty() {
+            queue.pending = std::mem::take(&mut self.pending).into();
+        } else {
+            queue.pending.extend(self.pending.drain(..));
+        }
+        drop(queue);
         if many { self.shared.wake.notify_all() } else { self.shared.wake.notify_one() }
+    }
+
+    /// Check dependencies before allocating a job or cloning any Arcs.
+    fn neighbours(world: &World, p: ColPos) -> Option<[&Loaded; 9]> {
+        let mut cols = [world.columns.get(&p)?; 9];
+        for (i, col) in cols.iter_mut().enumerate() {
+            if i != 4 {
+                *col = world.columns.get(&p.offset(i as i32 % 3 - 1, i as i32 / 3 - 1))?;
+            }
+        }
+        Some(cols)
     }
 
     /// Queue a light pass once all nine columns exist.
@@ -447,37 +642,26 @@ impl Streamer {
         if self.stage.get(&p) != Some(&Stage::Generated) || !self.want_lit.contains(&p) {
             return;
         }
-        let mut rev = 0u32;
-        let mut cols = Vec::with_capacity(9);
-        for i in 0..9 {
-            let Some(l) = world.columns.get(&p.offset(i % 3 - 1, i / 3 - 1)) else { return };
-            rev = rev.wrapping_add(l.rev);
-            cols.push(l.col.clone());
-        }
+        let Some(cols) = Self::neighbours(world, p) else { return };
+        let rev = cols.iter().fold(0u32, |a, l| a.wrapping_add(l.rev));
         self.stage.insert(p, Stage::Lighting);
-        let cols: [Arc<Column>; 9] = cols.try_into().ok().unwrap();
-        self.submit(vec![(Node { level: 0, x: p.x, z: p.z }, Job::Light(p, Box::new(cols), rev))]);
+        self.enqueue(Job::Light(p, Box::new(cols.map(|l| l.col.clone())), rev));
     }
 
     /// Queue meshing once all nine columns are lit.
     fn try_mesh(&mut self, world: &World, p: ColPos) {
-        let n = Node { level: 0, x: p.x, z: p.z };
+        let n = Node::column(p);
         if !self.wanted.contains(&n) || self.ready.contains(&n) || self.meshing.contains(&n) {
             return;
         }
-        let mut rev = 0u32;
-        let mut cols = Vec::with_capacity(9);
-        let mut lights = Vec::with_capacity(9);
-        for i in 0..9 {
-            let Some(l) = world.columns.get(&p.offset(i % 3 - 1, i / 3 - 1)) else { return };
-            let Some(li) = &l.light else { return };
-            rev = rev.wrapping_add(l.rev);
-            cols.push(l.col.clone());
-            lights.push(li.clone());
+        let Some(cols) = Self::neighbours(world, p) else { return };
+        if cols.iter().any(|l| l.light.is_none()) {
+            return;
         }
+        let rev = cols.iter().fold(0u32, |a, l| a.wrapping_add(l.rev));
         self.meshing.insert(n);
-        let data = (cols.try_into().ok().unwrap(), lights.try_into().ok().unwrap());
-        self.submit(vec![(n, Job::Mesh(p, Box::new(data), rev))]);
+        let data = (cols.map(|l| l.col.clone()), cols.map(|l| l.light.clone().unwrap()));
+        self.enqueue(Job::Mesh(p, Box::new(data), rev));
     }
 
     fn patch_rev(world: &World, p: ColPos) -> u32 {
@@ -486,38 +670,53 @@ impl Streamer {
 
     fn collect(&mut self, world: &mut World, done: Vec<Done>) {
         self.in_flight -= done.len();
+        // Apply restored outlines before accepting any distant meshes that
+        // completed in the same batch, regardless of worker completion order.
+        for d in &done {
+            if let Done::Generate(col, edited, line, _) = d && *edited != 0 {
+                self.set_skyline(col.pos, line.clone(), &done);
+            }
+        }
         for d in done {
             match d {
-                Done::Generate(col, edited) => {
+                Done::ReadFailed(p, reason) => {
+                    self.stage.remove(&p);
+                    if self.want_blocks.contains(&p) { self.read_error.get_or_insert(reason); }
+                }
+                Done::Generate(col, edited, _, natural) => {
                     let p = col.pos;
+                    if let Some(natural) = natural {
+                        self.natural.insert(p, natural);
+                    }
                     self.stage.insert(p, Stage::Generated);
-                    world.columns.insert(p, Loaded { col: Arc::new(col), light: None, rev: 0, edited, unsaved: false, shown: u32::MAX });
+                    world.columns.insert(p, Loaded { col: Arc::new(col), light: None, rev: 0, edited, unsaved: false, shown: 0 });
                     for i in 0..9 {
                         self.try_light(world, p.offset(i % 3 - 1, i / 3 - 1));
                     }
                 }
                 Done::Light(p, light, rev) => {
-                    let Some(l) = world.columns.get_mut(&p) else { continue };
-                    l.light = Some(Arc::new(light));
-                    self.stage.insert(p, Stage::Lit);
                     if Self::patch_rev(world, p) != rev {
                         // A neighbour changed while we worked; run it again.
                         self.stage.insert(p, Stage::Generated);
                         self.try_light(world, p);
                         continue;
                     }
+                    let Some(l) = world.columns.get_mut(&p) else { continue };
+                    l.light = Some(Arc::new(light));
+                    self.stage.insert(p, Stage::Lit);
                     for i in 0..9 {
                         self.try_mesh(world, p.offset(i % 3 - 1, i / 3 - 1));
                     }
                 }
                 Done::Mesh(p, sections, links, rev) => {
-                    let n = Node { level: 0, x: p.x, z: p.z };
+                    let n = Node::column(p);
                     self.meshing.remove(&n);
                     if !self.wanted.contains(&n) {
                         continue;
                     }
                     self.ready.insert(n);
                     self.links.insert(p, links);
+                    self.links_version += 1;
                     if let Some(l) = world.columns.get(&p) {
                         self.walls.insert(n, l.col.wall as i32);
                     }
@@ -529,7 +728,7 @@ impl Streamer {
                 }
                 Done::Far(n, sections, wall) => {
                     self.meshing.remove(&n);
-                    if !self.wanted.contains(&n) {
+                    if !self.wanted.contains(&n) || self.refresh_far.contains(&n) {
                         continue;
                     }
                     self.ready.insert(n);
@@ -543,14 +742,10 @@ impl Streamer {
 
     /// Rebuild edited sections right now, so the change shows this frame.
     fn remesh(&mut self, world: &mut World) {
-        let dirty: Vec<(ColPos, u8)> = world
-            .dirty
-            .drain()
-            .filter(|(p, _)| self.ready.contains(&Node { level: 0, x: p.x, z: p.z }))
-            .collect();
+        let dirty: Vec<(ColPos, u8)> = world.dirty.drain().filter(|(p, _)| self.ready.contains(&Node::column(*p))).collect();
         let build = |&(p, s): &(ColPos, u8)| -> Option<(ColPos, u8, SectionMesh)> {
-            let cols: Vec<&Loaded> = (0..9).filter_map(|i| world.columns.get(&p.offset(i % 3 - 1, i / 3 - 1))).collect();
-            if cols.len() < 9 || cols.iter().any(|c| c.light.is_none()) {
+            let cols = Self::neighbours(world, p)?;
+            if cols.iter().any(|c| c.light.is_none()) {
                 return None;
             }
             let patch = Patch {
@@ -567,36 +762,42 @@ impl Streamer {
         };
         for (p, s, m) in built {
             if let Some(l) = world.columns.get(&p) {
-                self.walls.insert(Node { level: 0, x: p.x, z: p.z }, l.col.wall as i32);
+                self.walls.insert(Node::column(p), l.col.wall as i32);
             }
-            if let Some(l) = self.links.get_mut(&p) {
-                if l[s as usize] != m.links {
-                    l[s as usize] = m.links;
-                    self.drawn_version += 1;
-                }
+            if let Some(l) = self.links.get_mut(&p) && l[s as usize] != m.links {
+                l[s as usize] = m.links;
+                self.links_version += 1;
+                self.drawn_version += 1;
             }
-            self.events.push(SceneEvent::PutSection(Node { level: 0, x: p.x, z: p.z }, s as i32 + SY_MIN, m));
+            self.events.push(SceneEvent::PutSection(Node::column(p), s as i32 + SY_MIN, m));
         }
     }
 
     /// Pick meshes to draw: the wanted leaf where it is ready, otherwise the
     /// best stand-in that still covers the same ground.
     fn choose_drawn(&mut self) {
-        let mut out = Vec::with_capacity(self.wanted.len() + 64);
-        let roots = std::mem::take(&mut self.roots);
-        for &r in &roots {
+        let mut out = std::mem::take(&mut self.drawn);
+        out.clear();
+        for &r in &self.roots {
             self.cover(r, &mut out);
         }
-        self.roots = roots;
-        let keep: FxHashSet<Node> = out.iter().copied().collect();
-        let gone: Vec<Node> = self.ready.iter().filter(|n| !keep.contains(n) && !self.wanted.contains(n)).copied().collect();
-        for n in gone {
-            self.ready.remove(&n);
-            self.walls.remove(&n);
-            if n.level == 0 {
-                self.links.remove(&ColPos::new(n.x, n.z));
+        if !self.stand_ins.is_empty() {
+            let mut obsolete = std::mem::take(&mut self.stand_ins);
+            for n in &out {
+                if obsolete.remove(n) {
+                    self.stand_ins.insert(*n);
+                }
             }
-            self.events.push(SceneEvent::Drop(n));
+            for n in obsolete {
+                self.ready.remove(&n);
+                self.walls.remove(&n);
+                self.refresh_far.remove(&n);
+                if n.level == 0 {
+                    self.links.remove(&ColPos::new(n.x, n.z));
+                    self.links_version += 1;
+                }
+                self.events.push(SceneEvent::Drop(n));
+            }
         }
         self.drawn = out;
         self.drawn_version += 1;
@@ -604,9 +805,6 @@ impl Streamer {
 
     fn cover(&self, n: Node, out: &mut Vec<Node>) -> bool {
         if self.interior.contains(&n) {
-            if n.level == 0 || n.distance(self.focus.0, self.focus.1) > self.config.horizon {
-                return true;
-            }
             let mark = out.len();
             let mut all = true;
             for c in n.children() {
@@ -619,6 +817,11 @@ impl Streamer {
             }
             return all;
         }
+        // Outside the planned horizon. Use the same footprint until the
+        // next plan, even if the viewer moved within the current half-column.
+        if !self.wanted.contains(&n) {
+            return true;
+        }
         if self.ready.contains(&n) {
             out.push(n);
             return true;
@@ -628,6 +831,9 @@ impl Streamer {
     }
 
     fn leftovers(&self, n: Node, out: &mut Vec<Node>) -> bool {
+        if !self.finer.contains(&n) {
+            return false;
+        }
         let mut all = true;
         for c in n.children() {
             if self.ready.contains(&c) {
@@ -642,9 +848,16 @@ impl Streamer {
 
 impl Drop for Streamer {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        self.shared.queue.lock().unwrap().clear();
+        let abandoned = {
+            let mut queue = self.shared.queue.lock().unwrap();
+            self.shared.stop.store(true, Ordering::Relaxed);
+            (std::mem::take(&mut queue.pending), queue.take_done())
+        };
         self.shared.wake.notify_all();
+        // Release old world data outside the lock while active jobs stop.
+        drop(abandoned);
+        self.events.clear();
+        self.unloaded.clear();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -667,7 +880,8 @@ fn build_section(p: &Patch, pos: ColPos, s: usize) -> SectionMesh {
     })
 }
 
-fn worker(s: &Shared) {
+fn worker(s: &Shared, id: usize) {
+    let cancelled = || s.stop.load(Ordering::Relaxed) || s.cancelled[id].load(Ordering::Relaxed);
     loop {
         let job = {
             let mut q = s.queue.lock().unwrap();
@@ -675,112 +889,88 @@ fn worker(s: &Shared) {
                 if s.stop.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Some(e) = q.pop() {
+                if !q.full() && let Some(e) = q.pending.pop() {
+                    q.running[id] = Some(e.job.request());
+                    s.cancelled[id].store(false, Ordering::Relaxed);
                     break e.job;
                 }
                 q = s.wake.wait(q).unwrap();
             }
         };
         let t = Instant::now();
-        let c = &s.counters;
-        let done = match job {
-            Job::Generate(p) => {
-                let mut col = generate(&s.generator, p);
-                let edited = (s.edits)(&mut col);
-                c.generate.fetch_add(1, Ordering::Relaxed);
-                Done::Generate(col, edited)
-            }
-            Job::Light(p, cols, rev) => {
-                let l = light_column(&std::array::from_fn(|i| &*cols[i]));
-                c.light.fetch_add(1, Ordering::Relaxed);
-                Done::Light(p, l, rev)
-            }
-            Job::Mesh(p, data, rev) => {
-                let (cols, lights) = &*data;
-                let patch = Patch { blocks: std::array::from_fn(|i| &cols[i].blocks), light: std::array::from_fn(|i| &*lights[i]) };
-                let mut links = [Links::default(); SY];
-                let mut out = Vec::new();
-                for sec in 0..SY {
-                    let m = build_section(&patch, p, sec);
-                    links[sec] = m.links;
-                    if !m.quads.is_empty() {
-                        out.push((sec as u8, m));
-                    }
-                }
-                c.mesh.fetch_add(1, Ordering::Relaxed);
-                Done::Mesh(p, out, links, rev)
-            }
-            Job::Far(n) => {
-                let f = generate_far(&s.generator, n.level as u32, n.x, n.z, Some(&s.overlay));
-                let m = mesh_far(&f);
-                c.far.fetch_add(1, Ordering::Relaxed);
-                Done::Far(n, m, f.wall)
-            }
-        };
-        c.busy_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        s.done.lock().unwrap().push(done);
+        let done = execute(s, job, cancelled);
+        s.counters.busy_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let Some(done) = done else { continue };
+        let mut q = s.queue.lock().unwrap();
+        if q.running[id].take().is_some() && !s.stop.load(Ordering::Relaxed) {
+            q.quads += match &done {
+                Done::Mesh(_, sections, ..) => sections.iter().map(|(_, m)| m.quads.len()).sum::<usize>(),
+                Done::Far(_, sections, ..) => sections.iter().map(|(_, m)| m.quads.len()).sum(),
+                _ => 0,
+            };
+            q.done.push(done);
+        }
     }
+}
+
+fn execute(s: &Shared, job: Job, cancelled: impl Fn() -> bool) -> Option<Done> {
+    if cancelled() {
+        return None;
+    }
+    let c = &s.counters;
+    Some(match job {
+        Job::Generate(p) => {
+            let mut col = generate(&s.generator, p);
+            if cancelled() {
+                return None;
+            }
+            // Keep just the visible height and material (3 KiB), including
+            // generated structures, before the loader replaces any sections.
+            let natural = (s.generator.dimension != Dimension::Surface).then(|| Skyline::natural(&col));
+            let edited = match (s.edits)(&mut col) {
+                Ok(mask) => mask,
+                Err(e) => return Some(Done::ReadFailed(p, e.to_string())),
+            };
+            // A saved town can contain hundreds of edited columns. Sample
+            // their outlines here instead of on the first frame that moves.
+            let line = if edited != 0 && !cancelled() { Skyline::changes(&s.generator, &col, natural.as_deref()).map(Arc::new) } else { None };
+            c.generate.fetch_add(1, Ordering::Relaxed);
+            Done::Generate(col, edited, line, natural)
+        }
+        Job::Light(p, cols, rev) => {
+            let l = light_column(&std::array::from_fn(|i| &*cols[i]));
+            c.light.fetch_add(1, Ordering::Relaxed);
+            Done::Light(p, l, rev)
+        }
+        Job::Mesh(p, data, rev) => {
+            let (cols, lights) = &*data;
+            let patch = Patch { blocks: std::array::from_fn(|i| &cols[i].blocks), light: std::array::from_fn(|i| &*lights[i]) };
+            let mut links = [Links::default(); SY];
+            let mut out = Vec::new();
+            for (sec, link) in links.iter_mut().enumerate() {
+                if cancelled() {
+                    return None;
+                }
+                let m = build_section(&patch, p, sec);
+                *link = m.links;
+                if !m.quads.is_empty() {
+                    out.push((sec as u8, m));
+                }
+            }
+            c.mesh.fetch_add(1, Ordering::Relaxed);
+            Done::Mesh(p, out, links, rev)
+        }
+        Job::Far(n) => {
+            let f = generate_far(&s.generator, n.level as u32, n.x, n.z, Some(&s.overlay));
+            if cancelled() {
+                return None;
+            }
+            let m = mesh_far(&f);
+            c.far.fetch_add(1, Ordering::Relaxed);
+            Done::Far(n, m, f.wall)
+        }
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn run(s: &mut Streamer, w: &mut World, x: f64, z: f64) {
-        for _ in 0..20_000 {
-            s.update(w, x, z);
-            if s.settled() && !s.dirty_tree {
-                s.update(w, x, z);
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(500));
-        }
-        panic!("streaming never settled: {:.2}", s.progress());
-    }
-
-    /// Every drawn node covers its own ground exactly once.
-    fn check_cover(s: &Streamer) {
-        let mut seen = FxHashSet::default();
-        for n in &s.drawn {
-            assert!(s.ready.contains(n));
-            assert!(seen.insert(*n));
-            let mut p = *n;
-            while p.level < MAX_LEVEL as u8 {
-                p = Node { level: p.level + 1, x: p.x >> 1, z: p.z >> 1 };
-                assert!(!seen.contains(&p), "{n:?} overlaps {p:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn walking_keeps_ground_covered_and_memory_bounded() {
-        let mut w = World::new(8);
-        let cfg = StreamConfig { detail: 2.0, horizon: 700.0, workers: 4 };
-        let mut s = Streamer::new(cfg, w.generator.clone(), Arc::new(|_| 0));
-        run(&mut s, &mut w, 0.0, 0.0);
-        check_cover(&s);
-        let first = w.columns.len();
-        for i in 1..30 {
-            // Do not wait: the tree must stay valid while work is pending.
-            s.update(&mut w, i as f64 * 33.0, i as f64 * 7.0);
-            check_cover(&s);
-        }
-        run(&mut s, &mut w, 1000.0, 200.0);
-        check_cover(&s);
-        assert!(s.drawn.iter().all(|n| s.wanted.contains(n)));
-        assert!(w.columns.len() < first * 5, "{} columns after walking, {first} at first", w.columns.len());
-    }
-
-    #[test]
-    fn edits_remesh_immediately() {
-        let mut w = World::new(9);
-        let mut s = Streamer::new(StreamConfig { detail: 2.0, horizon: 200.0, workers: 3 }, w.generator.clone(), Arc::new(|_| 0));
-        run(&mut s, &mut w, 16.0, 16.0);
-        s.events.clear();
-        let y = w.sky_at(16, 16);
-        w.set(16, y, 16, crate::block::id::MARBLE).unwrap();
-        s.update(&mut w, 16.0, 16.0);
-        assert!(s.events.iter().any(|e| matches!(e, SceneEvent::PutSection(..))));
-        assert!(w.dirty.is_empty());
-    }
-}
+mod tests;

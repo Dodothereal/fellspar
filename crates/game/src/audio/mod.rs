@@ -1,17 +1,25 @@
 //! Audio output: a voice mixer, ambience and music on one stream.
 
+mod ambience;
 pub mod music;
 pub mod synth;
 
+use ambience::Ambience;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample};
+use fellspar_core::worldgen::Dimension;
 use music::{Composer, Mood, Room};
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock};
 pub use synth::Cue;
 
-type Bank = FxHashMap<Cue, Vec<Arc<[f32]>>>;
+type Bank = FxHashMap<Cue, OnceLock<Vec<Arc<[f32]>>>>;
+const VOICES: usize = 56;
+const TAILS: usize = 8;
+const PENDING: usize = 64;
+const BLOCK: usize = 128;
 
 struct Voice {
     data: Arc<[f32]>,
@@ -19,6 +27,42 @@ struct Voice {
     rate: f32,
     left: f32,
     right: f32,
+    /// Frames remaining when giving way to a new sound.
+    fade: Option<u32>,
+}
+
+impl Voice {
+    fn mix(&mut self, out: &mut [[f32; 2]], fade_frames: u32) -> bool {
+        // Footsteps, digging, placing, etc. generally play at native rate.
+        if self.rate == 1.0 && self.fade.is_none() {
+            let from = self.at as usize;
+            let source = &self.data[from..];
+            for (frame, &s) in out.iter_mut().zip(source) {
+                frame[0] += s * self.left;
+                frame[1] += s * self.right;
+            }
+            self.at += out.len() as f32;
+            return source.len() > out.len();
+        }
+        for frame in out {
+            let i = self.at as usize;
+            if i + 1 >= self.data.len() {
+                return false;
+            }
+            let mut s = self.data[i] + (self.data[i + 1] - self.data[i]) * (self.at - i as f32);
+            if let Some(left) = &mut self.fade {
+                if *left == 0 {
+                    return false;
+                }
+                s *= *left as f32 / fade_frames as f32;
+                *left -= 1;
+            }
+            frame[0] += s * self.left;
+            frame[1] += s * self.right;
+            self.at += self.rate;
+        }
+        true
+    }
 }
 
 /// Continuous levels, set by the game and read by the audio thread.
@@ -35,11 +79,13 @@ pub struct Dials {
     /// Insects on warm nights.
     crickets: AtomicU32,
     mood: AtomicU32,
+    dimension: AtomicU32,
     /// Everything pauses with the game.
     hush: AtomicU32,
 }
 
 fn set(a: &AtomicU32, v: f32) {
+    let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     a.store(v.to_bits(), Ordering::Relaxed);
 }
 fn get(a: &AtomicU32) -> f32 {
@@ -57,67 +103,114 @@ pub struct Air {
 }
 
 pub struct Audio {
-    _stream: cpal::Stream,
-    send: Sender<Voice>,
-    bank: Arc<OnceLock<Bank>>,
+    _stream: Option<cpal::Stream>,
+    send: SyncSender<Voice>,
+    bank: Arc<Bank>,
     dials: Arc<Dials>,
     roll: u32,
+    previous: Option<(Cue, usize)>,
+    foot: f32,
+    rate: f32,
 }
 
 impl Audio {
-    /// Open the default output. Returns `None` when there is none; the game
-    /// simply plays silently.
+    /// Open the default output. Returns None when there is none.
     pub fn open() -> Option<Audio> {
         let device = cpal::default_host().default_output_device()?;
-        let config = device.default_output_config().ok()?.config();
+        let supported = device.default_output_config().ok()?;
+        let config = supported.config();
         let sr = config.sample_rate as f32;
-        let channels = config.channels as usize;
+        if sr < 8_000.0 || config.channels == 0 {
+            return None;
+        }
         let dials = Arc::new(Dials::default());
         set(&dials.volume, 0.8);
         set(&dials.music, 0.6);
-        let bank: Arc<OnceLock<Bank>> = Arc::default();
-        {
-            // A few hundred short takes; ready long before the first footstep.
-            let bank = bank.clone();
-            std::thread::spawn(move || {
-                let _ = bank.set(build(sr));
-            });
-        }
-        let (send, recv) = channel();
-        let mut mixer = Mixer::new(sr, recv, dials.clone());
-        let stream = device
-            .build_output_stream::<f32, _, _>(
-                config,
-                move |out, _| mixer.fill(out, channels),
-                |e| {
-                    // A late buffer while land loads is a tick of silence, not news.
-                    if !matches!(e.kind(), cpal::ErrorKind::Xrun) {
-                        eprintln!("audio: {e}");
-                    }
-                },
-                None,
-            )
-            .ok()?;
+        let (send, recv) = sync_channel(PENDING);
+        let mixer = Mixer::new(sr, recv, dials.clone());
+        let stream = match supported.sample_format() {
+            SampleFormat::F32 => output::<f32>,
+            SampleFormat::F64 => output::<f64>,
+            SampleFormat::I8 => output::<i8>,
+            SampleFormat::I16 => output::<i16>,
+            SampleFormat::I24 => output::<cpal::I24>,
+            SampleFormat::I32 => output::<i32>,
+            SampleFormat::I64 => output::<i64>,
+            SampleFormat::U8 => output::<u8>,
+            SampleFormat::U16 => output::<u16>,
+            SampleFormat::U24 => output::<cpal::U24>,
+            SampleFormat::U32 => output::<u32>,
+            SampleFormat::U64 => output::<u64>,
+            _ => return None,
+        };
+        let stream = stream(&device, config, mixer).ok()?;
         stream.play().ok()?;
-        Some(Audio { _stream: stream, send, bank, dials, roll: 0x5EED })
+
+        // Bound memory even on studio-rate outputs. Publish one cue at a time
+        // without competing for the terrain worker pool during world load.
+        let bank_sr = sr.min(48_000.0);
+        let mut cues = synth::every_cue();
+        cues.sort_by_key(|c| match c {
+            Cue::Tap => 0,
+            Cue::Pick | Cue::Warp | Cue::Step(_) => 1,
+            _ => 2,
+        });
+        let bank: Arc<Bank> = Arc::new(cues.iter().map(|&c| (c, OnceLock::new())).collect());
+        let loading = bank.clone();
+        std::thread::Builder::new()
+            .name("sound bank".into())
+            .spawn(move || {
+                for c in cues {
+                    let takes = (0..synth::takes(c)).map(|k| Arc::from(synth::render(c, k, bank_sr))).collect();
+                    let _ = loading[&c].set(takes);
+                }
+            })
+            .ok()?;
+        Some(Audio { _stream: Some(stream), send, bank, dials, roll: 0x5EED, previous: None, foot: 1.0, rate: bank_sr / sr })
     }
 
-    /// Play a sound. `pan` runs -1..1, `pitch` multiplies speed.
+    /// Play a sound. Pan runs -1..1 and pitch multiplies speed.
     pub fn play(&mut self, c: Cue, gain: f32, pan: f32, pitch: f32) {
-        if gain < 0.004 {
+        if gain < 0.004 || !gain.is_finite() || !pan.is_finite() || !pitch.is_finite() {
             return;
         }
-        let Some(takes) = self.bank.get().and_then(|b| b.get(&c)) else { return };
+        let Some(takes) = self.bank.get(&c).and_then(OnceLock::get) else { return };
         self.roll = self.roll.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let data = takes[(self.roll >> 16) as usize % takes.len()].clone();
+        let mut index = (self.roll >> 16) as usize % takes.len();
+        if self.previous == Some((c, index)) {
+            index = (index + 1) % takes.len();
+        }
+        self.previous = Some((c, index));
+        let pan = if matches!(c, Cue::Step(_)) {
+            self.foot = -self.foot;
+            pan + self.foot * 0.09
+        } else {
+            pan
+        };
         let pan = pan.clamp(-1.0, 1.0) * 0.8;
-        let _ = self.send.send(Voice { data, at: 0.0, rate: pitch.clamp(0.25, 4.0), left: gain * (0.5 - pan * 0.5).sqrt(), right: gain * (0.5 + pan * 0.5).sqrt() });
+        let gain = gain.min(2.0);
+        let _ = self.send.try_send(Voice {
+            data: takes[index].clone(),
+            at: 0.0,
+            rate: self.rate * pitch.clamp(0.25, 4.0),
+            left: gain * (0.5 - pan * 0.5).sqrt(),
+            right: gain * (0.5 + pan * 0.5).sqrt(),
+            fade: None,
+        });
     }
 
     pub fn levels(&self, volume: f32, music: f32, hush: bool) {
         set(&self.dials.volume, volume);
         set(&self.dials.music, music);
         set(&self.dials.hush, hush as u8 as f32);
+    }
+
+    /// Safe to call every frame. Repeated values leave the fade and score alone.
+    pub fn dimension(&self, dimension: Dimension) {
+        let dial = &self.dials.dimension;
+        if dial.load(Ordering::Relaxed) != dimension as u32 {
+            dial.store(dimension as u32, Ordering::Relaxed);
+        }
     }
 
     pub fn air(&self, a: Air, mood: Mood) {
@@ -131,9 +224,18 @@ impl Audio {
     }
 }
 
-fn build(sr: f32) -> Bank {
-    use rayon::prelude::*;
-    synth::every_cue().into_par_iter().map(|c| (c, (0..synth::takes(c)).map(|k| Arc::from(synth::render(c, k, sr))).collect())).collect::<Vec<_>>().into_iter().collect()
+fn output<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::StreamConfig, mut mixer: Mixer) -> Result<cpal::Stream, cpal::Error> {
+    let channels = config.channels as usize;
+    device.build_output_stream::<T, _, _>(
+        config,
+        move |out, _| mixer.fill(out, channels),
+        |e| {
+            if !matches!(e.kind(), cpal::ErrorKind::Xrun) {
+                eprintln!("audio: {e}");
+            }
+        },
+        None,
+    )
 }
 
 pub struct Mixer {
@@ -143,18 +245,12 @@ pub struct Mixer {
     voices: Vec<Voice>,
     composer: Composer,
     room: Room,
-    noise: u32,
-    /// Smoothed copies of the dials.
-    wind: f32,
-    rain: f32,
-    cave: f32,
-    under: f32,
-    crickets: f32,
+    ambience: Ambience,
+    volume: f32,
+    music: f32,
     duck: f32,
+    water: f32,
     lp: [f32; 2],
-    w: [f32; 3],
-    r: [f32; 2],
-    time: f32,
 }
 
 impl Mixer {
@@ -164,106 +260,106 @@ impl Mixer {
             sr,
             recv,
             dials,
-            voices: Vec::with_capacity(64),
+            voices: Vec::with_capacity(VOICES + TAILS),
             composer: Composer::new(sr, seed),
             room: Room::new(sr),
-            noise: 0x1234_5678,
-            wind: 0.0,
-            rain: 0.0,
-            cave: 0.0,
-            under: 0.0,
-            crickets: 0.0,
+            ambience: Ambience::new(sr),
+            volume: 0.0,
+            music: 0.0,
             duck: 1.0,
+            water: 0.94_f32.powf(44_100.0 / sr),
             lp: [0.0; 2],
-            w: [0.0; 3],
-            r: [0.0; 2],
-            time: 0.0,
         }
     }
 
-    fn fill(&mut self, out: &mut [f32], channels: usize) {
-        while let Ok(v) = self.recv.try_recv() {
-            // Plenty for any scene; the oldest give way first.
-            if self.voices.len() >= 56 {
-                self.voices.remove(0);
+    fn enqueue(&mut self, voice: Voice) {
+        // A pile of identical simultaneous pickups should sound like one.
+        if let Some(same) = self.voices.iter_mut().find(|v| v.at == 0.0 && v.fade.is_none() && v.rate == voice.rate && Arc::ptr_eq(&v.data, &voice.data)) {
+            same.left = same.left.max(voice.left);
+            same.right = same.right.max(voice.right);
+            return;
+        }
+        if self.voices.len() >= VOICES {
+            if self.voices.len() == VOICES + TAILS {
+                return;
             }
-            self.voices.push(v);
+            // Prefer a quiet or nearly finished sound. Leave it a few ms to
+            // fade, even when a cascade of falling blocks fills the queue.
+            let weight = |v: &Voice| v.left.max(v.right) * (1.0 - v.at / v.data.len() as f32);
+            let Some(old) = self.voices.iter_mut().filter(|v| v.fade.is_none()).min_by(|a, b| weight(a).total_cmp(&weight(b))) else { return };
+            if weight(old) > weight(&voice) {
+                return;
+            }
+            old.fade = Some((self.sr * 0.004) as u32);
+        }
+        self.voices.push(voice);
+    }
+
+    fn fill<T: SizedSample + FromSample<f32>>(&mut self, out: &mut [T], channels: usize) {
+        for _ in 0..PENDING {
+            let Ok(v) = self.recv.try_recv() else { break };
+            self.enqueue(v);
         }
         let d = &self.dials;
-        let (volume, music) = (get(&d.volume), get(&d.music));
-        let (wind, rain, cave, under, crickets) = (get(&d.wind), get(&d.rain), get(&d.cave), get(&d.under), get(&d.crickets));
-        let hush = get(&d.hush);
-        self.composer.set_mood([Mood::Day, Mood::Night, Mood::Deep, Mood::Danger][d.mood.load(Ordering::Relaxed) as usize & 3]);
-        let ease = 1.0 / (self.sr * 0.7);
-        for frame in out.chunks_mut(channels.max(1)) {
-            self.wind += (wind - self.wind) * ease;
-            self.rain += (rain - self.rain) * ease;
-            self.cave += (cave - self.cave) * ease;
-            self.under += (under - self.under) * ease * 6.0;
-            self.crickets += (crickets - self.crickets) * ease;
-            self.duck += (1.0 - hush - self.duck) * ease * 6.0;
-            self.time += 1.0 / self.sr;
-
-            let (mut l, mut r) = (0.0f32, 0.0f32);
-            for v in &mut self.voices {
-                let i = v.at as usize;
-                if i + 1 < v.data.len() {
-                    let f = v.at - i as f32;
-                    let s = v.data[i] + (v.data[i + 1] - v.data[i]) * f;
-                    l += s * v.left;
-                    r += s * v.right;
+        let mood = [Mood::Day, Mood::Night, Mood::Deep, Mood::Danger][d.mood.load(Ordering::Relaxed) as usize & 3];
+        let dimension = match d.dimension.load(Ordering::Relaxed) {
+            v if v == Dimension::Cinder as u32 => Dimension::Cinder,
+            v if v == Dimension::Aether as u32 => Dimension::Aether,
+            _ => Dimension::Surface,
+        };
+        self.composer.set_mood(mood);
+        self.composer.set_dimension(dimension);
+        let air = Air { wind: get(&d.wind), rain: get(&d.rain), cave: get(&d.cave), under: get(&d.under), crickets: get(&d.crickets) };
+        let levels = [get(&d.volume), get(&d.music), 1.0 - get(&d.hush)];
+        let channels = channels.max(1);
+        for block in out.chunks_mut(BLOCK * channels) {
+            let mut buffer = [[0.0; 2]; BLOCK];
+            let frames = &mut buffer[..block.len().div_ceil(channels)];
+            self.mix(frames, &air, dimension, levels);
+            for (frame, &[l, r]) in block.chunks_mut(channels).zip(frames.iter()) {
+                match frame {
+                    [a] => *a = T::from_sample((l + r) * 0.5),
+                    [a, b, rest @ ..] => {
+                        *a = T::from_sample(l);
+                        *b = T::from_sample(r);
+                        rest.fill(T::EQUILIBRIUM);
+                    }
+                    [] => {}
                 }
-                v.at += v.rate;
-            }
-
-            // Ambience: slow gusts, rain hiss, insects.
-            self.noise = self.noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let n = (self.noise >> 8) as f32 / 8_388_608.0 - 1.0;
-            let gust = 0.55 + 0.30 * (self.time * 0.31).sin() + 0.15 * (self.time * 0.83 + 1.0).sin();
-            let cut = 0.012 + 0.030 * gust * self.wind;
-            self.w[0] += (n - self.w[0]) * cut;
-            self.w[1] += (self.w[0] - self.w[1]) * cut;
-            let breeze = self.w[1] * self.wind * gust * 1.5;
-            self.r[0] += (n - self.r[0]) * 0.55;
-            self.r[1] += (self.r[0] - self.r[1]) * 0.08;
-            let drops = (self.r[0] - self.r[1]) * self.rain * 0.10 + self.r[1] * self.rain * 0.22;
-            let chirp = {
-                let a = (self.time * 2.1).sin().max(0.0) * ((self.time * 34.0).sin() * 0.5 + 0.5);
-                (self.time * 26_300.0).sin() * a * self.crickets * 0.010
-            };
-            let drone = ((self.time * 41.2 * 6.283).sin() + 0.6 * (self.time * 61.9 * 6.283).sin()) * self.cave * 0.018 * (0.7 + 0.3 * (self.time * 0.17).sin());
-            l += breeze + drops + chirp + drone;
-            r += breeze * 0.86 + drops * 0.94 + chirp * 0.6 + drone;
-
-            let (ml, mr) = self.composer.next();
-            let send = 0.10 + self.cave * 0.40;
-            let (wl, wr) = self.room.run(l * send + ml * music * 0.9, r * send + mr * music * 0.9, 0.80 + 0.08 * self.cave);
-            l = l * self.duck + ml * music + wl * 0.6;
-            r = r * self.duck + mr * music + wr * 0.6;
-
-            // Water muffles everything above a murmur.
-            let k = 1.0 - self.under * 0.94;
-            self.lp[0] += (l - self.lp[0]) * k;
-            self.lp[1] += (r - self.lp[1]) * k;
-            // Gentle limiter instead of hard clipping.
-            let shape = |x: f32| {
-                let x = x * volume;
-                x / (1.0 + x.abs().powi(3)).cbrt()
-            };
-            let (l, r) = (shape(self.lp[0]), shape(self.lp[1]));
-            match frame {
-                [a] => *a = (l + r) * 0.5,
-                [a, b, rest @ ..] => {
-                    *a = l;
-                    *b = r;
-                    rest.fill(0.0);
-                }
-                [] => {}
             }
         }
-        self.voices.retain(|v| (v.at as usize) + 1 < v.data.len());
-        if self.time > 3600.0 {
-            self.time -= 3600.0;
+    }
+
+    fn mix(&mut self, frames: &mut [[f32; 2]], air: &Air, dimension: Dimension, levels: [f32; 3]) {
+        let fade_frames = (self.sr * 0.004) as u32;
+        self.voices.retain_mut(|v| v.mix(frames, fade_frames));
+        let dt = 1.0 / self.sr;
+        let [volume, music, duck] = levels;
+        for frame in frames {
+            // Fixed-time ramps reach digital silence, even at high sample rates.
+            self.volume += (volume - self.volume).clamp(-dt * 80.0, dt * 80.0);
+            self.music += (music - self.music).clamp(-dt * 16.0, dt * 16.0);
+            self.duck += (duck - self.duck).clamp(-dt * 8.0, dt * 8.0);
+
+            let (a, b) = self.ambience.next(air, dimension);
+            let (l, r) = (frame[0] + a, frame[1] + b);
+            let (ml, mr) = self.composer.next();
+            let cave = self.ambience.cave();
+            let send = 0.10 + cave * 0.40;
+            let (wl, wr) = self.room.run(l * send + ml * self.music * 0.9, r * send + mr * self.music * 0.9, 0.80 + 0.08 * cave);
+            let k = 1.0 - self.ambience.under() * self.water;
+            self.lp[0] += (l + ml * self.music + wl * 0.6 - self.lp[0]) * k;
+            self.lp[1] += (r + mr * self.music + wr * 0.6 - self.lp[1]) * k;
+
+            // Stereo-linked soft knee. Preserve the image and leave a little
+            // headroom even if many loud strikes align on a single sample.
+            let mut gain = self.volume * self.duck;
+            let peak = self.lp[0].abs().max(self.lp[1].abs()) * gain;
+            if peak > 0.72 {
+                let over = peak - 0.72;
+                gain *= (0.72 + 0.25 * over / (0.25 + over)) / peak;
+            }
+            *frame = [self.lp[0] * gain, self.lp[1] * gain];
         }
     }
 }
@@ -312,3 +408,6 @@ fn wav(path: &std::path::Path, data: &[f32], channels: u16) -> std::io::Result<(
     }
     std::fs::write(path, b)
 }
+
+#[cfg(test)]
+mod tests;

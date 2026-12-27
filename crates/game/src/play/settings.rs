@@ -17,6 +17,8 @@ pub struct Settings {
     pub smoothing: bool,
     pub bloom: bool,
     pub vsync: bool,
+    pub show_fps: bool,
+    pub brightness: f32,
     pub fov: f32,
     pub sensitivity: f32,
     pub invert: bool,
@@ -37,6 +39,8 @@ impl Default for Settings {
             smoothing: true,
             bloom: true,
             vsync: true,
+            show_fps: true,
+            brightness: 1.0,
             fov: 74.0,
             sensitivity: 1.0,
             invert: false,
@@ -76,6 +80,7 @@ impl Settings {
         self.shadows = self.shadows.min(3);
         self.scale = self.scale.clamp(0.4, 1.5);
         self.fov = self.fov.clamp(50.0, 110.0);
+        self.brightness = self.brightness.clamp(0.5, 2.0);
         self.sensitivity = self.sensitivity.clamp(0.1, 4.0);
         self.volume = self.volume.clamp(0.0, 1.0);
         self.music = self.music.clamp(0.0, 1.0);
@@ -83,11 +88,9 @@ impl Settings {
         self
     }
 
-    pub fn save(&self, root: &std::path::Path) {
-        let _ = std::fs::create_dir_all(root);
-        if let Ok(b) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(root.join("settings.json"), b);
-        }
+    pub fn save(&self, root: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(root)?;
+        fellspar_core::save::write_safely(&root.join("settings.json"), &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn quality(&self) -> Quality {

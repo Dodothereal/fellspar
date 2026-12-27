@@ -69,7 +69,8 @@ pub struct SectionMesh {
     pub start: [u32; GROUPS + 1],
     /// Some face sees the sky, so the section can cast a sun shadow.
     pub sunlit: bool,
-    /// Which pairs of section faces are joined by open space.
+    /// Conservative connections through open space. Distant sections
+    /// bypass cave culling and leave all links open.
     pub links: Links,
 }
 
@@ -109,8 +110,8 @@ pub struct Volume {
     pub origin: [i32; 3],
     /// Distant sections draw leaves solid and skip small details.
     pub far: bool,
-    /// Skip corner shading so faces merge further. For land too distant for
-    /// single corners to show.
+    /// Keep skylight flat for large merges. Distant land still gets contact
+    /// shading on the final rectangles.
     pub plain: bool,
 }
 
@@ -199,6 +200,11 @@ struct Key {
 }
 
 impl Key {
+    #[inline(always)]
+    fn flat(tex: u32, ao: u32, light: u16) -> Self {
+        Self { mat: tex | ao << 16, light: light as u64 * 0x0001_0001_0001_0001 }
+    }
+
     /// Whether the shading is constant along u, so faces may merge that way.
     #[inline(always)]
     fn flat_u(&self) -> bool {
@@ -239,7 +245,7 @@ struct Work {
     opaque: Vec<u64>,
     leaf: Vec<u64>,
     other: Vec<u64>,
-    slices: Vec<[u32; 32]>,
+    slices: Vec<[[u32; CS]; CS]>,
 }
 
 thread_local! {
@@ -249,54 +255,71 @@ thread_local! {
         opaque: vec![0; P2],
         leaf: vec![0; P2],
         other: vec![0; P2],
-        slices: vec![[0; 32]; 32],
+        slices: vec![[[0; CS]; CS]; 6],
     });
 }
 
 /// Bits 1..=32 of a padded row: the section itself.
 const CENTRE: u64 = ((1 << 33) - 1) & !1;
+const PADDED_ROW: u64 = (1 << P) - 1;
 
 /// Build the mesh for a gathered volume.
 pub fn mesh(v: &Volume) -> SectionMesh {
-    WORK.with(|w| mesh_in(v, &mut w.borrow_mut()))
+    WORK.with(|w| {
+        let w = &mut *w.borrow_mut();
+        let (leaves, other) = classify(v, w);
+        mesh_in(v, w, leaves, other)
+    })
 }
 
-fn mesh_in(v: &Volume, w: &mut Work) -> SectionMesh {
-    let r = reg();
-    let flags = &r.flags;
-    for g in &mut w.out {
-        g.clear();
-    }
+fn classify(v: &Volume, w: &mut Work) -> (bool, bool) {
+    // Three 17-bit lanes hold the masks for half a padded row. One lookup
+    // and shift per voxel builds all three masks together.
+    const HALF: usize = P / 2;
+    const MASK: u64 = (1 << HALF) - 1;
+    static CLASS: std::sync::LazyLock<[u64; MAX_BLOCKS]> = std::sync::LazyLock::new(|| {
+        reg().flags.map(|f| {
+            if f & F_OPAQUE != 0 {
+                1
+            } else if f & F_LEAVES != 0 {
+                1 << HALF
+            } else if f & F_AIR == 0 {
+                1 << (2 * HALF)
+            } else {
+                0
+            }
+        })
+    });
+    let class = &*CLASS;
     let blocks: &[u16; P3] = v.blocks[..].try_into().unwrap();
-    let solid_mask = if v.far { F_OPAQUE | F_LEAVES } else { F_OPAQUE };
     let mut any_leaf = false;
     let mut any_other = false;
-    for (i, row) in blocks.chunks_exact(P).enumerate() {
+    for (i, row) in blocks.as_chunks::<P>().0.iter().enumerate() {
         let first = row[0];
         let mut diff = 0;
         for &b in row {
             diff |= b ^ first;
         }
-        let (mut o, mut l, mut x) = (0u64, 0u64, 0u64);
-        if diff == 0 {
-            let f = flags[id_of(first) as usize];
-            if f & solid_mask != 0 {
-                o = !0;
-            } else if f & F_LEAVES != 0 {
-                l = !0;
-            } else if f & F_AIR == 0 {
-                x = !0;
-            }
+        let (mut o, mut l, x) = if diff == 0 {
+            let code = class[id_of(first) as usize];
+            // Only a row of identical states can set bits above the padding.
+            let fill = |shift| if code >> shift & 1 != 0 { u64::MAX } else { 0 };
+            (fill(0), fill(HALF), fill(HALF * 2))
         } else {
-            for (k, &b) in row.iter().enumerate() {
-                let f = flags[id_of(b) as usize];
-                o |= ((f & solid_mask != 0) as u64) << k;
-                l |= ((f & F_LEAVES != 0) as u64) << k;
-                x |= ((f & (F_AIR | F_OPAQUE | F_LEAVES) == 0) as u64) << k;
-            }
-            if v.far {
-                l = 0;
-            }
+            let pack = |half: &[u16]| {
+                let mut bits = 0;
+                for (k, &b) in half.iter().enumerate() {
+                    bits |= class[id_of(b) as usize] << k;
+                }
+                bits
+            };
+            let (lo, hi) = (pack(&row[..HALF]), pack(&row[HALF..]));
+            let unpack = |shift| (lo >> shift & MASK) | (hi >> shift & MASK) << HALF;
+            (unpack(0), unpack(HALF), unpack(HALF * 2))
+        };
+        if v.far {
+            o |= l;
+            l = 0;
         }
         w.opaque[i] = o;
         w.leaf[i] = l;
@@ -305,20 +328,24 @@ fn mesh_in(v: &Volume, w: &mut Work) -> SectionMesh {
         any_other |= x & CENTRE != 0;
     }
 
-    for face in 0..6 {
-        faces(v, w, face, false);
-        if any_leaf {
-            faces(v, w, face, true);
-        }
+    (any_leaf, any_other)
+}
+
+fn mesh_in(v: &Volume, w: &mut Work, any_leaf: bool, any_other: bool) -> SectionMesh {
+    for g in &mut w.out {
+        g.clear();
     }
+    faces(v, w, false);
     if any_leaf {
+        faces(v, w, true);
         puffs(v, w);
     }
     if any_other {
         others(v, w);
     }
 
-    let links = links(&w.opaque);
+    // The streamer builds its cave visibility graph from full detail only.
+    let links = if v.far { Links::ALL } else { links(&w.opaque) };
     let total: usize = w.out.iter().map(|g| g.len()).sum();
     let mut quads = Vec::with_capacity(total);
     let mut start = [0u32; GROUPS + 1];
@@ -334,70 +361,57 @@ fn mesh_in(v: &Volume, w: &mut Work) -> SectionMesh {
     SectionMesh { quads, start, sunlit, links }
 }
 
-/// Cull one direction, then merge each slice.
-fn faces(v: &Volume, w: &mut Work, face: usize, leaves: bool) {
+/// Cull all six directions in one pass over the occupied rows. Only the
+/// X faces need a transpose. The other four already run along X.
+fn faces(v: &Volume, w: &mut Work, leaves: bool) {
     let own = if leaves { &w.leaf } else { &w.opaque };
     let hidden = |i: usize| w.opaque[i] | if leaves { w.leaf[i] } else { 0 };
     let slices = &mut w.slices;
-    let mut used = 0u32;
-    for s in slices.iter_mut() {
-        *s = [0; 32];
-    }
+    let mut used = [0u32; 6];
     for y in 0..CS {
         for z in 0..CS {
             let i = (y + 1) * P + z + 1;
-            let o = own[i];
-            if o & CENTRE == 0 {
+            let o = own[i] & CENTRE;
+            if o == 0 {
                 continue;
             }
-            let vis = match face {
-                0 => o & !(hidden(i) >> 1),
-                1 => o & !(hidden(i) << 1),
-                2 => o & !hidden(i + P),
-                3 => o & !hidden(i - P),
-                4 => o & !hidden(i + 1),
-                _ => o & !hidden(i - 1),
-            };
-            let bits = (vis >> 1) as u32;
-            if bits == 0 {
-                continue;
+            let row = hidden(i);
+            for (face, mask) in [(0, row >> 1), (1, row << 1)] {
+                let mut bits = ((o & !mask) >> 1) as u32;
+                used[face] |= bits;
+                while bits != 0 {
+                    let x = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    slices[face][x][y] |= 1 << z;
+                }
             }
-            match face {
-                0 | 1 => {
-                    let mut b = bits;
-                    used |= bits;
-                    while b != 0 {
-                        let x = b.trailing_zeros() as usize;
-                        b &= b - 1;
-                        slices[x][y] |= 1 << z;
-                    }
-                }
-                2 | 3 => {
-                    slices[y][z] = bits;
-                    used |= 1 << y;
-                }
-                _ => {
-                    slices[z][y] = bits;
-                    used |= 1 << z;
+            for (face, j, d, r) in [(2, i + P, y, z), (3, i - P, y, z), (4, i + 1, z, y), (5, i - 1, z, y)] {
+                let bits = ((o & !hidden(j)) >> 1) as u32;
+                if bits != 0 {
+                    slices[face][d][r] = bits;
+                    used[face] |= 1 << d;
                 }
             }
         }
     }
-    let group = if leaves { G_CUTOUT } else { face };
-    while used != 0 {
-        let d = used.trailing_zeros() as usize;
-        used &= used - 1;
-        let rows = slices[d];
+    let r = reg();
+    for (face, mut mask) in used.into_iter().enumerate() {
+        let group = if leaves { G_CUTOUT } else { face };
         let side = face != 2 && face != 3;
-        merge(v, &mut w.keys, &mut w.out[group], face, d, rows, 0, |b, front| {
-            // Where turf steps down one block at a time, let it flow over the
-            // edge instead of showing a stripe of soil on every step.
-            let turf = side && (id::SUN_SWARD..=id::SNOW_SWARD).contains(&b);
-            if turf && (v.far || (id::SUN_SWARD..=id::SNOW_SWARD).contains(&v.blocks[front - P2])) {
-                return reg().tex[b as usize][2] as u32;
-            }
-            reg().face_tex(b, face) as u32
-        });
+        while mask != 0 {
+            let d = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let rows = std::mem::take(&mut slices[face][d]);
+            merge(v, &mut w.keys, &mut w.out[group], face, d, rows, 0, |b, front| {
+                // Where turf steps down one block at a time, let it flow over the
+                // edge instead of showing a stripe of soil on every step.
+                let turf = side && (id::SUN_SWARD..=id::SNOW_SWARD).contains(&b);
+                if turf && (v.far || (id::SUN_SWARD..=id::SNOW_SWARD).contains(&v.blocks[front - P2])) {
+                    return r.tex[b as usize][2] as u32;
+                }
+                r.face_tex(b, face) as u32
+            });
+        }
     }
 }
 
@@ -415,6 +429,11 @@ fn merge(
     tex: impl Fn(u16, usize) -> u32,
 ) {
     let (du, dv, dn) = AXES[face];
+    let rim = v.far && match face {
+        0 | 4 => d == CS - 1,
+        1 | 5 => d == 0,
+        _ => false,
+    };
     // Index of the cell at (u, v) = (0, 0) in this slice.
     let base = match face {
         0 | 1 => pi(d + 1, 1, 1),
@@ -428,7 +447,16 @@ fn merge(
             b &= b - 1;
             let i = base + u * du + vv * dv;
             let front = (i as isize + dn) as usize;
-            keys[vv * CS + u] = shade(v, front, du, dv, tex(v.blocks[i], front));
+            let t = tex(v.blocks[i], front);
+            keys[vv * CS + u] = if rim {
+                // The lowered halo is not a reliable contact surface. Keep
+                // the sky sample in open air. A face looking into solid rock
+                // only shows if the other detail level omitted that rock.
+                let sky = if reg().flags(v.blocks[front]) & F_OCCLUDES != 0 { 15 } else { v.light[front] };
+                Key::flat(t, 0xFF, sky)
+            } else {
+                shade(v, front, du, dv, t)
+            };
         }
     }
     for vv in 0..CS {
@@ -461,6 +489,12 @@ fn merge(
                 _ => (u8_, v8, d8),
             };
             let l = k.light;
+            let ao = if v.far && v.plain && !rim {
+                let f = (base as isize + dn) as usize + u * du + vv * dv;
+                far_contact(v, f, du, dv, wd, ht)
+            } else {
+                k.mat >> 16
+            };
             out.push(Quad::new(
                 x,
                 y,
@@ -469,51 +503,90 @@ fn merge(
                 ht as i32 * 8,
                 face as u32,
                 k.mat & 0xFFFF,
-                k.mat >> 16,
+                ao,
                 [l as u16, (l >> 16) as u16, (l >> 32) as u16, (l >> 48) as u16],
             ));
         }
     }
 }
 
+// Two sides and a diagonal for each corner: (u-, v-), (u+, v-), (u-, v+), (u+, v+).
+const CORNERS: [(usize, usize, usize); 4] = [(3, 1, 0), (4, 1, 2), (3, 6, 5), (4, 6, 7)];
+
+/// Occlusion depends only on the eight neighbours in the plane of a face.
+const OCCLUSION: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut bits = 0;
+    while bits < table.len() {
+        let mut c = 0;
+        while c < CORNERS.len() {
+            let (a, b, d) = CORNERS[c];
+            let (sa, sb, sd) = (bits >> a & 1, bits >> b & 1, bits >> d & 1);
+            let shade = if sa & sb != 0 { 0 } else { 3 - (sa + sb + sd) };
+            table[bits] |= (shade as u8) << (c * 2);
+            c += 1;
+        }
+        bits += 1;
+    }
+    table
+};
+
+/// Shade contacts after greedy merging. Require a blocker at both ends of
+/// the edge, and limit the fade across a terrace to two coarse cells.
+#[inline(always)]
+fn far_contact(v: &Volume, f: usize, du: usize, dv: usize, width: usize, height: usize) -> u32 {
+    let flags = &reg().flags;
+    let blocked = |i: usize| flags[id_of(v.blocks[i]) as usize] & F_OCCLUDES != 0;
+    let along = |i: usize, span: usize| u32::from(blocked(i) & blocked(i + span));
+    let (su, sv) = ((width - 1) * du, (height - 1) * dv);
+    // Drop one step at each end of an occluded edge, two in a recess.
+    let mut ao = 0xFF;
+    if width <= 2 {
+        ao -= 0x11 * along(f - du, sv) + 0x44 * along(f + su + du, sv);
+    }
+    if height <= 2 {
+        ao -= 0x05 * along(f - dv, su) + 0x50 * along(f + sv + dv, su);
+    }
+    ao
+}
+
 /// Corner occlusion and smooth light for a face looking into cell `f`.
 #[inline(always)]
 fn shade(v: &Volume, f: usize, du: usize, dv: usize, tex: u32) -> Key {
+    let own = v.light[f];
     if v.plain {
-        let l = v.light[f] as u64;
-        return Key { mat: tex | 0xFF << 16, light: l | l << 16 | l << 32 | l << 48 };
+        return Key::flat(tex, 0xFF, own);
     }
     let flags = &reg().flags;
-    let occ = |p: usize| flags[(v.blocks[p] & ID_MASK) as usize] & F_OCCLUDES != 0;
-    let opq = |p: usize| flags[(v.blocks[p] & ID_MASK) as usize] & F_OPAQUE != 0;
     let n = [f - du - dv, f - dv, f + du - dv, f - du, f + du, f - du + dv, f + dv, f + du + dv];
-    let mut bits = 0u32;
-    let own = v.light[f];
+    let mut bits = 0u8;
+    // At a distance the face pass treats leaves as solid. Do not mix light
+    // from inside those same blocks into the visible face.
+    let blocks_light = if v.far { F_OCCLUDES } else { F_OPAQUE };
+    let mut opaque = 0u8;
     let mut diff = 0u16;
+    let mut samples = [0; 8];
     for (k, &p) in n.iter().enumerate() {
-        bits |= (occ(p) as u32) << k;
-        diff |= v.light[p] ^ own;
+        let mask = flags[id_of(v.blocks[p]) as usize];
+        bits |= ((mask & F_OCCLUDES != 0) as u8) << k;
+        opaque |= ((mask & blocks_light != 0) as u8) << k;
+        // Blocked cells count as the face's own cell, so walls never
+        // bleed darkness onto lit ground.
+        let l = if mask & blocks_light != 0 { own } else { v.light[p] };
+        samples[k] = l;
+        diff |= l ^ own;
     }
-    if bits == 0 && diff == 0 {
-        let l = own as u64;
-        return Key { mat: tex | 0xFF << 16, light: l | l << 16 | l << 32 | l << 48 };
+    let ao = OCCLUSION[bits as usize] as u32;
+    if diff == 0 {
+        return Key::flat(tex, ao, own);
     }
-    // Corner order: (u-, v-), (u+, v-), (u-, v+), (u+, v+)
-    const C: [(usize, usize, usize); 4] = [(3, 1, 0), (4, 1, 2), (3, 6, 5), (4, 6, 7)];
-    let mut ao = 0u32;
     let mut light = 0u64;
     let e0 = spread(own);
-    for (c, &(a, b, d)) in C.iter().enumerate() {
-        let (sa, sb, sd) = (bits >> a & 1, bits >> b & 1, bits >> d & 1);
-        let shade = if sa & sb != 0 { 0 } else { 3 - (sa + sb + sd) };
-        ao |= shade << (c * 2);
-        // Average the open cells around the corner. Blocked cells count as the
-        // face's own cell so walls never bleed darkness onto lit ground.
-        let (oa, ob) = (opq(n[a]), opq(n[b]));
-        let ea = if oa { e0 } else { spread(v.light[n[a]]) };
-        let eb = if ob { e0 } else { spread(v.light[n[b]]) };
-        let ed = if (oa && ob) || opq(n[d]) { e0 } else { spread(v.light[n[d]]) };
-        let sum = e0 + ea + eb + ed + 0x0202_0202;
+    let e = samples.map(spread);
+    for (c, &(a, b, d)) in CORNERS.iter().enumerate() {
+        // Two opaque sides also hide the diagonal.
+        let ed = if opaque >> a & (opaque >> b) & 1 != 0 { e0 } else { e[d] };
+        let sum = e0 + e[a] + e[b] + ed + 0x0202_0202;
         light |= (squeeze(sum >> 2 & 0x0F0F_0F0F) as u64) << (c * 16);
     }
     Key { mat: tex | ao << 16, light }
@@ -582,13 +655,21 @@ pub fn fluid_in(s: State) -> Option<u16> {
 fn others(v: &Volume, w: &mut Work) {
     let r = reg();
     // Calm surfaces and glass sheets are collected as masks and merged.
-    let mut calm = [[0u32; 32]; 32];
+    let mut calm = [[[0u32; CS]; CS]; 2];
     let mut calm_used = 0u32;
-    let mut glass = vec![[0u32; 32]; 0];
+    // The face pass drained its slices. Glass can reuse all six directions.
+    let glass = &mut w.slices;
     let mut glass_used = [0u32; 6];
     for y in 0..CS {
         for z in 0..CS {
-            let mut b = ((w.other[(y + 1) * P + z + 1] & CENTRE) >> 1) as u32;
+            let row = (y + 1) * P + z + 1;
+            let mut b = ((w.other[row] & CENTRE) >> 1) as u32;
+            // A uniform row includes the two X neighbours. Under an ocean
+            // most such rows are buried in water on all four other sides.
+            let water = |i: usize| w.other[i] == u64::MAX && v.blocks[i * P] == id::WATER;
+            if water(row) && water(row + P) && water(row - P) && water(row + 1) && water(row - 1) {
+                continue;
+            }
             while b != 0 {
                 let x = b.trailing_zeros() as usize;
                 b &= b - 1;
@@ -612,7 +693,7 @@ fn others(v: &Volume, w: &mut Work) {
                                     fluid_in(n) != Some(i) || meta_of(n) == 0 || submerged(id_of(n))
                                 });
                             if calm_here || v.far {
-                                calm[y][z] |= 1 << x;
+                                calm[(i != id::WATER) as usize][y][z] |= 1 << x;
                                 calm_used |= 1 << y;
                                 top = [if v.far { 8 } else { 7 }; 4];
                             } else {
@@ -647,9 +728,6 @@ fn others(v: &Volume, w: &mut Work) {
                         }
                     }
                     Shape::Glass => {
-                        if glass.is_empty() {
-                            glass = vec![[0u32; 32]; 32 * 6];
-                        }
                         for f in 0..6 {
                             let n = near(f);
                             if r.opaque(n) || id_of(n) == i {
@@ -660,7 +738,7 @@ fn others(v: &Volume, w: &mut Work) {
                                 2 | 3 => (y, z, x),
                                 _ => (z, y, x),
                             };
-                            glass[f * 32 + d][vv] |= 1 << uu;
+                            glass[f][d][vv] |= 1 << uu;
                             glass_used[f] |= 1 << d;
                         }
                     }
@@ -682,7 +760,7 @@ fn others(v: &Volume, w: &mut Work) {
                             w.out[G_FOLIAGE].push(Quad::new(x8 + jx, y8, z8 + jz, 8, ht, f, t, 0xFF, [l; 4]));
                         }
                         if submerged(i) && fluid_in(near(2)) != Some(id::WATER) && !r.opaque(near(2)) {
-                            calm[y][z] |= 1 << x;
+                            calm[0][y][z] |= 1 << x;
                             calm_used |= 1 << y;
                         }
                     }
@@ -732,19 +810,7 @@ fn others(v: &Volume, w: &mut Work) {
         let y = calm_used.trailing_zeros() as usize;
         calm_used &= calm_used - 1;
         let sink = if v.far { 0 } else { 1 };
-        // Water and emberflow never share a slice in practice; split if they do.
-        for (fluid, g) in [(id::WATER, G_BLEND), (id::EMBERFLOW, 2)] {
-            let mut rows = calm[y];
-            for (z, row) in rows.iter_mut().enumerate() {
-                let mut b = *row;
-                while b != 0 {
-                    let x = b.trailing_zeros() as usize;
-                    b &= b - 1;
-                    if fluid_in(v.blocks[pi(x + 1, y + 1, z + 1)]) != Some(fluid) {
-                        *row &= !(1 << x);
-                    }
-                }
-            }
+        for (fluid, g, rows) in [(id::WATER, G_BLEND, calm[0][y]), (id::EMBERFLOW, 2, calm[1][y])] {
             if rows.iter().all(|&r| r == 0) {
                 continue;
             }
@@ -763,7 +829,8 @@ fn others(v: &Volume, w: &mut Work) {
         while used != 0 {
             let d = used.trailing_zeros() as usize;
             used &= used - 1;
-            merge(v, &mut w.keys, &mut w.out[G_BLEND], f, d, glass[f * 32 + d], 0, |b, _| r.face_tex(b, f) as u32);
+            let rows = std::mem::take(&mut glass[f][d]);
+            merge(v, &mut w.keys, &mut w.out[G_BLEND], f, d, rows, 0, |b, _| r.face_tex(b, f) as u32);
         }
     }
 }
@@ -835,33 +902,63 @@ fn links(opaque: &[u64]) -> Links {
 /// Mesh every section of a distant column. Returns coarse section index and mesh.
 pub fn mesh_far(f: &FarColumn) -> Vec<(i32, SectionMesh)> {
     thread_local!(static VOL: RefCell<Volume> = RefCell::new(Volume::default()));
-    VOL.with(|v| {
-        let v = &mut *v.borrow_mut();
-        let mut out = Vec::with_capacity(f.sections);
-        // Cells with something overhead get a soft shade; open cells full sun.
-        let mut roof = [false; P2];
-        for i in (0..f.sections).rev() {
-            v.from_far(f, i);
-            let flags = &reg().flags;
-            for y in (0..P).rev() {
-                for c in 0..P2 {
-                    let k = y * P2 + c;
-                    v.light[k] = if roof[c] { 10 } else { 15 };
-                    // The padding layers overlap the next section, so only
-                    // interior layers may change the roof.
-                    if y > 0 && y < P - 1 && flags[v.blocks[k] as usize & 1023] & (F_OPAQUE | F_LEAVES) != 0 {
-                        roof[c] = true;
+    VOL.with(|v| WORK.with(|w| mesh_far_in(f, &mut v.borrow_mut(), &mut w.borrow_mut())))
+}
+
+fn mesh_far_in(f: &FarColumn, v: &mut Volume, w: &mut Work) -> Vec<(i32, SectionMesh)> {
+    let mut out = Vec::with_capacity(f.sections);
+    // Reuse the mesher's opaque masks (including distant leaves) to track
+    // overhead shade one row at a time across section boundaries.
+    let mut roof = [0u64; P];
+    for i in (0..f.sections).rev() {
+        v.from_far(f, i);
+        let (leaves, other) = classify(v, w);
+        for y in (0..P).rev() {
+            for (z, mask) in roof.iter_mut().enumerate() {
+                let row = y * P + z;
+                let dst = &mut v.light[row * P..(row + 1) * P];
+                if *mask == 0 {
+                    dst.fill(15);
+                } else if *mask & PADDED_ROW == PADDED_ROW {
+                    dst.fill(10);
+                } else {
+                    for (x, l) in dst.iter_mut().enumerate() {
+                        *l = if *mask >> x & 1 != 0 { 10 } else { 15 };
                     }
                 }
-            }
-            let m = mesh(v);
-            if !m.quads.is_empty() {
-                out.push((f.sy0 + i as i32, m));
+                // Padding overlaps adjacent sections and must not affect the roof.
+                if y > 0 && y < P - 1 {
+                    *mask |= w.opaque[row];
+                }
             }
         }
-        out
-    })
+        // The horizontal halo predicts a neighbour at this resolution. At
+        // a transition it can hide the ends of cliffs, islands and trees
+        // that the adjacent tile never sampled. Clear only the padding
+        // bits, after lighting, so empty spans stay open. Below the base,
+        // follow any exposed rim down to the last cut in the seabed.
+        let base = ((f.wall >> f.level) - (f.sy0 + i as i32) * CS as i32).clamp(0, CS as i32) as usize;
+        for y in 1..=CS {
+            let rows = &mut w.opaque[y * P..(y + 1) * P];
+            if y <= base && rows.iter().all(|row| row & PADDED_ROW == PADDED_ROW) {
+                continue;
+            }
+            rows[0] = 0;
+            rows[P - 1] = 0;
+            for row in &mut rows[1..=CS] {
+                *row &= CENTRE;
+            }
+        }
+        let m = mesh_in(v, w, leaves, other);
+        if !m.quads.is_empty() {
+            out.push((f.sy0 + i as i32, m));
+        }
+    }
+    out
 }
+
+#[cfg(test)]
+mod far_tests;
 
 #[cfg(test)]
 mod tests {
@@ -879,6 +976,44 @@ mod tests {
             }
         }
         v
+    }
+
+    #[test]
+    fn gathered_halo_matches_individual_samples_in_every_storage_format() {
+        use std::sync::Arc;
+        let mut blocks: [[_; SY]; 9] = std::array::from_fn(|_| std::array::from_fn(|_| Arc::new(Blocks::Uniform(id::AIR))));
+        let mut lights: [[_; SY]; 9] = std::array::from_fn(|_| std::array::from_fn(|_| Arc::new(Light::Uniform(15))));
+        for c in 0..9 {
+            for s in 0..3 {
+                let tag = c * 3 + s;
+                let values: Vec<_> = (0..CS3).map(|i| (i + i / CS + i / CS2 + tag) as u16).collect();
+                blocks[c][s] = Arc::new(match (c + s) % 3 {
+                    0 => Blocks::Uniform(id::BASALT),
+                    1 => Blocks::from_bytes(&values.iter().map(|&v| v as u8).collect::<Vec<_>>()),
+                    _ => Blocks::from_states(&values),
+                });
+                lights[c][s] = Arc::new(match (c + s) % 3 {
+                    0 => Light::Uniform(tag as u16),
+                    1 => Light::from_cells(&values),
+                    _ => Light::from_cells(&values.iter().map(|v| v & 15).collect::<Vec<_>>()),
+                });
+            }
+        }
+        let p = Patch { blocks: blocks.each_ref(), light: lights.each_ref() };
+        let mut v = Volume::default();
+        assert!(v.gather(&p, ColPos::new(-1, 2), 1));
+        for y in 0..P {
+            for z in 0..P {
+                for x in 0..P {
+                    let (wx, wy, wz) = (x + CS - 1, y + CS - 1, z + CS - 1);
+                    let (c, s) = (wz / CS * 3 + wx / CS, wy / CS);
+                    let i = vi(wx % CS, wy % CS, wz % CS);
+                    let dst = pi(x, y, z);
+                    assert_eq!(v.blocks[dst], blocks[c][s].get(i));
+                    assert_eq!(v.light[dst], lights[c][s].get(i));
+                }
+            }
+        }
     }
 
     /// Count unit faces covered by quads per direction, checking for overlap.
@@ -909,7 +1044,7 @@ mod tests {
 
     #[test]
     fn greedy_mesh_covers_exactly_the_visible_faces() {
-        let solid = |x: i32, y: i32, z: i32| mix(x, y, z, 3) % 5 < 2 || (y < 12 && mix(x, y, z, 4) % 9 != 0);
+        let solid = |x: i32, y: i32, z: i32| mix(x, y, z, 3) % 5 < 2 || (y < 12 && !mix(x, y, z, 4).is_multiple_of(9));
         let v = volume(|x, y, z| if solid(x, y, z) { if x > 16 { id::MARBLE } else { id::BASALT } } else { 0 });
         let got = coverage(&mesh(&v));
         for (f, d) in FACE_DIR.iter().enumerate() {
@@ -944,6 +1079,73 @@ mod tests {
         // One strip along the wall, one large open area.
         assert_eq!(tops.len(), 2);
         assert!(tops.iter().any(|q| q.size() == (8, 256)));
+    }
+
+    #[test]
+    fn opaque_sides_hide_diagonal_light_but_leaves_pass_colour() {
+        let mut v = Volume::default();
+        let f = pi(1, 1, 1);
+        v.light[f - 1 - P] = 0xF84C;
+        v.blocks[f - 1] = id::BASALT;
+        v.blocks[f - P] = id::BASALT;
+        let closed = shade(&v, f, 1, P, 0);
+        assert_eq!(closed.light, 0);
+        assert_eq!(closed.mat >> 16 & 3, 0);
+        v.blocks[f - P] = id::LANTERN_LEAF;
+        let leafy = shade(&v, f, 1, P, 0);
+        assert_eq!(leafy.light, 0x4213);
+        assert_eq!(leafy.mat, closed.mat);
+        v.far = true;
+        v.light[f - P] = 15;
+        let solid_leaves = shade(&v, f, 1, P, 0);
+        assert_eq!(solid_leaves.light, closed.light);
+        assert_eq!(solid_leaves.mat, closed.mat);
+    }
+
+    #[test]
+    fn fluids_and_glass_keep_separate_faces_across_reused_slices() {
+        let v = volume(|x, y, z| match (x, y, z) {
+            (0, 3, 0) => id::WATER,
+            (31, 3, 0) => id::EMBERFLOW,
+            (16, 3, 0) => id::GLASS,
+            (15, 3, 16) => id::DUSK_LEAF,
+            (31, 4, 31) => with_meta(id::LANTERN_LOG, 1),
+            _ => id::AIR,
+        });
+        let m = mesh(&v);
+        let count = |g: usize, b, face| {
+            m.quads[m.start[g] as usize..m.start[g + 1] as usize].iter()
+                .filter(|q| q.face() == face && q.tex() == reg().face_tex(b, face as usize) as u32)
+                .count()
+        };
+        for f in 0..6 {
+            assert_eq!(count(G_BLEND, id::GLASS, f), 1);
+            assert_eq!(count(G_BLEND, id::WATER, f), 1);
+            assert_eq!(count(f as usize, id::EMBERFLOW, f), 1);
+            assert_eq!(count(G_CUTOUT, id::DUSK_LEAF, f), 1);
+            assert_eq!(count(f as usize, with_meta(id::LANTERN_LOG, 1), f), 1);
+        }
+        let empty = mesh(&Volume::default());
+        assert!(empty.quads.is_empty());
+        assert_eq!(mesh(&v).quads, m.quads);
+    }
+
+    #[test]
+    fn far_roof_spans_sections_and_both_ends_of_a_row() {
+        let mut f = FarColumn { level: 2, sy0: -1, sections: 2, wall: 0, blocks: vec![0; (CS * 2 + 2) * P2] };
+        for x in [1, 16, 32] {
+            f.blocks[pi(x, 2, 1)] = id::FELLSTONE as u8;
+        }
+        f.blocks[pi(1, CS + 1, 1)] = id::LANTERN_LEAF as u8;
+        f.blocks[pi(32, CS + 3, 1)] = id::BASALT as u8;
+        let sections = mesh_far(&f);
+        let (sy, bottom) = &sections[1];
+        assert_eq!(*sy, -1);
+        let tops = &bottom.quads[bottom.start[2] as usize..bottom.start[3] as usize];
+        assert_eq!(tops.len(), 3);
+        for (q, light) in tops.iter().zip([10, 15, 10]) {
+            assert_eq!(q.light, [light | light << 16; 2]);
+        }
     }
 
     #[test]

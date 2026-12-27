@@ -3,6 +3,7 @@
 pub mod column;
 pub mod far;
 pub mod flora;
+mod realms;
 pub mod ruins;
 pub mod surface;
 
@@ -10,9 +11,47 @@ use crate::block::id;
 use crate::noise::mix;
 use surface::Biome;
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum Dimension {
+    // These values also select the atmospheric model in sky.wgsl.
+    #[default]
+    Surface = 0,
+    Cinder = 1,
+    Aether = 2,
+}
+
+impl Dimension {
+    pub const ALL: [Self; 3] = [Self::Surface, Self::Cinder, Self::Aether];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Surface => "Surface",
+            Self::Cinder => "Cinderdeep",
+            Self::Aether => "Skyreach",
+        }
+    }
+
+    /// Shared biome codes describe similar geography in different dimensions.
+    pub fn biome_name(self, biome: Biome) -> &'static str {
+        match (self, biome) {
+            (Self::Cinder, Biome::River) => "Lava sea",
+            (Self::Cinder, Biome::Stairlands) => "Basalt shelves",
+            (Self::Cinder, Biome::Crags) => "Volcanic crags",
+            (Self::Cinder, Biome::Emberfall) => "Ember groves",
+            (Self::Aether, Biome::Abyss) => "Open sky",
+            (Self::Aether, Biome::Highlands) => "Hanging gardens",
+            (Self::Aether, Biome::Frostfell) => "Frost spires",
+            (Self::Aether, Biome::Duskwood) => "Sky orchards",
+            _ => biome.name(),
+        }
+    }
+}
+
 /// Immutable generator state, shared by every worker.
 #[derive(Clone, Debug)]
 pub struct Generator {
+    pub dimension: Dimension,
     pub seed: u32,
     /// Coloured rock layers of the Stairlands, indexed by height.
     pub bands: [u16; 64],
@@ -20,7 +59,16 @@ pub struct Generator {
 
 impl Generator {
     pub fn new(seed: u64) -> Generator {
-        let seed = (seed ^ (seed >> 32)) as u32 ^ 0x5EED_F311;
+        Self::in_dimension(seed, Dimension::Surface)
+    }
+
+    pub fn in_dimension(seed: u64, dimension: Dimension) -> Generator {
+        let salt = match dimension {
+            Dimension::Surface => 0x5EED_F311,
+            Dimension::Cinder => 0xC17D_37A5,
+            Dimension::Aether => 0xAE72_E90B,
+        };
+        let seed = (seed ^ (seed >> 32)) as u32 ^ salt;
         let mut bands = [id::OCHRESTONE; 64];
         let mut y = 0;
         while y < 64 {
@@ -38,7 +86,23 @@ impl Generator {
             }
             y += run;
         }
-        Generator { seed, bands }
+        Generator { dimension, seed, bands }
+    }
+
+    /// Atlas samples. Negative heights denote water, emberflow or open void.
+    pub fn surface(&self, x0: f64, z0: f64, step: f64, n: usize) -> surface::Surface {
+        match self.dimension {
+            Dimension::Surface => surface::surface(self.seed, x0, z0, step, n),
+            _ => realms::surface(self, x0, z0, step, n),
+        }
+    }
+
+    /// Feet position. In either outlying realm the return stone fits two cells east.
+    pub fn arrival(&self) -> glam::DVec3 {
+        match self.dimension {
+            Dimension::Surface => realms::surface_arrival(self),
+            _ => glam::DVec3::new(0.5, realms::sample(self, 0, 0).height() as f64, 0.5),
+        }
     }
 }
 

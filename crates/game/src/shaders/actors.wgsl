@@ -13,7 +13,7 @@ struct Actor {
     uv: vec4<f32>,
 };
 // Flags: 1 card (front and back only), 2 first person, 4 unlit, 8 full-face
-// texture, bits 8..16 added glow, bits 16..24 hurt flash.
+// texture, 16 extruded icon, bits 8..16 added glow, bits 16..24 hurt flash.
 
 @group(1) @binding(0) var<storage, read> actors: array<Actor>;
 @group(1) @binding(1) var art_tex: texture_2d_array<f32>;
@@ -89,6 +89,12 @@ fn vs_actor(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> V
     o.id = i;
     o.layer = layer_of(a, c.face);
     if (a.flags & 2u) != 0u {
+        if (a.flags & 16u) != 0u && c.face < 4u {
+            // Project the cut face onto the icon, just inside the last
+            // opaque texel. The colour continues around the entire rim.
+            let edge = vec2<f32>(c.p.x, -c.p.y) - vec2<f32>(c.n.x, -c.n.y) * 0.008;
+            o.uv = a.uv.xy + (edge + 0.5) * a.uv.zw;
+        }
         o.pos = H.hand_proj * vec4<f32>(o.rel, 1.0);
         // Always in front of the world.
         o.pos.z = o.pos.z * 0.08 + o.pos.w * 0.92;
@@ -128,7 +134,12 @@ fn fs_actor(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     var c = shade(s, i.rel, i.pos.xy);
     let hurt = f32(a.flags >> 16u & 255u) / 255.0;
     c = mix(c, vec3<f32>(1.0, 0.12, 0.08) * (0.25 + lum1(c)), hurt * 0.65);
-    if (a.flags & 2u) != 0u { return settle(c, i.pos.xy); }
+    if (a.flags & 2u) != 0u {
+        // A little sky bounce keeps the near side of the grip legible
+        // when the sun is behind it, without illuminating a dark cave.
+        let bounce = F.ambient_up.rgb * light_curve(s.light.x) * 0.21;
+        return settle(c + base * bounce, i.pos.xy);
+    }
     return settle(fog(c, i.rel), i.pos.xy);
 }
 

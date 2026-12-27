@@ -5,6 +5,8 @@ use crate::chunk::{ColPos, Y_MAX};
 use crate::world::World;
 use glam::DVec3;
 
+mod motion;
+
 /// An upright box: `half` is half its width, feet at the origin.
 #[derive(Clone, Copy, Debug)]
 pub struct Body {
@@ -23,7 +25,10 @@ pub struct Contact {
 
 /// Solid parts of a block in world space.
 pub fn solid_boxes(w: &World, x: i32, y: i32, z: i32, mut f: impl FnMut(DVec3, DVec3)) {
-    let s = w.get(x, y, z);
+    state_boxes(w, x, y, z, w.get(x, y, z), &mut f);
+}
+
+fn state_boxes(w: &World, x: i32, y: i32, z: i32, s: State, f: &mut impl FnMut(DVec3, DVec3)) {
     let r = reg();
     if !r.solid(s) {
         return;
@@ -60,8 +65,7 @@ pub fn joins(w: &World, x: i32, y: i32, z: i32, s: State) -> u8 {
     j
 }
 
-fn gather(w: &World, lo: DVec3, hi: DVec3, out: &mut Vec<(DVec3, DVec3)>) {
-    out.clear();
+fn visit_solids(w: &World, lo: DVec3, hi: DVec3, mut visit: impl FnMut(DVec3, DVec3)) {
     let (a, b) = (lo.floor().as_ivec3(), hi.floor().as_ivec3());
     let r = reg();
     let mut at = ColPos::new(i32::MIN, 0);
@@ -75,41 +79,24 @@ fn gather(w: &World, lo: DVec3, hi: DVec3, out: &mut Vec<(DVec3, DVec3)>) {
                 col = w.columns.get(&p);
             }
             // Rails are taller than their cell, so look one block lower.
-            for y in a.y - 1..=b.y {
+            for y in a.y.saturating_sub(1)..=b.y.min(Y_MAX - 1) {
                 let s = match col {
-                    Some(c) if y < Y_MAX => c.col.get((x & 31) as usize, y, (z & 31) as usize),
-                    _ => w.get(x, y, z),
+                    Some(c) => c.col.get((x & 31) as usize, y, (z & 31) as usize),
+                    None => id::UNDERBONE,
                 };
                 let f = r.flags(s);
-                if f & block::F_SOLID == 0 {
+                if f & block::F_SOLID == 0 || (y < a.y && r.def(s).shape != Shape::Fence) {
                     continue;
                 }
                 if f & (block::F_OPAQUE | block::F_LEAVES | block::F_GLASS) != 0 {
                     let l = DVec3::new(x as f64, y as f64, z as f64);
-                    out.push((l, l + 1.0));
+                    visit(l, l + 1.0);
                 } else {
-                    solid_boxes(w, x, y, z, |l, h| out.push((l, h)));
+                    state_boxes(w, x, y, z, s, &mut visit);
                 }
             }
         }
     }
-}
-
-/// Shorten a move along one axis so the box does not enter anything.
-fn clip(boxes: &[(DVec3, DVec3)], lo: DVec3, hi: DVec3, axis: usize, mut d: f64) -> f64 {
-    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-    const SKIN: f64 = 1e-7;
-    for (l, h) in boxes {
-        if hi[u] <= l[u] + SKIN || lo[u] >= h[u] - SKIN || hi[v] <= l[v] + SKIN || lo[v] >= h[v] - SKIN {
-            continue;
-        }
-        if d > 0.0 && hi[axis] <= l[axis] + SKIN {
-            d = d.min((l[axis] - hi[axis]).max(0.0));
-        } else if d < 0.0 && lo[axis] >= h[axis] - SKIN {
-            d = d.max((h[axis] - lo[axis]).min(0.0));
-        }
-    }
-    d
 }
 
 impl Body {
@@ -117,77 +104,32 @@ impl Body {
         (p - DVec3::new(self.half, 0.0, self.half), p + DVec3::new(self.half, self.height, self.half))
     }
 
-    /// Whether the box overlaps anything solid.
-    pub fn stuck(&self, w: &World, p: DVec3) -> bool {
-        let (lo, hi) = self.bounds(p);
-        let mut b = Vec::new();
-        gather(w, lo, hi, &mut b);
-        b.iter().any(|(l, h)| (0..3).all(|a| lo[a] < h[a] - 1e-6 && hi[a] > l[a] + 1e-6))
-    }
-
-    /// Slide by `d`, stepping up small ledges when grounded.
-    pub fn slide(&self, w: &World, p: DVec3, d: DVec3, grounded: bool, scratch: &mut Vec<(DVec3, DVec3)>) -> (DVec3, Contact) {
-        let (lo, hi) = self.bounds(p);
-        let reach_up = if grounded { self.step } else { 0.0 };
-        gather(w, lo + d.min(DVec3::ZERO) - 0.01, hi + d.max(DVec3::ZERO) + DVec3::new(0.01, reach_up + 0.01, 0.01), scratch);
-        let go = |lo: DVec3, hi: DVec3, d: DVec3| {
-            let mut m = DVec3::ZERO;
-            m.y = clip(scratch, lo, hi, 1, d.y);
-            let (lo, hi) = (lo + DVec3::Y * m.y, hi + DVec3::Y * m.y);
-            // Resolve the longer horizontal axis first to slide along corners.
-            let order = if d.x.abs() > d.z.abs() { [0, 2] } else { [2, 0] };
-            let (mut lo, mut hi) = (lo, hi);
-            for a in order {
-                let k = clip(scratch, lo, hi, a, d[a]);
-                m[a] = k;
-                lo[a] += k;
-                hi[a] += k;
-            }
-            m
-        };
-        let mut m = go(lo, hi, d);
-        let blocked = |m: DVec3| (m.x - d.x).abs() > 1e-9 || (m.z - d.z).abs() > 1e-9;
-        if reach_up > 0.0 && blocked(m) {
-            // Try again from a little higher, then settle back down.
-            let up = clip(scratch, lo, hi, 1, reach_up);
-            let lift = DVec3::Y * up;
-            let mut s = go(lo + lift, hi + lift, DVec3::new(d.x, 0.0, d.z));
-            let down = clip(scratch, lo + lift + s, hi + lift + s, 1, -up);
-            s.y = up + down;
-            if s.x * s.x + s.z * s.z > m.x * m.x + m.z * m.z + 1e-9 {
-                m = s;
-            }
-        }
-        let c = Contact { floor: d.y < 0.0 && m.y > d.y + 1e-9, ceiling: d.y > 0.0 && m.y < d.y - 1e-9, wall: blocked(m) };
-        (p + m, c)
-    }
-
     /// Fluid at the body: the block id and how deep the feet are.
     pub fn fluid(&self, w: &World, p: DVec3) -> Option<(u16, f64)> {
         let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
-        let mut found = None;
         let col = &w.column(x, z)?.col;
-        for y in p.y.floor() as i32..=(p.y + self.height).floor() as i32 {
-            // Dry cells, the usual case, are settled without a second lookup.
-            if crate::mesh::fluid_in(col.get((x & 31) as usize, y, (z & 31) as usize)).is_none() {
-                continue;
-            }
-            if let Some((f, top)) = fluid_top(w, x, y, z) {
-                if top > p.y {
-                    found = Some((f, top - p.y));
-                }
+        let get = |y| col.get((x & 31) as usize, y, (z & 31) as usize);
+        // The highest wet cell determines depth. Stay in the same column.
+        for y in (p.y.floor() as i32..(p.y + self.height).ceil() as i32).rev() {
+            let s = get(y);
+            if let Some(f) = crate::mesh::fluid_in(s) {
+                let top = y as f64 + surface_height(s, f, get(y + 1));
+                return (top > p.y).then_some((f, top - p.y));
             }
         }
-        found
+        None
     }
+}
+
+fn surface_height(s: State, f: u16, above: State) -> f64 {
+    if id_of(s) != f || crate::mesh::fluid_in(above) == Some(f) { 1.0 } else { crate::mesh::fluid_height(s) as f64 / 8.0 }
 }
 
 /// Fluid in a cell and the height of its surface.
 pub fn fluid_top(w: &World, x: i32, y: i32, z: i32) -> Option<(u16, f64)> {
     let s = w.get(x, y, z);
     let f = crate::mesh::fluid_in(s)?;
-    let covered = crate::mesh::fluid_in(w.get(x, y + 1, z)) == Some(f);
-    let h = if covered || id_of(s) != f { 1.0 } else { crate::mesh::fluid_height(s) as f64 / 8.0 };
+    let h = surface_height(s, f, w.get(x, y + 1, z));
     Some((f, y as f64 + h))
 }
 
@@ -200,37 +142,60 @@ pub struct Hit {
     pub distance: f64,
 }
 
-/// First block along a ray. `fluids` makes water count as solid.
+/// First block along a ray. `fluids` also selects collectible fluid sources.
 pub fn raycast(w: &World, from: DVec3, dir: DVec3, reach: f64, fluids: bool) -> Option<Hit> {
-    let dir = dir.normalize();
+    cast(w, from, dir, reach, Ray::Pick { fluids })
+}
+
+#[derive(Clone, Copy)]
+enum Ray {
+    Pick { fluids: bool },
+    Sight,
+}
+
+fn cast(w: &World, from: DVec3, dir: DVec3, reach: f64, ray: Ray) -> Option<Hit> {
+    if !from.is_finite() || !reach.is_finite() || reach < 0.0 {
+        return None;
+    }
+    let dir = dir.try_normalize()?;
     let mut c = from.floor().as_ivec3();
     let step = dir.signum().as_ivec3();
-    let inv = DVec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
-    let edge = |a: usize| if dir[a] > 0.0 { c[a] as f64 + 1.0 - from[a] } else { from[a] - c[a] as f64 };
-    let mut t = DVec3::new(edge(0), edge(1), edge(2)) * inv.abs();
+    let inv = dir.recip();
+    let mut t = DVec3::splat(f64::INFINITY);
     for a in 0..3 {
-        if dir[a] == 0.0 {
-            t[a] = f64::INFINITY;
+        if dir[a] != 0.0 {
+            let edge = if dir[a] > 0.0 { c[a] as f64 + 1.0 - from[a] } else { from[a] - c[a] as f64 };
+            t[a] = edge * inv[a].abs();
         }
     }
     let r = reg();
+    let mut at = ColPos::of_block(c.x, c.z);
+    let mut col = w.columns.get(&at);
     loop {
-        let s = w.get(c.x, c.y, c.z);
+        let pos = ColPos::of_block(c.x, c.z);
+        if at != pos {
+            at = pos;
+            col = w.columns.get(&pos);
+        }
+        let s = match col {
+            Some(v) => v.col.get((c.x & 31) as usize, c.y, (c.z & 31) as usize),
+            None if c.y >= Y_MAX => id::AIR,
+            None => id::UNDERBONE,
+        };
         let shape = r.def(s).shape;
-        let whole = matches!(shape, Shape::Cube | Shape::Leaves | Shape::Glass) || (fluids && shape == Shape::Fluid && meta_of(s) == 0);
         let mut best: Option<Hit> = None;
         let base = c.as_dvec3();
         let mut test = |lo: DVec3, hi: DVec3| {
             // Slab test, remembering which side the ray came in through.
             let (mut near, mut far, mut face) = (f64::NEG_INFINITY, f64::INFINITY, 0);
             for a in 0..3 {
-                let (mut t0, mut t1) = ((lo[a] - from[a]) * inv[a], (hi[a] - from[a]) * inv[a]);
                 if dir[a] == 0.0 {
-                    if from[a] < lo[a] || from[a] > hi[a] {
+                    if from[a] < lo[a] || from[a] >= hi[a] {
                         return;
                     }
                     continue;
                 }
+                let (mut t0, mut t1) = ((lo[a] - from[a]) * inv[a], (hi[a] - from[a]) * inv[a]);
                 if t0 > t1 {
                     std::mem::swap(&mut t0, &mut t1);
                 }
@@ -240,19 +205,26 @@ pub fn raycast(w: &World, from: DVec3, dir: DVec3, reach: f64, fluids: bool) -> 
                 }
                 far = far.min(t1);
             }
-            if near <= far && far >= 0.0 && near.max(0.0) <= reach && best.is_none_or(|b| near < b.distance) {
-                let d = near.max(0.0);
+            // Exclude zero-length contacts with the block behind the origin
+            // or a neighbour touched only at a grid corner.
+            let d = near.max(0.0);
+            if d < far && d <= reach && best.is_none_or(|b| d < b.distance) {
                 best = Some(Hit { block: c.to_array(), face, point: from + dir * d, distance: d });
             }
         };
-        if whole {
-            test(base, base + 1.0);
-        } else if !matches!(shape, Shape::Air | Shape::Fluid) {
-            if matches!(shape, Shape::Cross) {
-                test(base + DVec3::new(0.15, 0.0, 0.15), base + DVec3::new(0.85, 0.85, 0.85));
-            } else if matches!(shape, Shape::Pad) {
-                test(base, base + DVec3::new(1.0, 0.15, 1.0));
-            } else {
+        match shape {
+            Shape::Air => {}
+            Shape::Fluid => {
+                if matches!(ray, Ray::Pick { fluids: true }) && meta_of(s) == 0 {
+                    let height = surface_height(s, id_of(s), w.get(c.x, c.y + 1, c.z));
+                    test(base, base + DVec3::new(1.0, height, 1.0));
+                }
+            }
+            _ if matches!(ray, Ray::Sight) && (!r.solid(s) || matches!(shape, Shape::Leaves | Shape::Glass)) => {}
+            Shape::Cube | Shape::Leaves | Shape::Glass => test(base, base + 1.0),
+            Shape::Cross => test(base + DVec3::new(0.15, 0.0, 0.15), base + DVec3::new(0.85, 0.85, 0.85)),
+            Shape::Pad => test(base, base + DVec3::new(1.0, 0.15, 1.0)),
+            _ => {
                 let j = joins(w, c.x, c.y, c.z, s);
                 for k in block::cuboids(s, j).as_slice() {
                     test(base + DVec3::from_array(k.min.map(|v| v as f64 / 8.0)), base + DVec3::from_array(k.max.map(|v| v as f64 / 8.0)));
@@ -262,12 +234,16 @@ pub fn raycast(w: &World, from: DVec3, dir: DVec3, reach: f64, fluids: bool) -> 
         if best.is_some() {
             return best;
         }
-        let a = if t.x < t.y && t.x < t.z { 0 } else if t.y < t.z { 1 } else { 2 };
-        if t[a] > reach {
+        let next = t.min_element();
+        if next > reach {
             return None;
         }
-        c[a] += step[a];
-        t[a] += inv[a].abs();
+        for a in 0..3 {
+            if t[a] == next {
+                c[a] = c[a].checked_add(step[a])?;
+                t[a] += inv[a].abs();
+            }
+        }
     }
 }
 
@@ -275,7 +251,7 @@ pub fn raycast(w: &World, from: DVec3, dir: DVec3, reach: f64, fluids: bool) -> 
 pub fn sight(w: &World, a: DVec3, b: DVec3) -> bool {
     let d = b - a;
     let len = d.length();
-    len < 0.01 || raycast(w, a, d, len, false).is_none_or(|h| !reg().opaque(w.get(h.block[0], h.block[1], h.block[2])))
+    len < 0.01 || cast(w, a, d, len, Ray::Sight).is_none()
 }
 
 /// Something one can climb is touching the body.
@@ -284,6 +260,9 @@ pub fn climbable(w: &World, p: DVec3) -> bool {
     let s = w.get(c.x, c.y, c.z);
     reg().def(s).climbable || id_of(s) == id::HANGING_VINE
 }
+
+#[cfg(test)]
+mod regression;
 
 #[cfg(test)]
 pub(crate) mod tests {

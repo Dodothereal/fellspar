@@ -5,6 +5,7 @@ use crate::render::gpu::Gpu;
 use crate::render::{Quality, Renderer, Scene, read_pixels};
 use fellspar_core::stream::{StreamConfig, Streamer};
 use fellspar_core::world::World;
+use fellspar_core::worldgen::Dimension;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,11 +22,15 @@ pub struct Studio {
 
 impl Studio {
     pub fn new(seed: u64, w: u32, h: u32, config: StreamConfig, quality: Quality) -> Studio {
+        Self::in_dimension(seed, Dimension::Surface, w, h, config, quality)
+    }
+
+    pub fn in_dimension(seed: u64, dimension: Dimension, w: u32, h: u32, config: StreamConfig, quality: Quality) -> Studio {
         let (gpu, _) = Gpu::new(None).expect("GPU");
         let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
         let renderer = Renderer::new(gpu, fmt, w, h, quality);
         let target = renderer.gpu.target("shot", w, h, fmt, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
-        let world = World::new(seed);
+        let world = World::in_dimension(seed, dimension);
         let stream = Streamer::new(config, world.generator.clone(), Arc::new(|_| 0));
         Studio { world, stream, renderer, target, size: (w, h), stage: Stage::default(), streamed: 0.0 }
     }
@@ -50,7 +55,8 @@ impl Studio {
         self.streamed = t.elapsed().as_secs_f32() * 1e3;
         let events = std::mem::take(&mut self.stream.events);
         let v = self.target.create_view(&Default::default());
-        self.renderer.render(scene, &self.stream, events, &self.stage, &v);
+        let frame = self.renderer.render(scene, &self.stream, events, &self.stage, &v);
+        self.renderer.submit(frame);
     }
 
     pub fn wait(&self) {
@@ -70,3 +76,6 @@ impl Studio {
         crate::save_png(path, self.size.0, self.size.1, &px);
     }
 }
+
+#[cfg(test)]
+mod tests;

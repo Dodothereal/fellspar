@@ -1,0 +1,134 @@
+//! Local air currents share the block probes used by leaves and flames.
+
+use super::*;
+use fellspar_core::worldgen::surface::Biome;
+
+impl Particles {
+    pub fn ambient(&mut self, w: &World, eye: DVec3, night: bool, dt: f32) {
+        // A smaller volume keeps nearby foliage as lively with fewer probes.
+        // Carry fractions so high refresh rates don't change the emission rate.
+        self.probes += dt.clamp(0.0, 0.1) * 240.0;
+        let tries = self.probes as usize;
+        self.probes -= tries as f32;
+        let realm = w.generator.dimension;
+        // Leave the rising embers room to climb through the player's view.
+        let reach = match realm {
+            Dimension::Surface => vec3(11.0, 5.0, 11.0),
+            Dimension::Cinder => vec3(9.0, 1.8, 9.0),
+            Dimension::Aether => vec3(9.0, 3.8, 9.0),
+        };
+        for _ in 0..tries {
+            if self.list.len() == MOST {
+                break;
+            }
+            let p = eye + (vec3(self.n(), self.n(), self.n()) * reach).as_dvec3();
+            let c = p.floor().as_ivec3();
+            let mid = c.as_dvec3() + 0.5;
+            match id_of(w.get(c.x, c.y, c.z)) {
+                id::WICK => self.sparks(mid + DVec3::Y * 0.12, 1, 0.06, 0.35, 0xFFB04A, 0.6, 0.035, -0.6),
+                id::KILN_LIT if self.f() < 0.5 => self.sparks(mid + DVec3::Y * 0.6, 1, 0.12, 0.7, 0xFF8A3A, 1.1, 0.04, -0.4),
+                id::EMBERFLOW if self.f() < 0.25 && w.get(c.x, c.y + 1, c.z) == id::AIR => {
+                    self.sparks(mid + DVec3::Y * 0.4, 1, 0.5, 2.2, 0xFF9A3C, 1.6, 0.05, 2.0);
+                }
+                i @ (id::LANTERN_LEAF | id::DUSK_LEAF | id::CINDER_LEAF) if self.f() < 0.05 && w.get(c.x, c.y - 1, c.z) == id::AIR => {
+                    let layer = reg().tex[i as usize][0] as u32;
+                    let vel = vec3(self.n() * 0.5, -0.5, self.n() * 0.5);
+                    let leaf = Form::Leaf { layer, u: self.f() * 0.8, v: self.f() * 0.8 };
+                    let spin = self.f() * TAU;
+                    self.list.push(Speck { gravity: 0.7, drag: 0.9, spin, ..Speck::new(leaf, mid - DVec3::Y * 0.55, vel, 6.0, 0.13) });
+                }
+                id::GLOWCAP | id::GLOWMOSS | id::HANGING_VINE | id::DUSKBELL if self.f() < 0.35 => {
+                    self.sparks(mid + DVec3::Y * 0.3, 1, 0.12, 0.10, 0x7CF5DC, 3.2, 0.030, -0.03);
+                }
+                id::AIR if realm != Dimension::Surface && self.f() < 0.025 => {
+                    // Start in open air, away from the viewer. Keep the fractional
+                    // position so slow drifts never reveal the block grid.
+                    if p.distance_squared(eye) > 4.0 {
+                        self.drift(realm, p);
+                    }
+                }
+                id::AIR if realm == Dimension::Surface && night && self.f() < 0.035
+                    && (-1..4).contains(&(c.y - w.sky_at(c.x, c.z))) => {
+                    let biome = w.biome_at(c.x, c.z);
+                    if !biome.cold() && !biome.arid() {
+                        let hue = match biome {
+                            Biome::Mirefen => 0x7CF5CF,
+                            Biome::Emberfall => 0xFFCE65,
+                            _ => 0xDEFA87,
+                        };
+                        self.sparks(p, 1, 0.35, 0.05, hue, 4.0, 0.035, -0.02);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn drift(&mut self, realm: Dimension, pos: DVec3) {
+        let spin = self.f() * TAU;
+        let life = 2.6 + self.f() * 1.8;
+        let size = 0.036 + self.f() * 0.03;
+        let mut s = match realm {
+            Dimension::Cinder => {
+                let vel = vec3(self.n() * 0.12, 0.42 + self.f() * 0.55, self.n() * 0.11);
+                let mut ember = Speck::new(Form::Ember, pos, vel, life, size);
+                ember.tint = rgb(if self.f() < 0.45 { 0xFFCA55 } else { 0xFF8026 });
+                ember
+            }
+            Dimension::Aether => {
+                let vel = vec3(0.32 + self.f() * 0.4, self.n() * 0.10, -0.18);
+                let mut mote = Speck::new(Form::Mote, pos, vel, life, size);
+                mote.tint = rgb(if self.f() < 0.4 { 0xC4A5FF } else { 0x85F5EF });
+                mote
+            }
+            Dimension::Surface => return,
+        };
+        s.spin = spin;
+        self.list.push(s);
+    }
+
+    /// Rain or snow around the camera. Each drop is a function of time.
+    pub fn weather(&self, stage: &mut Stage, w: &World, eye: DVec3, clock: f32, [rain, snow]: [f32; 2], face: Quat) {
+        let amount = rain.max(snow);
+        if amount < 0.03 {
+            return;
+        }
+        let flakes = snow > rain;
+        let count = (amount * if flakes { 900.0 } else { 800.0 }) as i32;
+        let layer = skin_layer(if flakes { Skin::Puff } else { Skin::Plain });
+        let forward = face * Vec3::NEG_Z;
+        let old_light = stage.light;
+        stage.light = Vec4::X;
+        // Drops stay put in the world as the camera moves past them.
+        let wrap = |v: f64, f: f32| {
+            let base = f as f64 * 34.0;
+            base + ((v - base) / 34.0).round() * 34.0
+        };
+        for i in 0..count {
+            let h = mix(i, 11, 0, 0x5EA5);
+            let f = unit(h.rotate_left(5));
+            let speed = if flakes { 1.6 + f * 0.9 } else { 17.0 + f * 5.0 };
+            let drift = if flakes { (clock * 0.7 + i as f32).sin() as f64 * 0.8 } else { 0.0 };
+            let x = wrap(eye.x, unit(h)) + drift;
+            let z = wrap(eye.z, unit(h.rotate_left(11))) + drift * 0.6;
+            let fall = (clock * speed + unit(h.rotate_left(19)) * 34.0) as f64;
+            let y = eye.y + 13.0 - (fall + eye.y).rem_euclid(26.0);
+            let rel = (DVec3::new(x, y, z) - eye).as_vec3();
+            let depth = rel.dot(forward);
+            if depth <= 0.35 || y < w.sky_at(x.floor() as i32, z.floor() as i32) as f64 {
+                continue;
+            }
+            if flakes {
+                stage.at = Mat4::from_rotation_translation(face, rel);
+                let size = (0.035 + f * 0.035).min((depth - 0.35) * 0.015);
+                stage.card(Vec3::ZERO, glam::Vec2::splat(size), layer, rgb(0xE2EFFF));
+            } else {
+                stage.at = Mat4::from_translation(rel);
+                let size = vec3(0.012, 0.62, 0.012) * ((depth - 0.35) * 0.22).min(1.0);
+                stage.push(Vec3::ZERO, size, all_faces(layer), rgb(0xA8C8DC), Vec4::ZERO, 0);
+            }
+        }
+        stage.at = Mat4::IDENTITY;
+        stage.light = old_light;
+    }
+}

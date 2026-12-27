@@ -1,6 +1,7 @@
 //! Time of day: where the sun and moons are and what colour the light is.
 
 use glam::Vec3;
+use fellspar_core::worldgen::Dimension;
 
 /// Lighting for one moment, in linear colour.
 #[derive(Clone, Copy, Debug)]
@@ -51,8 +52,8 @@ pub fn sky(time: f64, storm: f32) -> Sky {
     let dusk = ease(-0.20, 0.0, e) * (1.0 - ease(0.05, 0.42, e));
 
     let mix = |n: Vec3, k: Vec3, d: Vec3| n.lerp(d, day).lerp(k, dusk * 0.85);
-    let mut zenith = mix(lin(0x070B22), lin(0x2C3E86), lin(0x2277B4)) * (0.35 + 0.75 * day + 0.25 * dusk);
-    let mut horizon = mix(lin(0x17233F), lin(0xE58A6C), lin(0xB9DDE6)) * (0.40 + 0.72 * day + 0.12 * dusk);
+    let mut zenith = mix(lin(0x131C40), lin(0x2C3E86), lin(0x2277B4)) * (0.35 + 0.75 * day + 0.25 * dusk);
+    let mut horizon = mix(lin(0x3E507E), lin(0xE58A6C), lin(0xB9DDE6)) * (0.40 + 0.72 * day + 0.12 * dusk);
     let glow = lin(0xFFF0CC).lerp(lin(0xFF8A3C), dusk) * (0.25 + 0.9 * day + 0.9 * dusk) * (1.0 - night);
 
     let sun_color = lin(0xFFF3DC).lerp(lin(0xFF9A55), (1.0 - ease(0.02, 0.38, e)).clamp(0.0, 1.0));
@@ -63,8 +64,10 @@ pub fn sky(time: f64, storm: f32) -> Sky {
     } else {
         (moon_a, lin(0xA9BEFF) * moon_power, if moon_power > 0.0 { 1.0 } else { 0.0 })
     };
-    let mut up = mix(lin(0x2A3A72) * 0.20, lin(0xB08AB0) * 0.85, lin(0xBCDDF2) * 1.02);
-    let mut down = mix(lin(0x1C2444) * 0.16, lin(0x8A5F5A) * 0.45, lin(0xB9A98F) * 0.62);
+    // Keep silhouettes and ledges readable between moonsets without
+    // brightening sealed caves or washing out the pools of lantern light.
+    let mut up = mix(lin(0x536BA4) * 0.58, lin(0xB08AB0) * 0.85, lin(0xBCDDF2) * 1.02);
+    let mut down = mix(lin(0x394765) * 0.36, lin(0x8A5F5A) * 0.45, lin(0xB9A98F) * 0.62);
 
     if storm > 0.0 {
         let grey = |c: Vec3, k: f32| {
@@ -78,6 +81,40 @@ pub fn sky(time: f64, storm: f32) -> Sky {
         light *= 1.0 - 0.82 * storm;
     }
     Sky { sun, moon_a, moon_b, day, night, light_dir, light, shadow, zenith, horizon, glow: glow * (1.0 - 0.8 * storm), up, down }
+}
+
+/// The ember sea lights Cinderdeep from below, even at midnight. In
+/// Skyreach, light bounces back up from the clouds beneath the islands.
+pub fn in_dimension(dimension: Dimension, time: f64, storm: f32) -> Sky {
+    let mut s = sky(time, storm);
+    match dimension {
+        Dimension::Surface => {
+            // Keep individual grains and veins legible in full sun.
+            s.light *= 1.0 - 0.21 * s.day;
+        }
+        Dimension::Cinder => {
+            let dawn = s.day;
+            s.zenith = lin(0x291332).lerp(lin(0x57243B), dawn);
+            s.horizon = lin(0xC34532).lerp(lin(0xFF9858), dawn) * 0.88;
+            s.glow = lin(0xFFA34C) * (0.32 + dawn * 0.95);
+            s.up = lin(0x937997).lerp(lin(0xE0B4A7), dawn) * 0.76;
+            s.down = lin(0xFF602C) * 0.65;
+            s.light *= Vec3::new(0.90, 0.68, 0.55);
+        }
+        Dimension::Aether => {
+            let day = s.day;
+            s.zenith = lin(0x251A58).lerp(lin(0x4F67C4), day) * (0.50 + day * 0.55);
+            s.horizon = lin(0x5953A2).lerp(lin(0xBDF4FF), day) * (0.50 + day * 0.68);
+            s.up = s.up.lerp(lin(0xBBABFF) * (0.08 + day * 0.95), 0.42);
+            // The upper terraces use pale quartz and sunlit gold. Leave
+            // headroom in the highlights for their cut faces and inlays.
+            s.light *= 1.0 - 0.34 * day;
+            s.up *= 1.0 - 0.18 * day;
+            s.down = lin(0xB9D7FC) * (0.10 + day * 0.59);
+            s.glow = s.glow.lerp(lin(0xFFD8F5) * (0.16 + day * 0.95), 0.7);
+        }
+    }
+    s
 }
 
 #[cfg(test)]

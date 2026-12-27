@@ -48,33 +48,93 @@ fn vs_ui(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> VOut
 
 fn rgba(c: u32) -> vec4<f32> {
     let v = unpack4x8unorm(c);
-    return vec4<f32>(pow(v.rgb, vec3<f32>(2.2)), v.a);
+    let rgb = select(pow((v.rgb + 0.055) / 1.055, vec3<f32>(2.4)), v.rgb / 12.92, v.rgb <= vec3<f32>(0.04045));
+    return vec4<f32>(rgb, v.a);
+}
+
+// One instance per beveled slab. The light edge is one step, the lower
+// bevel two. Flip the light when the face sits below the surrounding stone.
+fn slab(it: Item, p: vec2<f32>) -> vec4<f32> {
+    let near = p - it.stroke;
+    let far = it.size - p - it.stroke;
+    if min(min(near.x, near.y), min(far.x, far.y)) < 0.0 {
+        return rgba(it.border);
+    }
+    let face = rgba(it.top);
+    let inset = it.layer == 1u;
+    let lit = select(near, far, inset);
+    let dim = select(far, near, inset);
+    let step_px = it.stroke;
+    if dim.y < step_px * 2.0 || dim.x < step_px {
+        let shade = select(0.52, 0.32, dim.y < step_px * 2.0);
+        return vec4<f32>(face.rgb * shade, face.a);
+    }
+    if min(lit.x, lit.y) < step_px {
+        let shine = select(0.53, 1.0, lit.y < step_px);
+        return vec4<f32>(mix(face.rgb, rgba(it.bottom).rgb, shine), face.a);
+    }
+    return face;
+}
+
+// Cut buttons from the same material as the landscape. Sample its value
+// only, so even under a custom palette these controls stay neutral.
+fn key_face(it: Item, p: vec2<f32>) -> vec4<f32> {
+    let b = it.stroke;
+    let near = p - b;
+    let far = it.size - p - b;
+    if min(min(near.x, near.y), min(far.x, far.y)) < 0.0 { return rgba(it.border); }
+    let down = it.radius > 0.0;
+    let bright = select(near, far, down);
+    let dim = select(far, near, down);
+    let xy = vec2<u32>(floor(p / max(1.0, b * 1.5))) % textureDimensions(art);
+    let rock = textureLoad(art, vec2<i32>(xy), i32(it.layer), 0).rgb;
+    let grain = clamp((dot(rock, vec3<f32>(0.33333)) - 0.15) * 1.65, -0.15, 0.15);
+    let shade = select(1.0, 0.92, p.y >= it.size.y * 0.55);
+    var rgb = rgba(it.top).rgb * (shade + grain);
+    if dim.y < b * 2.0 || dim.x < b {
+        rgb *= select(0.59, 0.35, dim.y < b * 2.0);
+    } else if min(bright.x, bright.y) < b {
+        rgb = mix(rgb, rgba(it.bottom).rgb, select(0.65, 1.0, bright.y < b));
+    }
+    return vec4<f32>(rgb, 1.0);
 }
 
 @fragment
 fn fs_ui(i: VOut) -> @location(0) vec4<f32> {
     let it = items[i.id];
-    // All samples happen before any branch so derivatives stay valid.
-    let g = textureSample(glyphs, smp, i.uv).r;
-    let a = textureSample(art, smp, i.uv, it.layer);
-    let m = textureSample(chart, smp, i.uv);
     let p = i.pos.xy;
-    if p.x < it.clip.x || p.y < it.clip.y || p.x > it.clip.z || p.y > it.clip.w { discard; }
-    let t = clamp(i.local.y / max(it.size.y, 0.001) + 0.5, 0.0, 1.0);
-    let fill = mix(rgba(it.top), rgba(it.bottom), t);
+    if p.x < it.clip.x || p.y < it.clip.y || p.x >= it.clip.z || p.y >= it.clip.w { discard; }
+    if it.kind == 6u {
+        return key_face(it, p - it.origin);
+    }
+    if it.kind == 5u {
+        let c = slab(it, p - it.origin);
+        return vec4<f32>(c.rgb * c.a, c.a);
+    }
+    var fill = rgba(it.top);
     if it.kind == 1u {
-        // Thin strokes need a little weight on dark panels.
-        let k = pow(g, 0.80) * fill.a;
+        // The font rasterizer hinted the mask for this exact pixel size.
+        let xy = vec2<i32>(i.uv * vec2<f32>(textureDimensions(glyphs)));
+        let k = textureLoad(glyphs, xy, 0).r * fill.a;
         return vec4<f32>(fill.rgb * k, k);
+    }
+    if it.kind == 2u {
+        // Explicit LOD keeps expanded texels sharp and smaller icons stable.
+        let texels = abs(it.uv.zw - it.uv.xy) * vec2<f32>(textureDimensions(art));
+        let ratio = texels / max(it.size, vec2<f32>(1.0));
+        let a = textureSampleLevel(art, smp, i.uv, it.layer, log2(max(ratio.x, ratio.y)));
+        let k = a.a * fill.a;
+        return vec4<f32>(a.rgb * fill.rgb * k, k);
+    }
+    if it.top != it.bottom {
+        let t = clamp(i.local.y / max(it.size.y, 0.001) + 0.5, 0.0, 1.0);
+        fill = mix(fill, rgba(it.bottom), t);
     }
     let half = it.size * 0.5;
     let q = abs(i.local) - half + it.radius;
     let d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - it.radius;
-    if it.kind == 2u {
-        let k = a.a * fill.a;
-        return vec4<f32>(a.rgb * fill.rgb * k, k);
-    }
     if it.kind == 3u {
+        let m = textureSampleLevel(chart, smp, i.uv, 0.0);
         let k = clamp(0.5 - d, 0.0, 1.0) * fill.a * m.a;
         return vec4<f32>(m.rgb * fill.rgb * k, k);
     }
@@ -86,7 +146,7 @@ fn fs_ui(i: VOut) -> @location(0) vec4<f32> {
         return vec4<f32>(fill.rgb * k, k);
     }
     if it.soft > 0.0 {
-        let k = smoothstep(it.soft, -it.soft, d) * fill.a;
+        let k = (1.0 - smoothstep(-it.soft, it.soft, d)) * fill.a;
         return vec4<f32>(fill.rgb * k, k);
     }
     let cover = clamp(0.5 - d, 0.0, 1.0);

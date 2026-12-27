@@ -11,6 +11,11 @@ pub const REACH: i32 = 8;
 /// Spacing of the candidate grid for trees.
 const CELL: i32 = 5;
 
+// These rounded angles are part of the seeded Surface generator. Changing
+// their precision shifts branches across column boundaries in old saves.
+#[allow(clippy::approx_constant)]
+const BRANCH_TURN: f32 = 6.283;
+
 /// Destination for feature voxels in world coordinates. `soft` writes only
 /// replace air and plants.
 pub trait Canvas {
@@ -134,9 +139,9 @@ pub fn grow(c: &mut impl Canvas, t: Tree, x: i32, y: i32, z: i32, hash: u32) {
                 c.put(top.0, y + i, top.1, id::LANTERN_LOG, false);
             }
             let arms = 3 + r.below(3);
-            let a0 = r.f() * 6.283;
+            let a0 = r.f() * BRANCH_TURN;
             for i in 0..arms {
-                let a = a0 + i as f32 * 6.283 / arms as f32;
+                let a = a0 + i as f32 * BRANCH_TURN / arms as f32;
                 let reach = 2.0 + r.f() * 1.3;
                 for k in 1..=2 {
                     let f = reach * k as f32 / 2.0;
@@ -155,7 +160,7 @@ pub fn grow(c: &mut impl Canvas, t: Tree, x: i32, y: i32, z: i32, hash: u32) {
             }
             let n = 3 + r.below(2);
             for i in 0..n {
-                let a = r.f() * 6.283;
+                let a = r.f() * BRANCH_TURN;
                 let k = i as f32 / n as f32;
                 let off = 1.7 * (1.0 - k);
                 let p = [fx + a.cos() * off, y as f32 + h as f32 * (0.55 + 0.45 * k), fz + a.sin() * off];
@@ -196,7 +201,7 @@ pub fn grow(c: &mut impl Canvas, t: Tree, x: i32, y: i32, z: i32, hash: u32) {
             }
             let w = 2.7 + r.f() * 0.9;
             blob(c, &mut r, [fx, y as f32 + h as f32 - 0.2, fz], [w, 2.6, w], id::CINDER_LEAF);
-            let a = r.f() * 6.283;
+            let a = r.f() * BRANCH_TURN;
             blob(c, &mut r, [fx + a.cos() * 1.7, y as f32 + h as f32 - 1.6, fz + a.sin() * 1.7], [2.2, 1.6, 2.2], id::CINDER_LEAF);
         }
         Tree::Rime => {
@@ -241,7 +246,7 @@ pub fn grow(c: &mut impl Canvas, t: Tree, x: i32, y: i32, z: i32, hash: u32) {
             }
             blob(c, &mut r, [fx, (y + h) as f32, fz], [4.7, 1.7, 4.7], id::FEN_LEAF);
             for _ in 0..14 {
-                let a = r.f() * 6.283;
+                let a = r.f() * BRANCH_TURN;
                 let d = 2.5 + r.f() * 1.8;
                 let (vx, vz) = (x + (a.cos() * d).round() as i32, z + (a.sin() * d).round() as i32);
                 for k in 0..1 + r.below(4) {

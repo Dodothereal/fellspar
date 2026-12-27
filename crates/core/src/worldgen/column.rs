@@ -2,7 +2,7 @@
 
 use super::flora::{self, Canvas, Tree};
 use super::surface::{Biome, Surface, surface};
-use super::{Generator, blotch, cliff_at, is_rock, ruins, skin};
+use super::{Dimension, Generator, blotch, cliff_at, is_rock, realms, ruins, skin};
 use crate::block::{id, reg};
 use crate::chunk::*;
 use crate::noise::{Grid3, grid3, mix, smooth, unit};
@@ -157,7 +157,87 @@ fn smooth_field(seed: u32, pos: ColPos, wl: [f64; 3], ny: usize, coarse: &mut Ve
 }
 
 pub fn generate(g: &Generator, pos: ColPos) -> Column {
-    SCRATCH.with(|s| generate_in(g, pos, &mut s.borrow_mut()))
+    SCRATCH.with(|s| match g.dimension {
+        Dimension::Surface => generate_in(g, pos, &mut s.borrow_mut()),
+        _ => realm_column(g, pos, &mut s.borrow_mut()),
+    })
+}
+
+fn realm_column(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
+    let (x0, z0) = (pos.x * 32, pos.z * 32);
+    let volcanic = g.dimension == Dimension::Cinder;
+    let raw = &mut sc.raw[..];
+    raw[..sc.dirty * CS2].fill(0);
+    if volcanic {
+        raw[..CS2].fill(id::UNDERBONE as u8);
+        raw[CS2..layer(-80)].fill(id::DARKFELL as u8);
+    }
+
+    let mut glow = Vec::new();
+    let mut biome = boxed();
+    let low = if volcanic { Y_MIN } else { 0 };
+    let mut top = Y_MIN;
+    let r = reg();
+    for i in 0..CS2 {
+        let (x, z) = (i % CS, i / CS);
+        let (wx, wz) = (x0 + x as i32, z0 + z as i32);
+        let p = realms::sample(g, wx, wz);
+        biome[i] = p.biome as u8;
+        p.paint(g, wx, wz, 1, |y, b| {
+            debug_assert!(y >= low);
+            debug_assert!(b <= u8::MAX as u16);
+            raw[layer(y) + i] = b as u8;
+            top = top.max(y + 1);
+            if r.emit[b as usize] != 0 {
+                glow.push(pack_local(x, y, z));
+            }
+        });
+    }
+    if volcanic {
+        seams(g, pos, raw, 0, &mut glow);
+    }
+    let mut c = ColumnCanvas { raw, glow: &mut glow, x0, z0, top };
+    realms::stamp(g, x0, z0, CS as i32, 0, &mut c);
+    top = c.top;
+    // A cavern or court may have removed a previously glowing voxel.
+    glow.retain(|&p| r.emit[raw[p as usize] as usize] != 0);
+
+    // Include overhanging leaves rooted in the next column, even above void.
+    let mut shade = (!volcanic && top > Y_MIN).then(boxed::<[i16; 2], CS2>);
+    let mut sky = boxed();
+    for i in 0..CS2 {
+        let solid = |y| r.absorb[raw[layer(y) + i] as usize] != 0;
+        let mut y = top;
+        while y > low && !solid(y - 1) {
+            y -= 1;
+        }
+        if y <= low {
+            y = Y_MIN;
+        }
+        sky[i] = y as i16;
+        if let Some(shade) = &mut shade && y > Y_MIN {
+            let mut roof = low;
+            while roof + 1 < y && !solid(roof) {
+                roof += 1;
+            }
+            shade[i] = [Y_MIN as i16, roof as i16];
+        }
+    }
+    sc.dirty = (top - Y_MIN) as usize;
+    let air = Arc::new(Blocks::Uniform(id::AIR));
+    let blocks = std::array::from_fn(|i| {
+        if i * CS >= sc.dirty || Y_MIN + ((i + 1) * CS) as i32 <= low {
+            air.clone()
+        } else {
+            Arc::new(Blocks::from_bytes(&raw[i * CS3..(i + 1) * CS3]))
+        }
+    });
+    Column {
+        pos, blocks, sky: Arc::from(sky), biome: Arc::from(biome), glow: Arc::new(glow),
+        shade: shade.map(Arc::from),
+        // Cavern mouths and hanging islands must never mask the horizon.
+        wall: if volcanic { -80 } else { Y_MIN as i16 },
+    }
 }
 
 fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
@@ -181,7 +261,7 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     let (lo, hi) = (lo as i32, hi as i32);
 
     // Solid rock up to the lowest point is two memsets.
-    raw[..layer(lo.min(-116).max(Y_MIN))].fill(id::DARKFELL as u8);
+    raw[..layer(lo.clamp(Y_MIN, -116))].fill(id::DARKFELL as u8);
     if lo > -116 {
         let mut edge = [0i16; CS2];
         for z in 0..CS {

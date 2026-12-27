@@ -3,11 +3,15 @@
 
 use super::gpu::{Gpu, view};
 use crate::paint;
-use fellspar_core::block::{self, Shape, id_of, reg};
+use fellspar_core::block::{self, Shape, reg};
 use fellspar_core::item::{FIRST_ITEM, Stack};
 use fontdue::Font;
 use glam::{Vec2, vec2};
 use rustc_hash::FxHashMap;
+
+mod controls;
+mod typeface;
+use typeface::Strike;
 
 const ATLAS: u32 = 2048;
 const MAX_ITEMS: usize = 24_000;
@@ -19,6 +23,16 @@ pub enum Face {
     /// Titles.
     Display,
     Body,
+    Bold,
+}
+
+impl Face {
+    fn fallback(self) -> usize {
+        match self {
+            Self::Display => 0,
+            Self::Body | Self::Bold => 1,
+        }
+    }
 }
 
 #[repr(C)]
@@ -49,7 +63,7 @@ impl Ink {
         Ink((c >> 16 & 255) | (c & 0xFF00) | (c & 255) << 16 | 0xFF00_0000)
     }
     pub fn a(self, a: f32) -> Ink {
-        Ink(self.0 & 0x00FF_FFFF | ((self.0 >> 24) as f32 * a.clamp(0.0, 1.0)) as u32 * 0x0100_0000)
+        Ink(self.0 & 0x00FF_FFFF | (((self.0 >> 24) as f32 * a.clamp(0.0, 1.0)) as u32 * 0x0100_0000))
     }
     pub fn mix(self, o: Ink, t: f32) -> Ink {
         let f = |s: u32| {
@@ -60,21 +74,28 @@ impl Ink {
     }
 }
 
-/// The interface palette.
+/// Pale limestone for paper and inventory screens, neutral stone keys
+/// and a dark underside for the HUD. The artwork carries the biome colors.
 pub mod ink {
     use super::Ink;
+    pub const BASE: Ink = Ink::rgb(0xCFCBC1);
+    pub const WELL: Ink = Ink::rgb(0x88847D);
+    pub const TYPE: Ink = Ink::rgb(0x2F2923);
+    pub const NOTE: Ink = Ink::rgb(0x514A42);
+    pub const RUST: Ink = Ink::rgb(0x743709);
     pub const WHITE: Ink = Ink::rgb(0xFFFFFF);
-    pub const PAPER: Ink = Ink::rgb(0xEFE8D8);
-    pub const MUTED: Ink = Ink::rgb(0xA9A9B8);
-    pub const FAINT: Ink = Ink::rgb(0x6C7086);
-    pub const NIGHT: Ink = Ink::rgb(0x0E1220);
-    pub const SLATE: Ink = Ink::rgb(0x1B2136);
-    pub const RAISED: Ink = Ink::rgb(0x2A3250);
-    pub const BRASS: Ink = Ink::rgb(0xC8A96A);
-    pub const TIDE: Ink = Ink::rgb(0x63DCCB);
-    pub const EMBER: Ink = Ink::rgb(0xF0683C);
-    pub const AMBER: Ink = Ink::rgb(0xF2BE4E);
+    pub const PAPER: Ink = Ink::rgb(0xFCFAF4);
+    pub const MUTED: Ink = Ink::rgb(0xE2DDD2);
+    pub const FAINT: Ink = Ink::rgb(0xB9B3A7);
+    pub const NIGHT: Ink = Ink::rgb(0x191714);
+    pub const SLATE: Ink = Ink::rgb(0x423F39);
+    pub const RAISED: Ink = Ink::rgb(0x756F67);
+    pub const BRASS: Ink = Ink::rgb(0xF5C980);
+    pub const TIDE: Ink = Ink::rgb(0xFFECB4);
+    pub const EMBER: Ink = Ink::rgb(0xFF8761);
+    pub const AMBER: Ink = Ink::rgb(0xFFCA63);
     pub const BLACK: Ink = Ink::rgb(0x000000);
+    pub const LINE: Ink = Ink::rgb(0x100F0C);
 }
 
 #[derive(Clone, Copy)]
@@ -117,8 +138,18 @@ pub struct Pointer {
     pub down: bool,
     pub pressed: bool,
     pub alt_pressed: bool,
+    pub alt_down: bool,
     pub wheel: f32,
     pub shift: bool,
+}
+
+fn viewport(px: Vec2, zoom: f32) -> (f32, Vec2) {
+    let minimum = vec2(1280.0, 850.0);
+    let normal = (px.y / 1080.0).min(px.x / 1500.0).max(0.62);
+    // Keep a 16-unit label at least one source pixel per letter cell
+    // where possible. Fitting every control always takes precedence.
+    let scale = (normal * zoom.clamp(0.7, 1.5)).max(0.58).min((px / minimum).min_element());
+    (scale, (px / scale).max(minimum))
 }
 
 pub struct Ui {
@@ -129,6 +160,7 @@ pub struct Ui {
     pub size: Vec2,
     pub mouse: Pointer,
     pub time: f32,
+    zoom: f32,
     clip: [f32; 4],
     fonts: [Font; 2],
     glyphs: FxHashMap<(Face, char, u16), Glyph>,
@@ -174,7 +206,7 @@ impl Ui {
             cache: None,
         });
         let smp = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
@@ -197,6 +229,7 @@ impl Ui {
             size: vec2(1920.0, 1080.0),
             mouse: Pointer::default(),
             time: 0.0,
+            zoom: 1.0,
             clip: [0.0, 0.0, 1e6, 1e6],
             fonts,
             glyphs: FxHashMap::default(),
@@ -216,8 +249,17 @@ impl Ui {
     /// Start a frame. `px` is the target size, `zoom` a user preference.
     pub fn begin(&mut self, px: Vec2, zoom: f32, time: f32) {
         self.items.clear();
-        self.scale = (px.y / 1080.0).min(px.x / 1500.0).max(0.4) * zoom;
-        self.size = px / self.scale;
+        // Reclaim old zoom levels between frames, before queuing any UVs.
+        if self.pen.1 + self.pen.2 > ATLAS * 3 / 4 {
+            self.glyphs.clear();
+            self.pen = (1, 1, 0);
+        }
+        // Keep the zoom slider stationary while it is being dragged.
+        if !self.mouse.down || self.active.is_none() {
+            self.zoom = zoom;
+        }
+        let px = px.max(Vec2::ONE);
+        (self.scale, self.size) = viewport(px, self.zoom);
         self.clip = [0.0, 0.0, px.x, px.y];
         self.time = time;
         self.captured = false;
@@ -263,7 +305,7 @@ impl Ui {
         self.clip = old;
     }
 
-    fn raw(&mut self, r: Rect) -> Item {
+    fn raw(&self, r: Rect) -> Item {
         let s = self.scale;
         Item {
             origin: [r.x * s, r.y * s],
@@ -283,22 +325,38 @@ impl Ui {
         }
     }
 
+    /// Round shared edges so adjacent tiles meet even at fractional zoom.
+    fn snapped(&self, r: Rect) -> Item {
+        let mut i = self.raw(r);
+        let x = i.origin[0].round();
+        let y = i.origin[1].round();
+        i.u[0] = ((i.origin[0] + i.size[0]).round() - x).max(1.0);
+        i.v[1] = ((i.origin[1] + i.size[1]).round() - y).max(1.0);
+        i.size = [i.u[0], i.v[1]];
+        i.origin = [x, y];
+        i
+    }
+
     pub fn rect(&mut self, r: Rect, c: Ink) {
         self.boxed(r, c, c, 0.0, 0.0, Ink(0));
     }
 
     /// Rounded box with a vertical gradient and an optional border.
     pub fn boxed(&mut self, r: Rect, top: Ink, bottom: Ink, radius: f32, stroke: f32, border: Ink) {
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
         let s = self.scale;
-        let mut i = self.raw(r);
+        let mut i = if radius == 0.0 { self.snapped(r) } else { self.raw(r) };
         i.top = top.0;
         i.bottom = bottom.0;
         i.radius = (radius * s).min(i.size[0].min(i.size[1]) * 0.5);
-        i.stroke = if stroke > 0.0 { (stroke * s).max(1.0) } else { 0.0 };
+        i.stroke = if stroke > 0.0 { (stroke * s).round().max(1.0) } else { 0.0 };
         i.border = border.0;
         self.items.push(i);
     }
 
+    #[allow(dead_code)]
     pub fn shadow(&mut self, r: Rect, radius: f32, soft: f32, c: Ink) {
         let s = self.scale;
         let mut i = self.raw(r);
@@ -309,13 +367,44 @@ impl Ui {
         self.items.push(i);
     }
 
-    /// The standard window background.
-    pub fn panel(&mut self, r: Rect) {
-        self.shadow(Rect::new(r.x, r.y + 8.0, r.w, r.h), 14.0, 26.0, ink::BLACK.a(0.55));
-        self.boxed(r, ink::SLATE.a(0.96), ink::NIGHT.a(0.97), 12.0, 1.5, ink::BRASS.a(0.55));
-        self.boxed(r.inset(5.0), Ink(0), Ink(0), 8.0, 1.0, ink::BRASS.a(0.16));
+    /// A cut stone slab or an inset well, lit from above and left.
+    pub fn bevel(&mut self, r: Rect, color: Ink, inset: bool) {
+        self.slab(r, color, inset, ink::LINE);
     }
 
+    fn slab(&mut self, r: Rect, color: Ink, inset: bool, edge: Ink) {
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let mut i = self.snapped(r);
+        let thin = r.w.min(r.h) < 28.0;
+        i.kind = 5;
+        i.top = color.0;
+        i.bottom = color.mix(ink::WHITE, if inset { 0.24 } else { 0.32 }).0;
+        i.border = edge.0;
+        i.stroke = (self.scale * if thin { 1.0 } else { 2.0 }).round().max(1.0);
+        i.layer = u32::from(inset);
+        self.items.push(i);
+    }
+
+    /// Two clipped corners at each end of the rim keep the panel on the
+    /// pixel grid. There are no rounded paths or subpixel shadows.
+    pub fn panel(&mut self, r: Rect) {
+        let px = (3.0 * self.scale).round().max(1.0) / self.scale;
+        let cut = |ui: &mut Ui, a: Rect, c: Ink| {
+            ui.rect(Rect { x: a.x + px, w: a.w - 2.0 * px, ..a }, c);
+            ui.rect(Rect { y: a.y + px, h: a.h - 2.0 * px, ..a }, c);
+        };
+        self.rect(Rect { x: r.x + px, y: r.y + px * 2.0, w: r.w - px * 2.0, ..r }, ink::BLACK.a(0.46));
+        cut(self, r, ink::LINE);
+        let a = r.inset(px);
+        cut(self, a, ink::RAISED);
+        self.rect(Rect { x: a.x + px, w: a.w - 2.0 * px, h: 2.0 * px, ..a }, ink::PAPER);
+        self.rect(Rect { y: a.y + px, h: a.h - 2.0 * px, w: 2.0 * px, ..a }, ink::PAPER);
+        cut(self, a.inset(2.0 * px), ink::BASE);
+    }
+
+    #[allow(dead_code)]
     pub fn pie(&mut self, at: Vec2, radius: f32, amount: f32, c: Ink) {
         let mut i = self.raw(Rect::new(at.x - radius, at.y - radius, radius * 2.0, radius * 2.0));
         i.kind = 4;
@@ -339,12 +428,28 @@ impl Ui {
 
     // --- Text -------------------------------------------------------------
 
-    fn glyph(&mut self, gpu: &Gpu, f: Face, c: char, px: f32) -> Glyph {
-        let key = (f, c, (px * 2.0).round() as u16);
+    fn text_px(&self, size: f32) -> f32 {
+        // Half-pixel cache keys, bounded so even the widest fallback fits.
+        (size * self.scale * 2.0).round().clamp(1.0, 768.0) * 0.5
+    }
+
+    fn fallback_font(&self, f: Face, c: char) -> Option<&Font> {
+        if (' '..='~').contains(&c) {
+            return None;
+        }
+        let primary = f.fallback();
+        [primary, 1 - primary].into_iter().map(|i| &self.fonts[i]).find(|font| font.has_glyph(c))
+    }
+
+    fn glyph(&mut self, gpu: &Gpu, f: Face, c: char, px: f32, strike: Strike) -> Glyph {
+        let key = (f, c, (px * 2.0) as u16);
         if let Some(g) = self.glyphs.get(&key) {
             return *g;
         }
-        let (m, bits) = self.fonts[f as usize].rasterize(c, key.2 as f32 * 0.5);
+        let (m, bits) = match self.fallback_font(f, c) {
+            Some(font) => font.rasterize(c, px),
+            None => strike.rasterize(c),
+        };
         let (w, h) = (m.width as u32, m.height as u32);
         if self.pen.0 + w + 1 > ATLAS {
             self.pen = (1, self.pen.1 + self.pen.2 + 1, 0);
@@ -379,35 +484,26 @@ impl Ui {
     }
 
     pub fn width(&self, f: Face, size: f32, s: &str) -> f32 {
-        let px = ((size * self.scale) * 2.0).round() * 0.5;
-        let font = &self.fonts[f as usize];
-        let mut x = 0.0;
-        let mut last = None;
-        for c in s.chars() {
-            if let Some(l) = last {
-                x += font.horizontal_kern(l, c, px).unwrap_or(0.0);
-            }
-            x += font.metrics(c, px).advance_width;
-            last = Some(c);
-        }
-        x / self.scale
+        let px = self.text_px(size);
+        let strike = Strike::new(f, px);
+        s.chars().map(|c| match self.fallback_font(f, c) {
+            Some(font) => font.metrics(c, px).advance_width,
+            None => strike.advance(c),
+        }).sum::<f32>() / self.scale
     }
 
     /// Draw a line with its baseline box starting at `at`. Returns its width.
     pub fn text(&mut self, gpu: &Gpu, f: Face, size: f32, at: Vec2, c: Ink, s: &str) -> f32 {
-        let px = ((size * self.scale) * 2.0).round() * 0.5;
+        let px = self.text_px(size);
+        let strike = Strike::new(f, px);
         let start = (at.x * self.scale).round();
-        let base = (at.y * self.scale + px * 0.80).round();
-        let mut x = start;
-        let mut last = None;
+        let base = (at.y * self.scale + px * 0.84).round();
+        let mut x = 0.0;
         for ch in s.chars() {
-            if let Some(l) = last {
-                x += self.fonts[f as usize].horizontal_kern(l, ch, px).unwrap_or(0.0);
-            }
-            let g = self.glyph(gpu, f, ch, px);
+            let g = self.glyph(gpu, f, ch, px, strike);
             if g.w > 0.0 {
                 let mut i = self.raw(Rect::new(0.0, 0.0, 0.0, 0.0));
-                i.origin = [(x + g.left).round(), base - g.top];
+                i.origin = [start + (x + g.left).round(), base - g.top];
                 i.u = [g.w, 0.0];
                 i.v = [0.0, g.h];
                 i.size = [g.w, g.h];
@@ -418,9 +514,8 @@ impl Ui {
                 self.items.push(i);
             }
             x += g.advance;
-            last = Some(ch);
         }
-        (x - start) / self.scale
+        x / self.scale
     }
 
     pub fn text_mid(&mut self, gpu: &Gpu, f: Face, size: f32, mid: Vec2, c: Ink, s: &str) {
@@ -431,32 +526,12 @@ impl Ui {
         let w = self.width(f, size, s);
         self.text(gpu, f, size, vec2(at.x - w, at.y), c, s);
     }
-    /// Text with a soft dark edge for reading over the world.
+    /// Text with a solid, pixel-aligned shadow for reading over the world.
     pub fn text_over(&mut self, gpu: &Gpu, f: Face, size: f32, at: Vec2, c: Ink, s: &str) {
         let a = (c.0 >> 24) as f32 / 255.0;
-        let o = (size * 0.06).max(1.0);
-        self.text(gpu, f, size, at + vec2(0.0, o), ink::BLACK.a(0.65 * a), s);
-        self.text(gpu, f, size, at + vec2(o, o), ink::BLACK.a(0.35 * a), s);
+        let o = (size * self.scale * 0.08).round().max(1.0) / self.scale;
+        self.text(gpu, f, size, at + vec2(o, o), ink::LINE.a(0.90 * a), s);
         self.text(gpu, f, size, at, c, s);
-    }
-
-    pub fn tip(&mut self, lines: Vec<(String, Ink)>) {
-        self.tip = Some(lines);
-    }
-
-    fn draw_tip(&mut self, gpu: &Gpu, lines: &[(String, Ink)]) {
-        let w = lines.iter().enumerate().map(|(i, l)| self.width(Face::Body, if i == 0 { 22.0 } else { 18.0 }, &l.0)).fold(0.0, f32::max) + 28.0;
-        let h = 20.0 + lines.len() as f32 * 24.0;
-        let mut at = self.mouse.at + vec2(20.0, 14.0);
-        at.x = at.x.min(self.size.x - w - 6.0).max(6.0);
-        at.y = at.y.min(self.size.y - h - 6.0).max(6.0);
-        let r = Rect::new(at.x, at.y, w, h);
-        self.shadow(r, 8.0, 12.0, ink::BLACK.a(0.5));
-        self.boxed(r, ink::RAISED.a(0.98), ink::SLATE.a(0.98), 7.0, 1.0, ink::BRASS.a(0.6));
-        for (i, (s, c)) in lines.iter().enumerate() {
-            let size = if i == 0 { 22.0 } else { 18.0 };
-            self.text(gpu, Face::Body, size, vec2(at.x + 14.0, at.y + 9.0 + i as f32 * 24.0), *c, s);
-        }
     }
 
     // --- Pictures ---------------------------------------------------------
@@ -478,20 +553,29 @@ impl Ui {
     }
 
     pub fn layer(&mut self, r: Rect, layer: u32, tint: Ink) {
-        self.patch(vec2(r.x, r.y), vec2(r.w, 0.0), vec2(0.0, r.h), [0.0, 0.0, 1.0, 1.0], layer, tint);
+        let mut i = self.snapped(r);
+        i.top = tint.0;
+        i.bottom = tint.0;
+        i.kind = 2;
+        i.layer = layer;
+        self.items.push(i);
     }
 
     /// An item as it looks in a slot: blocks as little models, the rest flat.
     pub fn icon(&mut self, item: u16, r: Rect, alpha: f32) {
+        if alpha <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
         let white = ink::WHITE.a(alpha);
         if item >= FIRST_ITEM {
+            let dy = (0.05 * r.h * self.scale).round().max(1.0) / self.scale;
+            self.layer(Rect { y: r.y + dy, ..r }, paint::item_layer(item), ink::BLACK.a(0.5 * alpha));
             self.layer(r, paint::item_layer(item), white);
             return;
         }
         let reg = reg();
         let d = reg.def(item);
-        if matches!(d.shape, Shape::Cross | Shape::Pad) {
-            // Grown crops look better than seedlings.
+        if matches!(d.shape, Shape::Cross | Shape::Pad | Shape::Fluid) {
             self.layer(r.inset(r.w * 0.04), reg.tex[item as usize][0] as u32, white);
             return;
         }
@@ -500,15 +584,32 @@ impl Ui {
             return;
         }
         let shade = |k: f32| ink::BLACK.mix(ink::WHITE, k).a(alpha);
-        let joins = if matches!(d.shape, Shape::Fence) { 0b11 } else { 0 };
+        let joins = match d.shape {
+            Shape::Fence => 0b11,
+            Shape::Model(block::Model::Filament) => 0b11_0011,
+            _ => 0,
+        };
         let boxes = block::cuboids(item, joins);
-        // Dimetric projection: x runs down-right, z runs down-left.
-        let k = r.w / 16.0;
-        let mid = r.mid() + vec2(0.0, -0.1 * k);
-        let p = |x: f32, y: f32, z: f32| mid + vec2((x - z) * 0.86, (x + z - 8.0) * 0.46 - (y - 4.0) * 0.98) * k;
-        let mut list: Vec<_> = boxes.as_slice().to_vec();
-        list.sort_by_key(|c| c.min[1] as i32 * 4 + c.max[0] as i32 + c.max[2] as i32);
-        for c in list {
+        let mut list = std::borrow::Cow::Borrowed(boxes.as_slice());
+        if list.is_empty() {
+            return;
+        }
+        if list.len() > 1 {
+            list.to_mut().sort_by_key(|c| c.min[1] as i32 * 4 + c.max[0] as i32 + c.max[2] as i32);
+        }
+        // Two pixels across for every pixel down. Fit the projected bounds
+        // so small models (lanterns, switches) don't sink to the slot floor.
+        let project = |x: f32, y: f32, z: f32| vec2(x - z, (x + z) * 0.5 - y);
+        let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+        for c in list.iter() {
+            let [x, y, z] = c.min.map(f32::from);
+            let [u, v, w] = c.max.map(f32::from);
+            lo = lo.min(vec2(x - w, project(x, v, z).y));
+            hi = hi.max(vec2(u - z, project(u, y, w).y));
+        }
+        let k = (vec2(r.w, r.h) / (hi - lo).max(Vec2::splat(7.0))).min_element() * 0.94;
+        let p = |x, y, z| r.mid() + (project(x, y, z) - (lo + hi) * 0.5) * k;
+        for c in list.iter() {
             let a = c.min.map(|v| v as f32);
             let b = c.max.map(|v| v as f32);
             let e = 1.0 / 8.0;
@@ -517,11 +618,10 @@ impl Ui {
             self.patch(o, p(b[0], b[1], a[2]) - o, p(a[0], b[1], b[2]) - o, [a[0] * e, a[2] * e, b[0] * e, b[2] * e], c.tex[2] as u32, shade(1.0));
             let v = [1.0 - b[1] * e, 1.0 - a[1] * e];
             let o = p(a[0], b[1], b[2]);
-            self.patch(o, p(b[0], b[1], b[2]) - o, p(a[0], a[1], b[2]) - o, [a[0] * e, v[0], b[0] * e, v[1]], c.tex[4] as u32, shade(0.80));
+            self.patch(o, p(b[0], b[1], b[2]) - o, p(a[0], a[1], b[2]) - o, [a[0] * e, v[0], b[0] * e, v[1]], c.tex[4] as u32, shade(0.88));
             let o = p(b[0], b[1], b[2]);
-            self.patch(o, p(b[0], b[1], a[2]) - o, p(b[0], a[1], b[2]) - o, [a[2] * e, v[0], b[2] * e, v[1]], c.tex[0] as u32, shade(0.60));
+            self.patch(o, p(b[0], b[1], a[2]) - o, p(b[0], a[1], b[2]) - o, [b[2] * e, v[0], a[2] * e, v[1]], c.tex[0] as u32, shade(0.67));
         }
-        let _ = id_of(item);
     }
 
     /// Contents of a slot: icon, count and wear.
@@ -529,89 +629,32 @@ impl Ui {
         if s.is_empty() {
             return;
         }
-        self.icon(s.id, r.inset(r.w * 0.10), 1.0);
+        let side = r.w.min(r.h);
+        self.icon(s.id, r.inset(side * 0.095), 1.0);
+        let max = s.def().wear;
+        let worn = max > 0 && s.wear > 0;
         if s.n > 1 {
             let t = s.n.to_string();
-            let w = self.width(Face::Body, r.w * 0.34, &t);
-            self.text_over(gpu, Face::Body, r.w * 0.34, vec2(r.x + r.w - w - 5.0, r.y + r.h - r.w * 0.36 - 1.0), ink::PAPER, &t);
+            let size = (side * 0.36).min(side * 1.36 / t.len() as f32);
+            let w = self.width(Face::Bold, size, &t);
+            let at = vec2(r.x + r.w - w - 4.0, r.y + r.h - size - if worn { 10.0 } else { 3.0 });
+            let px = (size * self.scale * 0.07).round().max(1.0) / self.scale;
+            // A thin dark outline stays readable on the brightest icons.
+            for dir in [Vec2::X, Vec2::Y, Vec2::NEG_X, Vec2::NEG_Y] {
+                self.text(gpu, Face::Bold, size, at + dir * px, ink::LINE, &t);
+            }
+            self.text(gpu, Face::Bold, size, at, ink::WHITE, &t);
         }
-        let max = s.def().wear;
-        if max > 0 && s.wear > 0 {
-            let left = 1.0 - s.wear as f32 / max as f32;
-            let b = Rect::new(r.x + r.w * 0.14, r.y + r.h - 9.0, r.w * 0.72, 4.0);
-            self.boxed(b, ink::BLACK.a(0.7), ink::BLACK.a(0.7), 2.0, 0.0, Ink(0));
-            let c = ink::EMBER.mix(ink::TIDE, left);
-            self.boxed(Rect { w: b.w * left, ..b }, c, c, 2.0, 0.0, Ink(0));
+        if worn {
+            let left = max.saturating_sub(s.wear) as f32 / max as f32;
+            let track = Rect::new(r.x + side * 0.13, r.y + r.h - side * 0.18, r.w - side * 0.26, side * 0.09);
+            let color = if left < 0.2 { ink::EMBER } else if left < 0.5 { ink::AMBER } else { Ink::rgb(0x87E5AE) };
+            self.rect(track.inset(-1.0), ink::LINE);
+            self.rect(track, ink::RAISED);
+            self.rect(Rect { w: track.w * left, ..track }, color);
         }
-    }
-
-    // --- Controls ---------------------------------------------------------
-
-    pub fn hover(&self, r: Rect) -> bool {
-        r.has(self.mouse.at)
-    }
-
-    /// A push button. Returns `true` when clicked.
-    pub fn button(&mut self, gpu: &Gpu, r: Rect, label: &str, enabled: bool) -> bool {
-        let hot = enabled && self.hover(r) && !self.captured;
-        let (t, b) = if hot { (ink::RAISED.mix(ink::BRASS, 0.28), ink::RAISED) } else { (ink::RAISED.a(0.85), ink::SLATE.a(0.92)) };
-        self.boxed(r, t, b, 8.0, 1.2, ink::BRASS.a(if hot { 0.95 } else { 0.42 }));
-        let c = if !enabled { ink::FAINT } else if hot { ink::WHITE } else { ink::PAPER };
-        self.text_mid(gpu, Face::Body, (r.h * 0.46).min(26.0), r.mid(), c, label);
-        let hit = hot && self.mouse.pressed;
-        if hit {
-            self.captured = true;
-        }
-        hit
-    }
-
-    /// A labelled slider. Returns the new value while dragging.
-    pub fn slider(&mut self, gpu: &Gpu, r: Rect, label: &str, shown: &str, v: f32) -> Option<f32> {
-        let key = (r.x.to_bits() as u64) << 32 | r.y.to_bits() as u64;
-        let hot = self.hover(r) && !self.captured;
-        if hot && self.mouse.pressed {
-            self.active = Some(key);
-            self.captured = true;
-        }
-        let drag = self.active == Some(key);
-        self.boxed(r, ink::SLATE.a(0.9), ink::NIGHT.a(0.9), 8.0, 1.0, ink::BRASS.a(if hot || drag { 0.8 } else { 0.3 }));
-        let v = v.clamp(0.0, 1.0);
-        let f = Rect::new(r.x + 3.0, r.y + 3.0, (r.w - 6.0) * v, r.h - 6.0);
-        self.boxed(f, ink::TIDE.a(0.30), ink::TIDE.a(0.18), 6.0, 0.0, Ink(0));
-        let kx = r.x + 3.0 + (r.w - 6.0) * v;
-        self.boxed(Rect::new(kx - 2.0, r.y + 5.0, 4.0, r.h - 10.0), ink::TIDE, ink::TIDE, 2.0, 0.0, Ink(0));
-        let ty = r.y + r.h * 0.5 - 10.0;
-        self.text(gpu, Face::Body, 20.0, vec2(r.x + 16.0, ty), ink::PAPER, label);
-        self.text_right(gpu, Face::Body, 20.0, vec2(r.x + r.w - 16.0, ty), ink::MUTED, shown);
-        drag.then(|| ((self.mouse.at.x - r.x - 3.0) / (r.w - 6.0)).clamp(0.0, 1.0))
-    }
-
-    /// An on/off switch. Returns `true` when flipped.
-    pub fn toggle(&mut self, gpu: &Gpu, r: Rect, label: &str, on: bool) -> bool {
-        let hot = self.hover(r) && !self.captured;
-        self.boxed(r, ink::SLATE.a(0.9), ink::NIGHT.a(0.9), 8.0, 1.0, ink::BRASS.a(if hot { 0.8 } else { 0.3 }));
-        self.text(gpu, Face::Body, 20.0, vec2(r.x + 16.0, r.y + r.h * 0.5 - 10.0), ink::PAPER, label);
-        let t = Rect::new(r.x + r.w - 58.0, r.y + r.h * 0.5 - 11.0, 42.0, 22.0);
-        let c = if on { ink::TIDE } else { ink::FAINT };
-        self.boxed(t, c.a(0.35), c.a(0.25), 11.0, 1.0, c.a(0.8));
-        let kx = if on { t.x + 22.0 } else { t.x + 3.0 };
-        self.boxed(Rect::new(kx, t.y + 3.0, 16.0, 16.0), c, c, 8.0, 0.0, Ink(0));
-        let hit = hot && self.mouse.pressed;
-        if hit {
-            self.captured = true;
-        }
-        hit
-    }
-
-    /// An inventory slot. Returns whether the pointer is over it.
-    pub fn slot(&mut self, gpu: &Gpu, r: Rect, s: &Stack, lit: bool) -> bool {
-        let hot = self.hover(r) && !self.captured;
-        let edge = if lit { ink::BRASS } else { ink::FAINT.a(if hot { 0.9 } else { 0.45 }) };
-        self.boxed(r, ink::BLACK.a(0.42), ink::BLACK.a(0.28), 7.0, if lit { 2.0 } else { 1.0 }, edge);
-        if hot {
-            self.boxed(r.inset(2.0), ink::WHITE.a(0.09), ink::WHITE.a(0.05), 6.0, 0.0, Ink(0));
-        }
-        self.stack(gpu, s, r);
-        hot
     }
 }
+
+#[cfg(test)]
+mod tests;
