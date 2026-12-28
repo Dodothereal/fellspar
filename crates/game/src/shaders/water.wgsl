@@ -27,7 +27,9 @@ fn water(i: WOut, front: bool, rel: vec3<f32>, face: u32, dx: vec2<f32>, dy: vec
     let behind = textureSampleLevel(scene_color, scene_smp, buv, 0.0).rgb;
 
     let sky = light_curve(i.light.x);
-    if F.weather.z > 1.5 { return fog(behind, rel); }
+    // The medium is already known here. Going back through general fog
+    // can inline an extra copy of the full atmospheric shader into this pass.
+    if F.weather.z > 1.5 { return ember_fog(behind, d); }
     if F.weather.z > 0.5 {
         // The opaque scene and sky already include absorption up to this
         // surface. Beyond the critical angle it reflects the water below.

@@ -307,11 +307,15 @@ fn water_fog(c: vec3<f32>, path: f32, drop: f32) -> vec3<f32> {
     return mix(tint, c, exp(-path * vec3<f32>(0.104, 0.042, 0.032)));
 }
 
+fn ember_fog(c: vec3<f32>, d: f32) -> vec3<f32> {
+    return mix(vec3<f32>(1.6, 0.36, 0.04), c, exp(-d * 1.1));
+}
+
 fn fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
     let d = length(rel);
     let dir = rel / max(d, 0.001);
     if F.weather.z > 1.5 {
-        return mix(vec3<f32>(1.6, 0.36, 0.04), c, exp(-d * 1.1));
+        return ember_fog(c, d);
     }
     if F.weather.z > 0.5 && rel.y <= F.r0.w {
         return water_fog(c, d, rel.y);
