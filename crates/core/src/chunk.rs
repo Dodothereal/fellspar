@@ -185,6 +185,77 @@ pub enum Light {
     /// Skylight only, two voxels per byte.
     Sun(Box<[u8; CS3 / 2]>),
     Full(Box<[u16; CS3]>),
+    /// Colour is often confined to a handful of horizontal rows. Dense
+    /// colour rows keep their original 16-bit samples; the remaining rows
+    /// keep four exact skylight samples per word.
+    Mixed(Box<MixedLight>),
+}
+
+/// A packed row address has 15 bits of word offset and one format bit.
+/// Even a completely wide section would need only 32,768 words.
+#[derive(Clone)]
+pub struct MixedLight {
+    rows: Box<[u16; CS2]>,
+    words: Box<[u16]>,
+}
+
+impl MixedLight {
+    const COLOR: u16 = 0x8000;
+
+    #[inline(always)]
+    fn get(&self, i: usize) -> u16 {
+        let row = self.rows[i / CS];
+        let x = i & (CS - 1);
+        let at = (row & !Self::COLOR) as usize;
+        if row & Self::COLOR != 0 {
+            self.words[at + x]
+        } else {
+            self.words[at + x / 4] >> ((x & 3) * 4) & 15
+        }
+    }
+
+    /// Keep a full-width colour row writable, and edit sun-only rows in place.
+    /// A newly placed coloured source can widen the section once.
+    #[inline]
+    fn set(&mut self, i: usize, value: u16) -> bool {
+        let row = self.rows[i / CS];
+        let x = i & (CS - 1);
+        let at = (row & !Self::COLOR) as usize;
+        if row & Self::COLOR != 0 {
+            self.words[at + x] = value;
+            true
+        } else if value < 16 {
+            let at = at + x / 4;
+            let sh = (x & 3) * 4;
+            self.words[at] = (self.words[at] & !(15 << sh)) | (value << sh);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn copy_row(&self, start: usize, out: &mut [u16]) {
+        if start % CS == 0 && out.len() == CS {
+            let row = self.rows[start / CS];
+            let at = (row & !Self::COLOR) as usize;
+            if row & Self::COLOR != 0 {
+                out.copy_from_slice(&self.words[at..at + CS]);
+            } else {
+                for (four, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&self.words[at..at + CS / 4]) {
+                    *four = [word & 15, word >> 4 & 15, word >> 8 & 15, word >> 12];
+                }
+            }
+        } else {
+            for (i, dst) in out.iter_mut().enumerate() {
+                *dst = self.get(start + i);
+            }
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + CS2 * 2 + self.words.len() * 2
+    }
 }
 
 impl Light {
@@ -195,6 +266,7 @@ impl Light {
             Light::Uniform(v) => *v,
             Light::Sun(b) => (b[i >> 1] >> ((i & 1) * 4) & 15) as u16,
             Light::Full(b) => b[i],
+            Light::Mixed(b) => b.get(i),
         }
     }
 
@@ -211,6 +283,16 @@ impl Light {
                 *self = Light::Sun(b);
             }
             Light::Full(b) => b[i] = v,
+            Light::Mixed(b) => {
+                if !b.set(i, v) {
+                    let mut full: Box<[u16; CS3]> = boxed();
+                    for (row, dst) in full.as_chunks_mut::<CS>().0.iter_mut().enumerate() {
+                        b.copy_row(row * CS, dst);
+                    }
+                    full[i] = v;
+                    *self = Light::Full(full);
+                }
+            }
             Light::Sun(b) if v < 16 => {
                 let sh = (i & 1) * 4;
                 b[i >> 1] = b[i >> 1] & !(15 << sh) | (v as u8) << sh;
@@ -224,7 +306,7 @@ impl Light {
                             *pair = [(p & 15) as u16, (p >> 4) as u16];
                         }
                     }
-                    Light::Full(_) => unreachable!(),
+                    Light::Full(_) | Light::Mixed(_) => unreachable!(),
                 }
                 w[i] = v;
                 *self = Light::Full(w);
@@ -253,7 +335,38 @@ impl Light {
         }
         let mut b: Box<[u16; CS3]> = boxed();
         b.copy_from_slice(src);
-        Light::Full(b)
+        Self::from_full(b)
+    }
+
+    /// Compact a generated colour field only when at least 8 KiB are saved.
+    /// Dense, multicoloured terrain keeps the original direct representation.
+    pub(crate) fn from_full(b: Box<[u16; CS3]>) -> Self {
+        let mut colored = [0u32; CS];
+        let mut count = 0;
+        for (i, row) in b.as_chunks::<CS>().0.iter().enumerate() {
+            if row.iter().fold(0u16, |a, v| a | v) > 15 {
+                colored[i / CS] |= 1 << (i % CS);
+                count += 1;
+            }
+        }
+        let words = CS3 / 4 + count * (CS - CS / 4);
+        if words * 2 + CS2 * 2 + std::mem::size_of::<MixedLight>() > CS3 * 2 - 8192 {
+            return Light::Full(b);
+        }
+        let mut rows = boxed();
+        let mut packed = Vec::with_capacity(words);
+        for (i, row) in b.as_chunks::<CS>().0.iter().enumerate() {
+            let at = packed.len() as u16;
+            if colored[i / CS] >> (i % CS) & 1 != 0 {
+                rows[i] = at | MixedLight::COLOR;
+                packed.extend_from_slice(row);
+            } else {
+                rows[i] = at;
+                packed.extend(row.as_chunks::<4>().0.iter().map(|p| p[0] | p[1] << 4 | p[2] << 8 | p[3] << 12));
+            }
+        }
+        debug_assert_eq!(packed.len(), words);
+        Light::Mixed(Box::new(MixedLight { rows, words: packed.into_boxed_slice() }))
     }
 
     #[inline(always)]
@@ -270,6 +383,7 @@ impl Light {
                 let n = out.len();
                 out.copy_from_slice(&b[start..start + n]);
             }
+            Light::Mixed(b) => b.copy_row(start, out),
         }
     }
 
@@ -278,6 +392,7 @@ impl Light {
             Light::Uniform(_) => 0,
             Light::Sun(_) => CS3 / 2,
             Light::Full(_) => CS3 * 2,
+            Light::Mixed(b) => b.heap_bytes(),
         }
     }
 }
@@ -392,6 +507,36 @@ mod tests {
         let mut row = [0u16; 32];
         l.copy_row(64, &mut row);
         assert_eq!(&row[..], &cells[64..96]);
+    }
+
+    #[test]
+    fn mixed_colour_rows_are_exact_and_widen_without_editing_a_shared_copy() {
+        let src: Vec<u16> = (0..CS3).map(|i| {
+            let sun = (i % 16) as u16;
+            if i / CS % 11 == 3 { sun | ((i % 255 + 1) as u16) << 4 } else { sun }
+        }).collect();
+        let shared = std::sync::Arc::new(Light::from_cells(&src));
+        assert!(matches!(&*shared, Light::Mixed(_)));
+        assert!(shared.heap_bytes() < CS3);
+        assert!((0..CS3).all(|i| shared.get(i) == src[i]));
+        for start in [0, 3, 10 * CS, 11 * CS, CS3 - CS] {
+            let mut row = [0u16; CS];
+            shared.copy_row(start, &mut row);
+            assert_eq!(row, src[start..start + CS]);
+        }
+        let mut changed = shared.clone();
+        let colored = 3 * CS + 1;
+        std::sync::Arc::make_mut(&mut changed).set(colored, 0xfeed);
+        std::sync::Arc::make_mut(&mut changed).set(1, 11);
+        assert!(matches!(&*changed, Light::Mixed(_)));
+        std::sync::Arc::make_mut(&mut changed).set(2, 0x1234);
+        assert!(matches!(&*changed, Light::Full(_)));
+        for i in 0..CS3 {
+            assert_eq!(shared.get(i), src[i]);
+            assert_eq!(changed.get(i), match i { i if i == colored => 0xfeed, 1 => 11, 2 => 0x1234, i => src[i] });
+        }
+        let dense: Vec<_> = (0..CS3).map(|i| 0xff00 | (i % 16) as u16).collect();
+        assert!(matches!(Light::from_cells(&dense), Light::Full(_)));
     }
 
     #[test]

@@ -462,12 +462,13 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
                             row[x] = sky_row[x * 2] | sky_row[x * 2 + 1] << 4;
                         }
                     }
-                    Light::Uniform(_) => unreachable!(),
+                    Light::Uniform(_) | Light::Mixed(_) => unreachable!(),
                 }
             }
         }
         let light = Arc::new(match data {
             Light::Full(b) if b[0] > SUN && b.iter().all(|&l| l == b[0]) => Light::Uniform(b[0]),
+            Light::Full(b) => Light::from_full(b),
             Light::Sun(b) if b[0] >> 4 == b[0] & 15 && is_uniform(&b[..]) => Light::Uniform((b[0] & 15) as u16),
             data => data,
         });
