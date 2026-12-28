@@ -1,6 +1,7 @@
 mod dive_bench;
 mod water;
 mod quality_oracle;
+mod shoreline;
 
 use super::*;
 use glam::DVec3;
