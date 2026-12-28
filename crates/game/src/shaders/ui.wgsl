@@ -40,6 +40,8 @@ struct VOut {
     @location(5) @interpolate(flat) lod: f32,
 };
 
+@group(0) @binding(6) var stamps: texture_2d<u32>;
+
 @vertex
 fn vs_ui(@builtin(vertex_index) v: u32, q: Quad) -> VOut {
     let c = vec2<f32>(f32(v & 1u), f32(v >> 1u));
@@ -48,7 +50,7 @@ fn vs_ui(@builtin(vertex_index) v: u32, q: Quad) -> VOut {
     o.kind = q.kind;
     o.id = q.data.x;
     var p = q.origin + c * q.size;
-    if q.kind == 1u || q.kind == 7u {
+    if q.kind == 1u || q.kind == 7u || q.kind == 8u {
         // Pixel runs and glyphs are already clipped to whole pixels.
         o.uv = vec2<f32>(q.data) + c * q.size;
     } else {
@@ -124,6 +126,10 @@ fn key_face(it: Item, p: vec2<f32>, face: vec4<f32>) -> vec4<f32> {
 @fragment
 fn fs_ui(i: VOut) -> @location(0) vec4<f32> {
     var fill = i.fill;
+    if i.kind == 8u {
+        let c = rgba(textureLoad(stamps, vec2<i32>(i.uv), 0).r);
+        return vec4<f32>(c.rgb * c.a, c.a);
+    }
     if i.kind == 7u {
         return vec4<f32>(fill.rgb * fill.a, fill.a);
     }

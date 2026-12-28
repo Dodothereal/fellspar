@@ -951,10 +951,8 @@ fn others(v: &Volume, w: &mut Work) {
 
 /// Conservative face-to-face visibility on a grid of 4³ cells.
 fn links(opaque: &[u64]) -> Links {
-    let mut open = [0u8; 64];
-    let mut all_open = true;
-    let mut none_open = true;
-    for cy in 0..8 {
+    let mut open = [0u64; 8];
+    for (cy, plane) in open.iter_mut().enumerate() {
         for cz in 0..8 {
             let mut full = !0u64;
             for y in 0..4 {
@@ -963,54 +961,67 @@ fn links(opaque: &[u64]) -> Links {
                 }
             }
             let full = (full >> 1) as u32;
-            let mut bits = 0u8;
             for cx in 0..8 {
-                bits |= ((full >> (cx * 4) & 15 != 15) as u8) << cx;
+                *plane |= ((full >> (cx * 4) & 15 != 15) as u64) << (cz * 8 + cx);
             }
-            open[cy * 8 + cz] = bits;
-            all_open &= bits == 0xFF;
-            none_open &= bits == 0;
         }
     }
-    if all_open {
-        return Links::ALL;
-    }
-    let mut out = Links::default();
-    if none_open {
-        return out;
-    }
-    let mut stack = [0u16; 512];
-    for start in 0..512usize {
-        let (row, x) = (start >> 3, start & 7);
-        if open[row] >> x & 1 == 0 {
-            continue;
-        }
-        let mut faces = 0u8;
-        let mut n = 1;
-        stack[0] = start as u16;
-        open[row] &= !(1 << x);
-        while n > 0 {
-            n -= 1;
-            let c = stack[n] as usize;
-            let (cx, cz, cy) = (c & 7, c >> 3 & 7, c >> 6);
-            faces |= ((cx == 7) as u8) | ((cx == 0) as u8) << 1 | ((cy == 7) as u8) << 2 | ((cy == 0) as u8) << 3 | ((cz == 7) as u8) << 4 | ((cz == 0) as u8) << 5;
-            let mut go = |ok: bool, t: usize| {
-                if ok && open[t >> 3] >> (t & 7) & 1 != 0 {
-                    open[t >> 3] &= !(1 << (t & 7));
-                    stack[n] = t as u16;
-                    n += 1;
+    if open == [u64::MAX; 8] { return Links::ALL; }
+    connected_faces(open)
+}
+
+// An entire 8×8 horizontal slice fits in a word. Flood each reachable
+// component across slices instead of visiting six neighbours per cell.
+// Sealed internal pockets cannot touch a section face, so never seed one.
+fn connected_faces(mut open: [u64; 8]) -> Links {
+    const WEST: u64 = 0x0101_0101_0101_0101;
+    const EAST: u64 = WEST << 7;
+    const NORTH: u64 = 0xff;
+    const SOUTH: u64 = NORTH << 56;
+    const EDGES: u64 = WEST | EAST | NORTH | SOUTH;
+    let mut links = Links::default();
+    for y0 in 0..8 {
+        let boundary = if y0 == 0 || y0 == 7 { u64::MAX } else { EDGES };
+        while open[y0] & boundary != 0 {
+            let mut reached = [0u64; 8];
+            reached[y0] = 1 << (open[y0] & boundary).trailing_zeros();
+            let mut work = 1u8 << y0;
+            let mut faces = 0u8;
+            while work != 0 {
+                let y = work.trailing_zeros() as usize;
+                work &= work - 1;
+                let mut bits = std::mem::take(&mut reached[y]);
+                let available = open[y];
+                loop {
+                    let adjacent = ((bits & !EAST) << 1) | ((bits & !WEST) >> 1) | (bits << 8) | (bits >> 8);
+                    let next = bits | (adjacent & available);
+                    if next == bits { break; }
+                    bits = next;
                 }
-            };
-            go(cx < 7, c + 1);
-            go(cx > 0, c.wrapping_sub(1));
-            go(cz < 7, c + 8);
-            go(cz > 0, c.wrapping_sub(8));
-            go(cy < 7, c + 64);
-            go(cy > 0, c.wrapping_sub(64));
+                open[y] &= !bits;
+                faces |= ((bits & EAST != 0) as u8)
+                    | ((bits & WEST != 0) as u8) << 1
+                    | ((y == 7) as u8) << 2
+                    | ((y == 0) as u8) << 3
+                    | ((bits & SOUTH != 0) as u8) << 4
+                    | ((bits & NORTH != 0) as u8) << 5;
+                if faces == 63 {
+                    return Links::ALL;
+                }
+                let mut spread = |to: usize| {
+                    let next = bits & open[to];
+                    if next != 0 {
+                        reached[to] |= next;
+                        work |= 1 << to;
+                    }
+                };
+                if y > 0 { spread(y - 1); }
+                if y < 7 { spread(y + 1); }
+            }
+            links.join(faces);
         }
-        out.join(faces);
     }
-    out
+    links
 }
 
 /// Mesh every section of a distant column. Returns coarse section index and mesh.
@@ -1456,6 +1467,49 @@ mod tests {
         assert_eq!(tops.len(), 3);
         for (q, light) in tops.iter().zip([10, 15, 10]) {
             assert_eq!(q.light, [light | light << 16; 2]);
+        }
+    }
+
+
+    #[test]
+    fn visibility_matches_independent_cell_flood() {
+        fn reference(open: [u64; 8]) -> Links {
+            let mut seen = [false; 512];
+            let mut links = Links::default();
+            for seed in 0..512 {
+                if seen[seed] || open[seed / 64] >> (seed % 64) & 1 == 0 { continue; }
+                let mut todo = vec![seed];
+                seen[seed] = true;
+                let mut faces = 0u8;
+                while let Some(i) = todo.pop() {
+                    let (x, z, y) = ((i & 7) as i32, ((i >> 3) & 7) as i32, (i >> 6) as i32);
+                    for (face, (dx, dy, dz)) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)].into_iter().enumerate() {
+                        let (x, y, z) = (x + dx, y + dy, z + dz);
+                        if !((0..8).contains(&x) && (0..8).contains(&y) && (0..8).contains(&z)) {
+                            faces |= 1 << face;
+                        } else {
+                            let j = ((y * 8 + z) * 8 + x) as usize;
+                            if !seen[j] && open[j / 64] >> (j % 64) & 1 != 0 {
+                                seen[j] = true;
+                                todo.push(j);
+                            }
+                        }
+                    }
+                }
+                links.join(faces);
+            }
+            links
+        }
+        let mut state = 0xe7fb_16a9u32;
+        for i in 0..768 {
+            let threshold = (i % 33) as u32;
+            let open = std::array::from_fn(|_| (0..64).fold(0, |row, x| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                row | (u64::from(state >> 27 < threshold) << x)
+            }));
+            assert_eq!(connected_faces(open), reference(open), "lattice {i}");
         }
     }
 

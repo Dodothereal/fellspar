@@ -36,8 +36,15 @@ fn rgb(c: vec3<f32>) -> vec3<f32> {
 fn squash(c: vec3<f32>) -> vec3<f32> { return c / (1.0 + lum(c)); }
 fn unsquash(c: vec3<f32>) -> vec3<f32> { return c / max(1.0 - lum(c), 1e-4); }
 
+// History alpha says what a pixel showed: 0 for land and sky, above 0 for a
+// hand (its depth) or an animal, and this small negative value for water.
+// A blend of land and water can then never pass for a hand or an animal.
+const WATER_TAG: f32 = -0.01;
+
+struct Past { color: vec4<f32>, lowest: f32 };
+
 // Sharper than bilinear history lookup, five taps.
-fn history(uv: vec2<f32>, subject: bool) -> vec4<f32> {
+fn history(uv: vec2<f32>, subject: bool) -> Past {
     let size = F.viewport.xy;
     let p = uv * size;
     let c = floor(p - 0.5) + 0.5;
@@ -65,7 +72,20 @@ fn history(uv: vec2<f32>, subject: bool) -> vec4<f32> {
     // Reject a landscape sample if any tap touched a hand or animal.
     let outer = max(max(left.a, right.a), max(up.a, down.a));
     let tag = select(max(center.a, outer), center.a, subject);
-    return vec4<f32>(max(s.rgb / s.w, vec3<f32>(0.0)), tag);
+    let lowest = min(center.a, min(min(left.a, right.a), min(up.a, down.a)));
+    return Past(vec4<f32>(max(s.rgb / s.w, vec3<f32>(0.0)), tag), lowest);
+}
+
+fn is_water(marker: f32) -> bool { return marker > 0.1 && marker < 0.5; }
+
+// Whether the waterline crosses the 3x3 neighbourhood of this pixel. An edge
+// that separates any neighbour from the centre also separates a corner.
+fn at_waterline(lo: vec2<i32>, hi: vec2<i32>, water: bool) -> bool {
+    let corners = vec4<f32>(
+        textureLoad(layer_tex, lo, 0).r, textureLoad(layer_tex, vec2<i32>(hi.x, lo.y), 0).r,
+        textureLoad(layer_tex, vec2<i32>(lo.x, hi.y), 0).r, textureLoad(layer_tex, hi, 0).r);
+    let wet = (corners > vec4<f32>(0.1)) & (corners < vec4<f32>(0.5));
+    return any(wet != vec4<bool>(water));
 }
 
 @fragment
@@ -85,9 +105,18 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     // The marker for moving world geometry sits outside both the hand's
     // depth interval (0, 1] and the background (0). Keep the old tags
     // readable even if the last moving object left the screen this frame.
-    let moving = (F.frame_index.w >> 8u) != 0u && textureLoad(layer_tex, px, 0).r > 0.5;
-    let grip = select(0.0, max(0.0, (depth - 0.92) * 12.5), has_hand && !moving);
-    let tag = select(grip, 2.0, moving);
+    // Water is not the opaque surface behind it. The renderer writes a
+    // separate semantic marker only where a water fragment actually passes
+    // depth. Keep water history distinct from terrain, hands and wildlife.
+    var marker = 0.0;
+    if (F.frame_index.w >> 8u) != 0u || (F.frame_index.w & 64u) != 0u {
+        marker = textureLoad(layer_tex, px, 0).r;
+    }
+    let moving = marker > 0.5;
+    let sea = (F.frame_index.w & 64u) != 0u;
+    let water = sea && is_water(marker);
+    let grip = select(0.0, max(0.0, (depth - 0.92) * 12.5), has_hand && !moving && !water);
+    let tag = select(select(grip, 2.0, moving), WATER_TAG, water);
     if F.frame_index.y == 0u { return vec4<f32>(cur, tag); }
 
     let x0 = max(px.x - 1, 0);
@@ -97,9 +126,12 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     var blend = 0.07;
     var valid = true;
     var prev: vec4<f32>;
-    if F.jitter.w > 0.5 && grip == 0.0 {
+    var lowest = 0.0;
+    let still = F.jitter.w > 0.5;
+    if still && grip == 0.0 {
         // With identical views, the cubic filter lands on the texel centre.
         prev = textureLoad(aux, px, 0);
+        lowest = prev.a;
     } else {
         let ndc = i.uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
         var q: vec4<f32>;
@@ -122,7 +154,9 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
         if q.w <= 0.0 || any(here < vec2<f32>(0.0)) || any(here > vec2<f32>(1.0)) {
             valid = false;
         } else {
-            prev = history(here, tag > 0.0);
+            let past = history(here, tag > 0.0);
+            prev = past.color;
+            lowest = past.lowest;
             let speed = length((here - i.uv) * F.viewport.xy);
             if grip > 0.0 {
                 let expected = q.z / q.w;
@@ -138,8 +172,17 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
         // the centre tap still covers the subject.
         valid = valid && prev.a > 1.95;
         blend = 0.45;
-    } else if tag == 0.0 && prev.a > 0.0 {
-        valid = false;
+    } else if grip == 0.0 {
+        // Land and water both reject the colour of an old hand or animal.
+        if prev.a > 0.0 { valid = false; }
+        // Water uncovered by a passing bank must not inherit its colour,
+        // nor the bank that of the water. The jittered waterline itself
+        // alternates between the two and needs its history to hold still.
+        var mixed = lowest < WATER_TAG * 0.02;
+        if water { mixed = prev.a > WATER_TAG * 0.98; }
+        if valid && !still && mixed {
+            valid = sea && at_waterline(vec2<i32>(x0, y0), vec2<i32>(x1, y1), water);
+        }
     }
 
     // Two horizontally adjacent pixels share two columns of their

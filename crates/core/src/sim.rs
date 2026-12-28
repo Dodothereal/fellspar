@@ -156,6 +156,23 @@ pub struct SimStats {
     pub micros: u32,
 }
 
+/// No mutation occurs during this query. Interior positions can share one
+/// column borrow for the centre, six faces and eight slope neighbours.
+fn resonance_near(w: &World, p: Pos) -> bool {
+    let (lx,lz) = (p.0 as usize & (CS-1), p.2 as usize & (CS-1));
+    let local = if (1..CS-1).contains(&lx) && (1..CS-1).contains(&lz) { w.column(p.0,p.2) } else { None };
+    let get = |x:i32,y:i32,z:i32| {
+        if let Some(c) = local {
+            id_of(c.col.get((lx as i32+x) as usize,p.1+y,(lz as i32+z) as usize))
+        } else {
+            id_of(w.get(p.0+x,p.1+y,p.2+z))
+        }
+    };
+    block::resonant(get(0,0,0))
+        || FACE_DIR.iter().any(|d| block::resonant(get(d[0],d[1],d[2])))
+        || [(1,0),(-1,0),(0,1),(0,-1)].iter().any(|&(x,z)| [-1,1].iter().any(|&y| get(x,y,z)==id::FILAMENT))
+}
+
 impl Sim {
     pub fn new(world: World, player: Player) -> Sim {
         let seed = world.generator.seed ^ 0xD1CE;
@@ -208,6 +225,7 @@ impl Sim {
     /// Advance one twentieth of a second.
     pub fn step(&mut self) {
         let t0 = std::time::Instant::now();
+        self.world.begin_edit_marks();
         self.tick += 1;
         if self.rules.clock {
             self.days += DT / DAY_SECONDS;
@@ -234,6 +252,7 @@ impl Sim {
         if self.tick.is_multiple_of(5) {
             self.tread();
         }
+        self.world.end_edit_marks();
         self.stats.creatures = self.creatures.len() as u32;
         self.stats.micros = t0.elapsed().as_micros() as u32;
     }
@@ -297,12 +316,7 @@ impl Sim {
                     self.schedule(q, 5);
                 }
             }
-            let near = |w: &World| {
-                block::resonant(id_of(w.get(p.0, p.1, p.2)))
-                    || FACE_DIR.iter().any(|d| block::resonant(id_of(w.get(p.0 + d[0], p.1 + d[1], p.2 + d[2]))))
-                    || [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(x, z)| [-1, 1].iter().any(|&y| id_of(w.get(p.0 + x, p.1 + y, p.2 + z)) == id::FILAMENT))
-            };
-            if near(&self.world) {
+            if resonance_near(&self.world, p) {
                 resonance::update(&mut self.world, p, &mut fx);
             }
         }
@@ -325,11 +339,18 @@ impl Sim {
 
     /// Drop things that lost what they stood on.
     fn support(&mut self, p: Pos, s: State) {
-        if s == 0 || !self.world.ready(p.0, p.2) {
-            return;
-        }
+        if s == 0 { return; }
         let r = reg();
         let d = r.def(s);
+        let i = id_of(s);
+        // The huge majority of changed neighbours are ordinary terrain,
+        // solid construction or fluid; none of those has a support rule.
+        // Return before even looking up their column or the block below.
+        if !d.falls && !d.needs_floor
+            && !matches!(d.shape, Shape::Model(Model::Ladder | Model::Wick | Model::Door))
+            && !matches!(i, id::WAYSTONE | id::WAYSTONE_TOP | id::MIREPAD)
+        { return; }
+        if !self.world.ready(p.0, p.2) { return; }
         let below = self.world.get(p.0, p.1 - 1, p.2);
         if d.falls && !r.solid(below) && !matches!(r.def(below).shape, Shape::Leaves) {
             self.world.set(p.0, p.1, p.2, id::AIR);
@@ -337,7 +358,6 @@ impl Sim {
             self.creatures.push(c);
             return;
         }
-        let i = id_of(s);
         let holds = if d.needs_floor {
             match i {
                 id::HANGING_VINE => id_of(self.world.get(p.0, p.1 + 1, p.2)) == i || r.solid(self.world.get(p.0, p.1 + 1, p.2)),
@@ -438,7 +458,7 @@ impl Sim {
                 self.release_treadle(p, s);
                 continue;
             }
-            if resonance::tick_around(&mut self.world, p, &mut fx, |q, state| {
+            if block::resonant(id_of(s)) && resonance::tick_around(&mut self.world, p, &mut fx, |q, state| {
                 obstructed(&self.player, &self.creatures, q, state)
             }) {
                 continue;
@@ -460,22 +480,40 @@ impl Sim {
         self.effects(fx);
     }
 
-    /// Random growth and decay around the player.
+    /// Follow the original tick and position order. Most random draws simply
+    /// hit rock, air or healthy ground cover. Inspect consecutive no-op draws
+    /// from a single borrowed column. Reacquire after a real update: its
+    /// height map or even the PRNG seed may have changed.
     fn grow(&mut self) {
         let c = ColPos::of_block(self.player.pos.x.floor() as i32, self.player.pos.z.floor() as i32);
+        let r = reg();
         for dz in -4..=4 {
             for dx in -4..=4 {
                 let p = c.offset(dx, dz);
-                if self.world.columns.get(&p).is_none_or(|l| l.light.is_none()) {
-                    continue;
-                }
-                // A few cells near the surface and a few anywhere.
-                for k in 0..3 {
-                    let h = mix(p.x, k + (self.tick as i32) * 7, p.z, self.seed);
-                    let (x, z) = (p.x * 32 + (h & 31) as i32, p.z * 32 + (h >> 5 & 31) as i32);
-                    let top = self.world.sky_at(x, z);
-                    let y = if k < 2 { top - 1 + (h >> 10 & 3) as i32 - 1 } else { Y_MIN + 6 + (h >> 10) as i32 % (top - Y_MIN).max(8) };
-                    self.random_tick(x, y, z, h >> 16);
+                let mut k = 0;
+                while k < 3 {
+                    let Some(loaded) = self.world.columns.get(&p).filter(|l| l.light.is_some()) else { break };
+                    let col = &loaded.col;
+                    let update = (k..3).find_map(|sample| {
+                        k = sample + 1;
+                        let h = mix(p.x, sample + self.tick as i32 * 7, p.z, self.seed);
+                        let (lx, lz) = ((h & 31) as usize, (h >> 5 & 31) as usize);
+                        let top = col.sky[lz * CS + lx] as i32;
+                        let y = if sample < 2 { top - 1 + (h >> 10 & 3) as i32 - 1 } else { Y_MIN + 6 + (h >> 10) as i32 % (top - Y_MIN).max(8) };
+                        let i = id_of(col.get(lx, y, lz));
+                        let needs_update = match i {
+                            id::BARLEY | id::EMBERROOT | id::BLUEBEAN | id::TILLED | id::TILLED_WET => true,
+                            id::LOAM => r.absorb[id_of(col.get(lx, y+1, lz)) as usize] == 0,
+                            id::SUN_SWARD..=id::SNOW_SWARD => {
+                                let up = col.get(lx, y+1, lz);
+                                r.opaque(up) || crate::mesh::fluid_in(up).is_some()
+                            },
+                            id::LANTERN_LEAF | id::DUSK_LEAF | id::CINDER_LEAF | id::RIME_LEAF | id::FEN_LEAF => loaded.edited != 0,
+                            _ => false,
+                        };
+                        needs_update.then_some((p.x * 32 + lx as i32, y, p.z * 32 + lz as i32, h >> 16))
+                    });
+                    if let Some((x,y,z,h)) = update { self.random_tick(x,y,z,h); }
                 }
             }
         }
@@ -524,23 +562,51 @@ impl Sim {
         }
     }
 
-    /// Whether leaves reach timber within six steps.
+    /// An edited leaf survives if timber (or the unknown world boundary)
+    /// touches any of the leaves reachable in seven steps. Mark each queried
+    /// cell, including empty cells, before reading it. The bounded diamond
+    /// holds 575 queue entries; the one-cell apron also fits in 17³ bits.
     fn leaf_is_fed(&self, x: i32, y: i32, z: i32) -> bool {
-        let leaf = |s: State| reg().flags(s) & block::F_LEAVES != 0;
-        let mut seen = FxHashSet::default();
-        let mut q = std::collections::VecDeque::from([((x, y, z), 0)]);
-        seen.insert((x, y, z));
-        while let Some((p, d)) = q.pop_front() {
-            for f in FACE_DIR {
-                let n = (p.0 + f[0], p.1 + f[1], p.2 + f[2]);
-                let s = self.world.get(n.0, n.1, n.2);
-                if recipe::LOGS.contains(&id_of(s)) || id_of(s) == id::UNDERBONE {
-                    return true;
-                }
-                if d < 7 && leaf(s) && seen.insert(n) {
-                    q.push_back((n, d + 1));
+        const SIDE: usize = 17;
+        const PLANE: usize = SIDE * SIDE;
+        const CENTER: usize = 8 * (1 + SIDE + PLANE);
+        let mut seen = [0u64; (SIDE * PLANE).div_ceil(64)];
+        let mut queue = [0u16; 575];
+        queue[0] = CENTER as u16;
+        seen[CENTER / 64] |= 1 << (CENTER & 63);
+        let (mut begin, mut end) = (0, 1);
+        // 17×17 horizontal extent spans at most four 32×32 columns.
+        let base = ColPos::of_block(x.wrapping_sub(8), z.wrapping_sub(8));
+        let far = ColPos::of_block(x.wrapping_add(8), z.wrapping_add(8));
+        let cols: [Option<&Column>; 4] = std::array::from_fn(|i| {
+            let p = ColPos::new(if i & 1 == 0 { base.x } else { far.x }, if i < 2 { base.z } else { far.z });
+            self.world.columns.get(&p).map(|l| l.col.as_ref())
+        });
+        let r = reg();
+        for depth in 0..=7 {
+            let count = end;
+            for k in begin..count {
+                let p = queue[k] as usize;
+                for n in [p+1,p-1,p+SIDE,p-SIDE,p+PLANE,p-PLANE] {
+                    let bit = 1u64 << (n & 63);
+                    if seen[n / 64] & bit != 0 { continue; }
+                    seen[n / 64] |= bit;
+                    let u = x.wrapping_add((n % SIDE) as i32 - 8);
+                    let v = z.wrapping_add((n / PLANE) as i32 - 8);
+                    let j = y.wrapping_add((n / SIDE % SIDE) as i32 - 8);
+                    let col = usize::from((u >> 5) != base.x) | (usize::from((v >> 5) != base.z) << 1);
+                    let s = if j >= Y_MAX { id::AIR } else {
+                        cols[col].map_or(id::UNDERBONE, |c| c.get((u & 31) as usize,j,(v & 31) as usize))
+                    };
+                    if id_of(s) == id::UNDERBONE || recipe::LOGS.contains(&id_of(s)) { return true; }
+                    if depth < 7 && r.flags(s) & block::F_LEAVES != 0 {
+                        queue[end] = n as u16;
+                        end += 1;
+                    }
                 }
             }
+            if end == count { break; }
+            begin = count;
         }
         false
     }
@@ -605,7 +671,7 @@ impl Sim {
 
     fn live(&mut self) {
         if self.tick.is_multiple_of(8) && self.creatures.iter().any(|c| c.kind.traits().hostile) {
-            self.flow.rebuild(&self.world, self.player.pos);
+            self.flow.rebuild_if_changed(&self.world, self.player.pos);
         }
         let deeds = {
             let s = Scene {
@@ -774,7 +840,9 @@ impl Sim {
         self.creature_at(self.target().as_ref())
     }
 
-    fn creature_at(&self, block: Option<&Hit>) -> Option<usize> {
+    /// Use a block pick taken from this same player/world state, so the HUD and
+    /// outline share one ray without letting attacks use stale results.
+    pub fn creature_at(&self, block: Option<&Hit>) -> Option<usize> {
         let limit = block.map_or(4.2, |h| h.distance.min(4.2));
         let (eye, d) = (self.player.eye(), self.player.look() * limit);
         let mut best: Option<(f64, usize)> = None;
@@ -1324,15 +1392,36 @@ impl Sim {
     pub fn stations(&self) -> Vec<Station> {
         let c = self.player.pos.floor().as_ivec3();
         let mut found = vec![Station::Hand];
-        for y in -2..=3 {
-            for z in -5..=5 {
-                for x in -5..=5 {
-                    let i = id_of(self.world.get(c.x + x, c.y + y, c.z + z));
-                    for s in [Station::Bench, Station::Loom, Station::Anvil] {
-                        if s.block() == Some(i) && !found.contains(&s) {
-                            found.push(s);
-                        }
+        let mut visit = |state: State| {
+            let station = match id_of(state) {
+                id::WORKBENCH => Station::Bench,
+                id::LOOM => Station::Loom,
+                id::ANVIL => Station::Anvil,
+                _ => return false,
+            };
+            if !found.contains(&station) { found.push(station); }
+            found.len() == 4
+        };
+        // Scan the same y/z/x order as before, but resolve each short row
+        // only at column boundaries. Uniform runs can contain at most one
+        // station type, and absent columns/out-of-world cells contain none.
+        for y in c.y - 2..=c.y + 3 {
+            let Some(section) = section_of(y) else { continue };
+            for z in c.z - 5..=c.z + 5 {
+                let mut x = c.x - 5;
+                while x <= c.x + 5 {
+                    let end = (x | 31).min(c.x + 5);
+                    if let Some(col) = self.world.column(x, z) {
+                        let base = vi((x & 31) as usize, (y & 31) as usize, (z & 31) as usize);
+                        let range = base..base + (end - x + 1) as usize;
+                        let all = match col.col.blocks[section].as_ref() {
+                            Blocks::Uniform(state) => visit(*state),
+                            Blocks::Byte(blocks) => blocks[range].iter().any(|&s| visit(s as State)),
+                            Blocks::Wide(blocks) => blocks[range].iter().any(|&s| visit(s)),
+                        };
+                        if all { return found; }
                     }
+                    x = end + 1;
                 }
             }
         }
@@ -1440,6 +1529,75 @@ mod tests {
         let d = at - s.player.eye();
         s.player.yaw = d.x.atan2(-d.z) as f32;
         s.player.pitch = (d.y / d.length()).asin() as f32;
+    }
+
+    fn unbatched_stations(s: &Sim) -> Vec<Station> {
+        let c = s.player.pos.floor().as_ivec3();
+        let mut found = vec![Station::Hand];
+        for y in -2..=3 {
+            for z in -5..=5 {
+                for x in -5..=5 {
+                    let i = id_of(s.world.get(c.x+x, c.y+y, c.z+z));
+                    for station in [Station::Bench, Station::Loom, Station::Anvil] {
+                        if station.block() == Some(i) && !found.contains(&station) { found.push(station); }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn nearby_station_spans_keep_exact_scan_order() {
+        let mut s = sim();
+        let kinds = [id::ANVIL, id::WORKBENCH, id::LOOM];
+        for i in -28i32..36 {
+            let x = i * 2;
+            let y = i.rem_euclid(5) - 2;
+            let z = i * 7 % 33;
+            s.world.set(x, y, z, with_meta(kinds[i.rem_euclid(3) as usize], i.rem_euclid(4) as u16));
+        }
+        // Force a uniform section, mixed byte and wide sections, unlit and
+        // absent columns, and the world edge. Preserve world.get semantics
+        // (even unlit columns can contain a station).
+        s.world.columns.get_mut(&ColPos::new(1,-1)).unwrap().col = {
+            let mut col = (*s.world.columns[&ColPos::new(1,-1)].col).clone();
+            col.blocks[section_of(0).unwrap()] = std::sync::Arc::new(Blocks::Uniform(id::LOOM));
+            std::sync::Arc::new(col)
+        };
+        s.world.columns.get_mut(&ColPos::new(-1,0)).unwrap().light = None;
+        s.world.columns.remove(&ColPos::new(0,0));
+        for z in [-70.0,-32.1,-31.0,-0.01,0.2,15.2,31.9,32.1,70.0] {
+            for x in [-70.2,-32.1,-0.001,0.2,17.4,31.2,32.1,40.5,72.0] {
+                for y in [Y_MIN as f64, -32.0,-2.0,0.4,3.8,31.3,Y_MAX as f64] {
+                    s.player.pos = DVec3::new(x,y,z);
+                    assert_eq!(s.stations(), unbatched_stations(&s), "station discovery at {}", s.player.pos);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated paired station query measurement"]
+    fn measure_station_spans() {
+        let mut s = sim();
+        s.player.pos = DVec3::new(31.5, 0.0, 31.5);
+        for (x,y,z,block) in [(31,1,29,id::ANVIL),(32,0,31,id::WORKBENCH),(27,2,35,id::LOOM)] {
+            s.world.set(x,y,z,block);
+        }
+        for pass in 0..4 {
+            for retained in if pass % 2 == 0 { [false,true] } else { [true,false] } {
+                let mut time = Vec::new();
+                for i in 0..1002 {
+                    s.player.pos.x = 29.5 + (i % 7) as f64;
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(if retained { s.stations() } else { unbatched_stations(&s) });
+                    if i >= 2 { time.push(start.elapsed().as_nanos()); }
+                }
+                time.sort_unstable();
+                println!("stations pass={pass} spans={retained} p50_us={:.3} p99_us={:.3}", time[500] as f64/1000., time[990] as f64/1000.);
+            }
+        }
     }
 
     #[test]
@@ -1817,3 +1975,9 @@ mod tests {
         assert!(s.player.pack.slots[0].is_empty());
     }
 }
+
+#[cfg(test)]
+mod growth_tests;
+
+#[cfg(test)]
+mod runtime_v4_tests;

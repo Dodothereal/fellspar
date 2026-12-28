@@ -36,6 +36,7 @@ impl Level {
 pub(super) enum Pool {
     #[default]
     Dry,
+    Sides,
     Flat(Level),
     Layers(Box<[Level]>),
 }
@@ -46,9 +47,12 @@ impl Pool {
     pub fn from_mesh(mesh: &SectionMesh, node: Node, sy: i32) -> Self {
         let scale = (1 << node.level) as f32 * 0.125;
         let mut first = Level::default();
+        let mut water = false;
         let mut rest = Vec::<Level>::new();
         for q in &mesh.quads[mesh.start[G_BLEND] as usize..] {
-            if q.face() != 2 || q.tex() != Tex::Water as u32 { continue; }
+            if q.tex() != Tex::Water as u32 { continue; }
+            water = true;
+            if q.face() != 2 { continue; }
             let [x, y, z] = q.origin();
             let height = (sy * node.size()) as f32 + y as f32 * scale
                 - if node.level > 0 { 0.125 } else { 0.0 };
@@ -72,26 +76,54 @@ impl Pool {
             level.min = level.min.min(min);
             level.max = level.max.max(max);
         }
-        if first.area == 0.0 { return Self::Dry; }
+        if first.area == 0.0 { return if water { Self::Sides } else { Self::Dry }; }
         if rest.is_empty() { return Self::Flat(first); }
         rest.push(first);
         Self::Layers(rest.into_boxed_slice())
     }
 
+    pub(super) fn has_water(&self) -> bool { !matches!(self, Self::Dry) }
+
     fn levels(&self) -> &[Level] {
         match self {
-            Self::Dry => &[],
+            Self::Dry | Self::Sides => &[],
             Self::Flat(level) => std::slice::from_ref(level),
             Self::Layers(levels) => levels,
         }
     }
 }
 
+/// Picks the surface to mirror among the visible pools.
+#[derive(Default)]
+struct Choice {
+    plane: Option<f32>,
+    best: f32,
+    near: Vec<f32>,
+}
+
+impl Choice {
+    fn add(&mut self, height: f32, area: f32, d2: f32) {
+        if d2 < 24.0 * 24.0 && !self.near.contains(&height) { self.near.push(height); }
+        let area = area / (d2 + area * 0.25);
+        if area > self.best {
+            self.best = area;
+            self.plane = Some(height);
+        }
+    }
+
+    /// Close visible water needs the actual moving virtual eye. Far pools
+    /// reuse the guarded cached image. A nearby puddle at another height
+    /// never samples this mirror, so it must not force a new capture of
+    /// the chosen plane on every frame.
+    fn close(&self) -> bool {
+        self.plane.is_some_and(|h| self.near.contains(&h))
+    }
+}
+
 impl Terrain {
-    pub(super) fn dominant_pool(&self, v: &ViewSet) -> (Option<f32>, bool) {
+    pub(super) fn dominant_pool(&self, v: &ViewSet) -> (Option<f32>, bool, bool) {
         let y = v.cam_block.y as f32 + v.cam_frac.y;
-        let mut plane = None;
-        let mut best = 0.0;
+        let mut choice = Choice::default();
         let mut local = false;
         for &(_, i) in self.visibility.blend.iter().rev() {
             let item = &self.items[i as usize];
@@ -108,14 +140,10 @@ impl Terrain {
                 // Wildlife is drawn within 150 blocks. A distant sea cannot
                 // reflect any of it, so it needs no dynamic layer.
                 local |= d2 < 156.0 * 156.0;
-                let area = pool.area / (d2 + pool.area * 0.25);
-                if area > best {
-                    best = area;
-                    plane = Some(pool.height);
-                }
+                choice.add(pool.height, pool.area, d2);
             }
         }
-        (plane, local)
+        (choice.plane, local, choice.close())
     }
 }
 
@@ -198,6 +226,18 @@ mod tests {
         let pool = pools.levels().iter().find(|l| l.height > 4.0).unwrap();
         assert_eq!(sea.distance2(origin, 6.0, &view), None);
         assert_eq!(pool.distance2(origin, 6.0, &view), Some(1.0 + 1.125 * 1.125));
+    }
+
+    #[test]
+    fn a_puddle_at_another_height_does_not_make_the_mirrored_sea_close() {
+        let mut c = Choice::default();
+        c.add(3.875, 1.0, 20.0 * 20.0);
+        c.add(-0.125, 1024.0, 40.0 * 40.0);
+        assert_eq!((c.plane, c.close()), (Some(-0.125), false));
+        // Another section of the same sea reaches the observer.
+        c.add(-0.125, 16.0, 23.0 * 23.0);
+        assert_eq!((c.plane, c.close()), (Some(-0.125), true));
+        assert!(!Choice::default().close());
     }
 
     #[test]

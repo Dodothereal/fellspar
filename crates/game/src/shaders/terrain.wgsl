@@ -2,6 +2,7 @@
 @group(1) @binding(5) var surface_tex: texture_2d_array<f32>;
 @group(1) @binding(6) var tex_smp: sampler;
 @group(1) @binding(7) var far_smp: sampler;
+@group(1) @binding(8) var oblique_smp: sampler;
 
 // Everything else is rebuilt per pixel, see `rel_of`.
 struct VOut {
@@ -127,7 +128,17 @@ fn distant_light(i: Pixel, n: vec3<f32>, glow: f32) -> vec3<f32> {
     return amb * i.ao + sun * mix(i.ao, 1.0, 0.6) + block * mix(i.ao, 1.0, 0.25) + glow * mix(2.6, 1.05, F.sun_dir.w * sky);
 }
 
-fn surface(i: Pixel, col: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f32>, hash: f32, footprint: f32) -> vec4<f32> {
+// Trilinear filtering uses the long axis in both directions. On an
+// oblique floor or wall it can erase still-resolvable lateral texels.
+// The parallelogram area / long axis estimates the short footprint.
+// Once the long axis spans a whole tile the average colour is at least
+// as close to a supersampled image, and much cheaper.
+fn oblique(dx: vec2<f32>, dy: vec2<f32>, footprint: f32) -> bool {
+    if footprint <= 1.0 / 32.0 || footprint >= 1.0 { return false; }
+    return 2.0 * abs(dx.x * dy.y - dx.y * dy.x) < footprint * footprint;
+}
+
+fn surface(i: Pixel, col: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f32>, hash: f32, footprint: f32, filtered: bool) -> vec4<f32> {
     let n = face_normal(i.face);
     var color = col.rgb;
     if i.mat.y == 2.0 && col.a < 0.42 {
@@ -152,7 +163,11 @@ fn surface(i: Pixel, col: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f3
         sur = textureLoad(surface_tex, vec2<i32>(0), i.layer, textureNumLevels(surface_tex) - 1u);
     }
     if detailed || (sur.w > 0.0 && footprint < 1.0) {
-        sur = textureSampleGrad(surface_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        if filtered {
+            sur = textureSampleGrad(surface_tex, oblique_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        } else {
+            sur = textureSampleGrad(surface_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        }
     }
     var glow = sur.w;
     if i.layer == LAYER_EMBER {
@@ -186,11 +201,43 @@ fn surface(i: Pixel, col: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f3
 // Near and far sections share the same pipeline. Resolve detail per pixel.
 @fragment
 fn fs_opaque(v: VOut) -> OpaqueOutput {
-    let i = pixel(v.pos, v.light, v.ao, v.id);
+    var i = pixel(v.pos, v.light, v.ao, v.id);
     // Differentiate before per-cell mirroring so block seams stay sharp.
-    let dx = dpdx(i.uv);
-    let dy = dpdy(i.uv);
-    let footprint = sqrt(max(dot(dx, dx), dot(dy, dy)));
+    var dx = dpdx(i.uv);
+    var dy = dpdy(i.uv);
+    var footprint = sqrt(max(dot(dx, dx), dot(dy, dy)));
+    // For opaque axis-aligned blocks, the world-space face is a plane.
+    // Recover its exact eighth-block depth then differentiate the ray/plane
+    // intersection. Unlike helper-lane differences, these gradients are
+    // independent of triangles, tile scheduling and neighboring faces.
+    // Sloping fluid surfaces and canopies retain their existing filters.
+    // The differences above still rule out surfaces that are clearly too
+    // near, too far or facing the camera, with a margin for their error.
+    var filtered = false;
+    if SUPPORT_OBLIQUE_FILTER && footprint > 1.0 / 40.0 && footprint < 1.1
+        && 1.7 * abs(dx.x * dy.y - dx.y * dy.x) < footprint * footprint
+        && i.mat.y != 2.0 && i.layer != LAYER_EMBER && i.face < 6u {
+        let axis = i.face >> 1u;
+        let ray = F.r0.xyz + F.rx.xyz * v.pos.x + F.ry.xyz * v.pos.y;
+        if abs(ray[axis]) > 1e-6 {
+            let plane = round((i.rel[axis] + F.cam_frac[axis]) * 8.0) * 0.125 - F.cam_frac[axis];
+            let depth = plane / ray[axis];
+            let rel = ray * depth;
+            let drx = (F.rx.xyz - ray * (F.rx[axis] / ray[axis])) * depth;
+            let dry = (F.ry.xyz - ray * (F.ry[axis] / ray[axis])) * depth;
+            let tx = select(select(drx.xy * vec2<f32>(1.0, -1.0), drx.xz, axis == 1u), drx.zy * vec2<f32>(1.0, -1.0), axis == 0u) * i.mat.x;
+            let ty = select(select(dry.xy * vec2<f32>(1.0, -1.0), dry.xz, axis == 1u), dry.zy * vec2<f32>(1.0, -1.0), axis == 0u) * i.mat.x;
+            let major = sqrt(max(dot(tx, tx), dot(ty, ty)));
+            filtered = oblique(tx, ty, major);
+            if filtered {
+                let b = rel + F.cam_frac.xyz + vec3<f32>(F.cam_block.xyz & vec3<i32>(63));
+                i.uv = select(select(b.xy * vec2<f32>(1.0, -1.0), b.xz, axis == 1u), b.zy * vec2<f32>(1.0, -1.0), axis == 0u) * i.mat.x;
+                dx = tx;
+                dy = ty;
+                footprint = major;
+            }
+        }
+    }
     var h = 0.5;
     var flip = vec2<f32>(1.0);
     var col: vec4<f32>;
@@ -203,9 +250,13 @@ fn fs_opaque(v: VOut) -> OpaqueOutput {
         if i.mat.w < 0.0 {
             flip = select(vec2<f32>(1.0), vec2<f32>(-1.0), vec2<f32>(h, fract(h * 2.0)) < vec2<f32>(0.5));
         }
-        col = textureSampleGrad(albedo_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        if filtered {
+            col = textureSampleGrad(albedo_tex, oblique_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        } else {
+            col = textureSampleGrad(albedo_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        }
     }
-    return opaque_output(surface(i, col, dx, dy, flip, h, footprint));
+    return opaque_output(surface(i, col, dx, dy, flip, h, footprint, filtered));
 }
 
 @fragment
@@ -221,5 +272,5 @@ fn fs_cutout(v: CutOut) -> OpaqueOutput {
         if i.mat.y != 2.0 || i.face >= 6u || dither(i.px) >= smoothstep(96.0, 146.0, length(i.rel)) { discard; }
     }
     let footprint = sqrt(max(dot(dx, dx), dot(dy, dy)));
-    return opaque_output(surface(i, col, dx, dy, vec2<f32>(1.0), cell_hash(i), footprint));
+    return opaque_output(surface(i, col, dx, dy, vec2<f32>(1.0), cell_hash(i), footprint, false));
 }

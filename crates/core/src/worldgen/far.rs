@@ -33,8 +33,16 @@ pub const UNCHANGED: i16 = i16::MIN;
 pub type Overlay = std::sync::RwLock<rustc_hash::FxHashMap<ColPos, std::sync::Arc<Skyline>>>;
 
 impl Skyline {
-    /// Standalone comparison for background save indexing. Streaming already
-    /// has the pristine column and uses `changes` to avoid generating it twice.
+    /// Rebuild an edited skyline from a save without generating the realm
+    /// twice. Capture the natural outline while the column is still pristine.
+    pub fn from_saved<E>(g: &Generator, p: ColPos, apply: impl FnOnce(&mut Column) -> Result<u32, E>) -> Result<Option<Self>, E> {
+        let mut c = super::column::generate(g, p);
+        let natural = (g.dimension != Dimension::Surface).then(|| Self::natural(&c));
+        apply(&mut c)?;
+        Ok(Self::changes(g, &c, natural.as_deref()))
+    }
+
+    /// Standalone comparison when only the already-edited column is available.
     pub fn of(g: &Generator, c: &Column) -> Option<Skyline> {
         let natural = (g.dimension != Dimension::Surface).then(|| Self::natural(&super::column::generate(g, c.pos)));
         Self::changes(g, c, natural.as_deref())
@@ -608,6 +616,32 @@ mod tests {
                 overlay.write().unwrap().insert(c.pos, Arc::new(line));
                 let f = generate_far(&g, 1, 0, 0, Some(&overlay));
                 assert!(f.blocks.as_chunks::<FW2>().0.iter().all(|layer| layer[FW + 1] == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn saved_skyline_matches_standalone_comparison_in_all_realms() {
+        for dimension in Dimension::ALL {
+            let g = Generator::in_dimension(2026, dimension);
+            for p in [ColPos::new(0, 0), ColPos::new(-29, 66)] {
+                for edited in [false, true] {
+                    let apply = |c: &mut Column| -> Result<u32, ()> {
+                        if !edited { return Ok(0); }
+                        let (x, y, z) = (2, Y_MAX - 2, 5);
+                        let s = section_of(y).unwrap();
+                        Arc::make_mut(&mut c.blocks[s]).set(vi(x, (y & 31) as usize, z), id::FELT_RED);
+                        Arc::make_mut(&mut c.sky)[z * CS + x] = (y + 1) as i16;
+                        Ok(1 << s)
+                    };
+                    let mut reference = crate::worldgen::column::generate(&g, p);
+                    apply(&mut reference).unwrap();
+                    let expected = Skyline::of(&g, &reference);
+                    let actual = Skyline::from_saved(&g, p, apply).unwrap();
+                    assert_eq!(expected.as_ref().map(|s| (&s.top, &s.block)), actual.as_ref().map(|s| (&s.top, &s.block)));
+                    if edited { assert_eq!(actual.unwrap().block[5 * CS + 2], id::FELT_RED as u8); }
+                }
+                assert!(matches!(Skyline::from_saved(&g, p, |_| Err("damaged")), Err("damaged")));
             }
         }
     }

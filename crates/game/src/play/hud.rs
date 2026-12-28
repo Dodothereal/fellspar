@@ -13,6 +13,7 @@ use fellspar_core::block::{State, id, id_of, meta_of};
 use fellspar_core::creature::Kind;
 use fellspar_core::inventory::BELT;
 use fellspar_core::item::{self, Use, it};
+use fellspar_core::physics::Hit;
 use fellspar_core::player::Mode;
 use fellspar_core::sim::Sim;
 use glam::{Vec2, vec2};
@@ -20,13 +21,13 @@ use glam::{Vec2, vec2};
 const IVORY: Ink = Ink::rgb(0xFFF9E6);
 const RED: Ink = Ink::rgb(0xF54935);
 
-pub fn draw(ui: &mut Ui, gpu: &Gpu, s: &Session, hud: bool, time: f32) {
+pub fn draw(ui: &mut Ui, gpu: &Gpu, s: &Session, hud: bool, time: f32, hit: Option<Hit>) {
     if !hud {
         return;
     }
     let top = navigation::draw(ui, gpu, &s.sim);
     let clear = boss(ui, gpu, &s.sim, top);
-    sight(ui, gpu, &s.sim, ui.size * 0.5);
+    sight(ui, gpu, &s.sim, ui.size * 0.5, hit);
     let above = belt::draw(ui, gpu, &s.sim.player, time);
     notices(ui, gpu, s, above, clear);
     pickups(ui, gpu, s);
@@ -64,7 +65,7 @@ fn bar(ui: &mut Ui, r: Rect, amount: f32, color: Ink) {
     }
 }
 
-fn sight(ui: &mut Ui, gpu: &Gpu, sim: &Sim, mid: Vec2) {
+fn sight(ui: &mut Ui, gpu: &Gpu, sim: &Sim, mid: Vec2, hit: Option<Hit>) {
     // An open centre keeps the block face and distant targets visible.
     let (x, y) = (mid.x, mid.y);
     let edge = (1.0 / ui.scale).max(1.0);
@@ -99,7 +100,7 @@ fn sight(ui: &mut Ui, gpu: &Gpu, sim: &Sim, mid: Vec2) {
     if sim.draw > 0.0 {
         bar(ui, draw, sim.draw, if sim.draw >= 1.0 { AMBER } else { IVORY });
     }
-    if !sim.creatures.is_empty() && let Some(i) = sim.target_creature() {
+    if !sim.creatures.is_empty() && let Some(i) = sim.creature_at(hit.as_ref()) {
         let c = &sim.creatures[i];
         if c.kind != Kind::Colossus && !c.dead {
             let t = c.kind.traits();
@@ -110,7 +111,7 @@ fn sight(ui: &mut Ui, gpu: &Gpu, sim: &Sim, mid: Vec2) {
                 bar(ui, Rect::new(x - 48.0, info.y + 14.0, 96.0, 8.0), c.health / t.health, color.mix(IVORY, flash));
             }
         }
-    } else if !p.sneaking && !matches!(held.def().does, Use::Bow) && let Some(h) = sim.target() {
+    } else if !p.sneaking && !matches!(held.def().does, Use::Bow) && let Some(h) = hit {
         let [bx, by, bz] = h.block;
         let Some(action) = interaction(sim.world.get(bx, by, bz), sim.night()) else { return };
         let hint = format!("RMB   {action}");

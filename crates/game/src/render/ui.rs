@@ -11,6 +11,8 @@ use rustc_hash::FxHashMap;
 
 mod batch;
 mod controls;
+mod stamps;
+pub(crate) use stamps::StampKey;
 mod typeface;
 use batch::{Batch, PixelClip, Quad};
 pub(crate) use typeface::Strike;
@@ -171,6 +173,9 @@ fn viewport(px: Vec2, zoom: f32) -> (f32, Vec2) {
 }
 
 pub struct Ui {
+    stamps: stamps::Stamps,
+    #[cfg(test)]
+    pub(crate) reference_stamps: bool,
     items: Batch,
     previous: Batch,
     uploaded_size: Vec2,
@@ -210,6 +215,7 @@ impl Ui {
         let fonts = [font(include_bytes!("../../../../assets/fonts/marcellus/Marcellus-Regular.ttf")), font(include_bytes!("../../../../assets/fonts/alegreya-sans/AlegreyaSans-Medium.ttf"))];
         let atlas = gpu.target("glyphs", ATLAS, ATLAS, wgpu::TextureFormat::R8Unorm, T::TEXTURE_BINDING | T::COPY_DST);
         let chart = gpu.target("chart", CHART, CHART, wgpu::TextureFormat::Rgba8UnormSrgb, T::TEXTURE_BINDING | T::COPY_DST);
+        let stamps = stamps::Stamps::new(gpu);
         let instances = gpu.buffer("ui instances", (MAX_ITEMS * size_of::<Quad>()) as u64, U::VERTEX | U::COPY_DST);
         let buffer = gpu.buffer("ui items", (MAX_ITEMS * size_of::<Item>()) as u64, U::STORAGE | U::COPY_DST);
         let globals = gpu.buffer("ui globals", 16, U::UNIFORM | U::COPY_DST);
@@ -246,9 +252,13 @@ impl Ui {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(art) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&smp) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&view(&chart)) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&view(&stamps.texture)) },
             ],
         });
         Ui {
+            stamps,
+            #[cfg(test)]
+            reference_stamps: false,
             items: Batch::default(),
             previous: Batch::default(),
             uploaded_size: Vec2::ZERO,
@@ -276,6 +286,9 @@ impl Ui {
             active: None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn queued_quads(&self) -> usize { self.items.quads.len() }
 
     /// Start a frame. `px` is the target size, `zoom` a user preference.
     pub fn begin(&mut self, px: Vec2, zoom: f32, time: f32) {
@@ -385,9 +398,7 @@ impl Ui {
         if r.w <= 0.0 || r.h <= 0.0 {
             return;
         }
-        let p = vec2(r.x, r.y) * self.scale;
-        let origin = p.round();
-        let size = ((p + vec2(r.w, r.h) * self.scale).round() - origin).max(Vec2::ONE);
+        let (origin, size) = stamps::snap_pixels(r, self.scale);
         self.items.pixels(origin, size, c, self.pixel_clip, None);
     }
 

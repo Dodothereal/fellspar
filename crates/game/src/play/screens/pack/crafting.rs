@@ -320,6 +320,52 @@ fn preview(ui: &mut Ui, gpu: &Gpu, layout: BagLayout, c: &'static Recipe, state:
     Preview { batches: 0, follow, guide }
 }
 
+/// A preview is recomputed whenever its live inputs differ. The exact
+/// inventory (including wear and slot order) matters for output space.
+#[derive(Default)]
+pub(super) struct RecipeList {
+    inventory: Vec<Stack>,
+    stations: Vec<Station>,
+    query: String,
+    group: usize,
+    affordable: bool,
+    entries: Vec<(usize, Status)>,
+    total: usize,
+    ready: usize,
+}
+
+impl RecipeList {
+    fn matches(&self, c: &Recipe) -> bool {
+        if self.query.is_empty() { self.group == 0 || self.group == c.group as usize + 1 }
+        else { c.out.def().name.to_ascii_lowercase().contains(&self.query) }
+    }
+
+    fn update(&mut self, inventory: &Inventory, stations: &[Station], view: &Crafting<'_>, query: &str, group: usize, affordable: bool) {
+        if self.inventory == inventory.slots && self.stations == stations && self.query.eq_ignore_ascii_case(query)
+            && self.group == group && self.affordable == affordable { return; }
+        self.inventory.clone_from(&inventory.slots);
+        self.stations.clear();
+        self.stations.extend_from_slice(stations);
+        self.query.clear();
+        self.query.push_str(query);
+        self.query.make_ascii_lowercase();
+        self.group = group;
+        self.affordable = affordable;
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.clear();
+        self.total = 0;
+        for (i, c) in RECIPES.iter().enumerate() {
+            if !self.matches(c) { continue; }
+            self.total += 1;
+            let state = view.status(c);
+            if !affordable || state == Status::Ready { entries.push((i, state)); }
+        }
+        entries.sort_unstable_by_key(|&(i, state)| (state, i));
+        self.ready = entries.iter().take_while(|(_, state)| *state == Status::Ready).count();
+        self.entries = entries;
+    }
+}
+
 pub(super) fn workshop(ui: &mut Ui, gpu: &Gpu, layout: BagLayout, s: &mut Session, bag: &mut Bag) -> (bool, Option<Guide>) {
     let stations = s.sim.stations();
     let pack = &Crafting::new(&s.sim.player.pack, &stations);
@@ -339,27 +385,21 @@ pub(super) fn workshop(ui: &mut Ui, gpu: &Gpu, layout: BagLayout, s: &mut Sessio
         ui.text_right(gpu, Face::Body, size, vec2(layout.close().x - 16.0, panel.y + 34.0 - size * 0.5), ink::NOTE, &info);
     }
 
-    let query = bag.search.trim().to_ascii_lowercase();
-    let matches = |c: &Recipe| if query.is_empty() { bag.group == 0 || bag.group == c.group as usize + 1 } else { c.out.def().name.to_ascii_lowercase().contains(&query) };
-    let mut list: Vec<_> = RECIPES.iter().enumerate()
-        .filter(|(_, c)| matches(c))
-        .map(|(i, c)| (i, pack.status(c)))
-        .collect();
-    let total = list.len();
-    list.retain(|(_, state)| !bag.affordable || *state == Status::Ready);
-    list.sort_unstable_by_key(|&(i, state)| (state, i));
-    let ready = list.iter().take_while(|(_, state)| *state == Status::Ready).count();
-    if total > 0 {
-        book::count(ui, gpu, layout, &format!("{ready} / {total} ready"));
+    let mut listing = std::mem::take(&mut bag.recipes);
+    listing.update(&s.sim.player.pack, &stations, pack, bag.search.trim(), bag.group, bag.affordable);
+    if listing.total > 0 {
+        book::count(ui, gpu, layout, &format!("{} / {} ready", listing.ready, listing.total));
     }
-    if list.is_empty() {
-        book::empty(ui, gpu, layout, bag, total > 0);
+    if listing.entries.is_empty() {
+        book::empty(ui, gpu, layout, bag, listing.total > 0);
+        bag.recipes = listing;
         return (false, None);
     }
+    let list = &listing.entries;
     let mut quick = 0;
     // Keep a depleted preview disabled under the pointer. Repeated clicks
     // must not craft another recipe just because the ready list changed.
-    let mut selected = bag.pick.filter(|&i| RECIPES.get(i).is_some_and(matches)).unwrap_or(list[0].0);
+    let mut selected = bag.pick.filter(|&i| RECIPES.get(i).is_some_and(|c| listing.matches(c))).unwrap_or(list[0].0);
     let scroll = book::scroll(ui, layout, list.len(), bag);
     let clip = ui.push_clip(layout.area());
     for (k, &(i, state)) in list.iter().enumerate() {
@@ -399,6 +439,7 @@ pub(super) fn workshop(ui: &mut Ui, gpu: &Gpu, layout: BagLayout, s: &mut Sessio
     }
     ui.pop_clip(clip);
     bag.pick = Some(selected);
+    bag.recipes = listing;
     let c = &RECIPES[selected];
     let pointed = pointed_stack(ui, layout, &s.sim.player.pack);
     let action = preview(ui, gpu, layout, c, pack.status(c), pack, pointed);
@@ -409,6 +450,74 @@ pub(super) fn workshop(ui: &mut Ui, gpu: &Gpu, layout: BagLayout, s: &mut Sessio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn uncached_list(inventory: &Inventory, stations: &[Station], query: &str, group: usize, affordable: bool) -> (Vec<(usize, Status)>, usize, usize) {
+        let pack = Crafting::new(inventory, stations);
+        let q = query.to_ascii_lowercase();
+        let mut list: Vec<_> = RECIPES.iter().enumerate()
+            .filter(|(_, c)| if q.is_empty() { group == 0 || group == c.group as usize + 1 } else { c.out.def().name.to_ascii_lowercase().contains(&q) })
+            .map(|(i,c)| (i,pack.status(c))).collect();
+        let total = list.len();
+        list.retain(|(_, state)| !affordable || *state == Status::Ready);
+        list.sort_unstable_by_key(|&(i,state)| (state,i));
+        let ready = list.iter().take_while(|(_,state)| *state == Status::Ready).count();
+        (list,total,ready)
+    }
+
+    #[test]
+    fn cached_recipe_order_and_status_follow_every_live_input() {
+        let mut list = RecipeList::default();
+        let mut inv = Inventory::default();
+        let at = [Station::Hand, Station::Bench, Station::Loom, Station::Anvil];
+        for turn in 0..10 {
+            // Every relevant dimension changes, including direct slot edits,
+            // wear, ingredient counts, output space and station availability.
+            if turn == 5 { inv.slots.fill(Stack::new(id::LANTERN_LOG, 99)); }
+            inv.slots[2] = Stack { wear: turn as u16 % 2, ..Stack::new(it::FLINT, turn as u16) };
+            inv.slots[3].n = turn as u16 * 2;
+            let stations = &at[..turn % 4 + 1];
+            let pack = Crafting::new(&inv, stations);
+            for group in 0..7 {
+                for q in ["", "glass", "GLASS", "COal", "timber frame", "zzzz"] {
+                    for affordable in [false,true] {
+                        let (before, total, ready) = uncached_list(&inv, stations, q, group, affordable);
+                        for _ in 0..2 {
+                            list.update(&inv, stations, &pack, q, group, affordable);
+                            assert_eq!((&list.entries, list.total, list.ready), (&before, total, ready));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated paired recipe query measurement"]
+    fn measure_recipe_filter_cache() {
+        let mut inv = Inventory::default();
+        for (i,s) in inv.slots.iter_mut().enumerate() {
+            *s = Stack::new(item::catalogue()[i*5 % item::catalogue().len()], (i*3 % 67 + 1) as u16);
+        }
+        let at = [Station::Hand,Station::Bench,Station::Loom,Station::Anvil];
+        let mut list = RecipeList::default();
+        for (scenario, query) in [("all", ""), ("filtered", "a")] {
+            for pass in 0..4 {
+                for cached in if pass % 2 == 0 { [false,true] } else { [true,false] } {
+                    let mut time = Vec::new();
+                    for i in 0..1002 {
+                        let start = std::time::Instant::now();
+                        if cached {
+                            list.update(&inv, &at, &Crafting::new(&inv,&at), query, 0, false);
+                            std::hint::black_box(&list.entries);
+                        } else { std::hint::black_box(uncached_list(&inv,&at,query,0,false)); }
+                        if i >= 2 { time.push(start.elapsed().as_nanos()); }
+                    }
+                    time.sort_unstable();
+                    println!("recipe query {scenario} pass={pass} cached={cached} p50_us={:.3} p99_us={:.3}", time[500] as f64/1000., time[990] as f64/1000.);
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_diagram_accounts_for_missing_and_mixed_ingredients() {

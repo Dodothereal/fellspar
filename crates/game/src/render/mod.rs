@@ -316,6 +316,7 @@ pub struct Renderer {
     surface: wgpu::TextureView,
     tex_smp: wgpu::Sampler,
     far_smp: wgpu::Sampler,
+    oblique_smp: wgpu::Sampler,
     cascade_layout: wgpu::BindGroupLayout,
     cascades: Vec<Cascade>,
     redraws: Vec<ShadowDraw>,
@@ -324,8 +325,8 @@ pub struct Renderer {
     target_layouts: TargetLayouts,
     opaque: ScenePipelines,
     cutout: ScenePipelines,
-    blend: wgpu::RenderPipeline,
-    contact: wgpu::RenderPipeline,
+    blend: [[wgpu::RenderPipeline; 2]; 2],
+    contact: [wgpu::RenderPipeline; 2],
     reflect_land: wgpu::RenderPipeline,
     window_land: wgpu::RenderPipeline,
     reflect_sky: wgpu::RenderPipeline,
@@ -376,6 +377,11 @@ fn halton(mut i: u32, b: u32) -> f32 {
 
 impl Renderer {
     pub fn new(gpu: Gpu, output: Fmt, width: u32, height: u32, quality: Quality) -> Renderer {
+        // The procedural painters are pure CPU work. Let them run while the
+        // main thread asks the graphics driver to compile the pipelines.
+        // On single-core hosts, or if called from a Rayon worker, stay inline.
+        let asset_job = (rayon::current_thread_index().is_none() && rayon::current_num_threads() > 1)
+            .then(|| std::thread::Builder::new().name("fellspar-art".into()).spawn(prepare_assets).ok()).flatten();
         use wgpu::ShaderStages as S;
         use wgpu::TextureViewDimension as D;
         let dev = &gpu.device;
@@ -405,6 +411,7 @@ impl Renderer {
                 entry(5, S::FRAGMENT, texture(D::D2Array, false)),
                 entry(6, S::FRAGMENT, sampler),
                 entry(7, S::FRAGMENT, sampler),
+                entry(8, S::FRAGMENT, sampler),
             ],
         );
         let cascade_layout = layout("cascade", &[entry(0, S::VERTEX, uniform())]);
@@ -427,12 +434,21 @@ impl Renderer {
         let common = include_str!("../shaders/common.wgsl");
         let quad = include_str!("../shaders/quad.wgsl").replace("WATER_LAYER", &(Tex::Water as u32).to_string()).replace("EMBER_LAYER", &(Tex::Emberflow as u32).to_string());
         let (enable, number) = if gpu.half { ("enable f16;\n", "f16") } else { ("", "f32") };
-        let ground = include_str!("../shaders/terrain.wgsl").replace("HALF", number);
+        let aniso = gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
+        let ground = include_str!("../shaders/terrain.wgsl")
+            .replace("HALF", number)
+            .replace("SUPPORT_OBLIQUE_FILTER", if aniso { "true" } else { "false" });
         let terrain_mod = gpu.shader("terrain", &[enable, common, &quad, &ground]);
         let shadow_mod = gpu.shader("shadow", &[common, &quad, include_str!("../shaders/shadow.wgsl")]);
-        let water = include_str!("../shaders/water.wgsl").replace("ICE_LAYER", &(Tex::Ice as u32).to_string());
+        let water_common = include_str!("../shaders/water_common.wgsl");
+        let water = include_str!("../shaders/water.wgsl");
+        let water_tir = include_str!("../shaders/water_tir.wgsl");
+        let water_blend = include_str!("../shaders/water_blend.wgsl").replace("ICE_LAYER", &(Tex::Ice as u32).to_string());
         let sky = include_str!("../shaders/sky.wgsl");
-        let water_mod = gpu.shader("water", &[common, &quad, sky, &water, include_str!("../shaders/contacts.wgsl")]);
+        let water_mod = gpu.shader("water", &[common, &quad, sky, water_common, water, &water_blend, include_str!("../shaders/contacts.wgsl")]);
+        // Keep the original module for above-water and ember scenes. The
+        // alternative only avoids refraction when immersion rules out transmission.
+        let water_below = gpu.shader("submerged blend", &[common, &quad, sky, water_common, water_tir, &water_blend, include_str!("../shaders/contacts.wgsl")]);
         let sky_mod = gpu.shader("sky", &[common, sky]);
         let mirror = include_str!("../shaders/reflection.wgsl").replace("HALF", number);
         let mirror_mod = gpu.shader("reflections", &[enable, common, &quad, sky, &mirror]);
@@ -478,30 +494,35 @@ impl Renderer {
         let back = Some(wgpu::Face::Back);
         let opaque = scene_pipelines(&gpu, |targets| make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), targets, depth: Some((C::GreaterEqual, true, none)), cull: back }));
         let cutout = scene_pipelines(&gpu, |targets| make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_cut", fs: Some("fs_cutout"), targets, depth: Some((C::GreaterEqual, true, none)), cull: None }));
-        let contact = make_with_input(Pipe {
+        let blend_targets = [color_target(gpu.scene_format(), Some(premul)),
+            color_target(Fmt::R8Unorm, Some(premul))];
+        let contact_targets = [blend_targets[0].clone(), Some(wgpu::ColorTargetState {
+            format: Fmt::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::NONE,
+        })];
+        let contact = [false, true].map(|track| make_with_input(Pipe {
             label: "ground contacts",
             module: &water_mod,
             groups: &[Some(&frame_layout), Some(&land_layout), Some(&contact_layout)],
             vs: "vs_contact",
             fs: Some("fs_contact"),
-            targets: &[color_target(gpu.scene_format(), Some(premul))],
+            targets: &contact_targets[..1 + track as usize],
             depth: Some((C::LessEqual, false, none)),
             cull: Some(wgpu::Face::Front),
         }, &[Some(wgpu::VertexBufferLayout {
             array_stride: size_of::<actors::Contact>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-        })]);
-        let blend = make(Pipe {
-            label: "blend",
-            module: &water_mod,
+        })]));
+        let blend = [&water_mod, &water_below].map(|module| [false, true].map(|track| make(Pipe {
+            label: if track { "blend with water motion tag" } else { "blend" },
+            module,
             groups: &[Some(&frame_layout), Some(&land_layout), Some(&water_layout)],
             vs: "vs_blend",
-            fs: Some("fs_blend"),
-            targets: &[color_target(gpu.scene_format(), Some(premul))],
+            fs: Some(if track { "fs_blend_track" } else { "fs_blend" }),
+            targets: &blend_targets[..1 + track as usize],
             depth: Some((C::GreaterEqual, false, none)),
             cull: None,
-        });
+        })));
         let sky_pipe = scene_pipelines(&gpu, |targets| make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), targets, depth: Some((C::GreaterEqual, false, none)), cull: None }));
         let reflect_land = make(Pipe { label: "shore", module: &mirror_mod, groups: &world, vs: "vs_reflect", fs: Some("fs_reflect"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
         let window_land = make(Pipe { label: "Snell window", module: &mirror_mod, groups: &world, vs: "vs_window", fs: Some("fs_window"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
@@ -521,7 +542,12 @@ impl Renderer {
         let finish = post("finish", "fs_final", output, None);
 
         // Textures.
-        let (albedo, surface) = upload_materials(&gpu);
+        let (layers, noise) = match asset_job {
+            Some(job) => job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            None => prepare_assets(),
+        };
+        let (albedo, surface) = upload_layers(&gpu, &layers);
+        drop(layers);
         let mats = paint::materials();
         let materials = gpu.buffer("materials", (mats.len() * 16) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
         gpu.queue.write_buffer(&materials, 0, bytemuck::cast_slice(&mats));
@@ -543,8 +569,21 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        // Preserve nearest magnification and every existing water/actor
+        // sampler. Only minified opaque terrain uses the oblique footprint.
+        let oblique_smp = dev.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("oblique terrain"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
         let linear = dev.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        let noise_view = noise_texture(&gpu);
+        let noise_view = upload_noise(&gpu, &noise);
+        drop(noise);
         let noise_smp = dev.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
@@ -561,7 +600,7 @@ impl Renderer {
         let actors = ActorPass::new(&gpu, common, actors::Layouts { frame: &frame_layout, lite: &lite_layout, cascade: &cascade_layout }, &albedo, &surface, &tex_smp);
         let (shadow_map, cascades) = make_shadows(&gpu, &cascade_layout, quality.shadow_size);
         let frame_bind = bind_frame(&gpu, &frame_layout, &frame_buf, &shadow_map, &shadow_smp, &noise_view, &noise_smp);
-        let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, [&tex_smp, &far_smp]);
+        let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, [&tex_smp, &far_smp, &oblique_smp]);
         let target_layouts = TargetLayouts { water: water_layout, contact: contact_layout, post: post_layout };
         let targets = Targets::new(&gpu, width, height, quality, &target_layouts, &linear);
         let timing = gpu.timestamps.then(|| Timing {
@@ -596,6 +635,7 @@ impl Renderer {
             surface,
             tex_smp,
             far_smp,
+            oblique_smp,
             cascade_layout,
             cascades,
             redraws: Vec::with_capacity(CASCADES),
@@ -819,8 +859,8 @@ impl Renderer {
         let mut hand = HandData { proj: perspective(62f32.to_radians(), w as f32 / h as f32, 0.05), to_world: look.inverse() }.framed(stage.hand_aim);
         data.hand_reproject = hand.track(jit, stage, &mut self.last_grip);
         if stage.grip.is_some() { data.frame_index[3] |= 8; }
-        let tracking = self.quality.taa && stage.world_end > 0;
-        if tracking { data.frame_index[3] |= stage.world_end << 8; }
+        let actor_tracking = self.quality.taa && stage.world_end > 0;
+        if actor_tracking { data.frame_index[3] |= stage.world_end << 8; }
         self.actors.upload(&self.gpu, stage, &hand);
 
         // Shadows cover a wider lens, including the guard band for mirror
@@ -838,8 +878,8 @@ impl Renderer {
         let set = ViewSet { cam_block, cam_frac, main: Frustum::new(&steady), reflect, shadows: &redraw, light: sky.light_dir };
         let began = std::time::Instant::now();
         let mut requested = false;
-        let lists = self.terrain.prepare(&self.gpu, stream, &set, |plane| {
-            let view = self.mirror.update(scene, plane, aspect);
+        let lists = self.terrain.prepare(&self.gpu, stream, &set, |(plane, close)| {
+            let view = self.mirror.update(scene, plane, aspect, close);
             requested = view.is_some();
             view
         });
@@ -850,15 +890,18 @@ impl Renderer {
         let shafts = self.quality.sunbeams && scene.submerged == 1 && scene.immersion < 64.0
             && sky.sun.y > 0.0 && sky.light.length_squared() > 0.001 && data.light_color.w > 0.0;
         if shafts { data.frame_index[3] |= 32; }
+        let water_tracking = self.quality.taa && lists.has_water;
+        if water_tracking { data.frame_index[3] |= 64; }
+        let tracking = actor_tracking || water_tracking;
         self.gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&data));
         if self.land_generation != self.terrain.generation {
             self.land_generation = self.terrain.generation;
-            self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, [&self.tex_smp, &self.far_smp]);
+            self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, [&self.tex_smp, &self.far_smp, &self.oblique_smp]);
         }
 
         self.spent[1] = began.elapsed().as_secs_f32() * 1e3;
         let began = std::time::Instant::now();
-        let frame = self.encode(&lists, &redraw, residents, tracking, shafts, out);
+        let frame = self.encode(&lists, &redraw, residents, tracking, water_tracking, shafts, scene.submerged == 1, out);
         self.redraws = redraw;
         self.spent[2] = began.elapsed().as_secs_f32() * 1e3;
         self.frame = self.frame.wrapping_add(1);
@@ -866,7 +909,8 @@ impl Renderer {
         frame
     }
 
-    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, shafts: bool, out: &wgpu::TextureView) -> Frame {
+    #[allow(clippy::too_many_arguments)]
+    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, water_tracking: bool, shafts: bool, below: bool, out: &wgpu::TextureView) -> Frame {
         let g = &self.gpu;
         let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let set = self.timing.as_ref().filter(|t| self.measure && t.busy.lock().unwrap().is_none()).map(|t| &t.set);
@@ -991,9 +1035,11 @@ impl Renderer {
         }
         let blend = lists.blend.count > 0 || self.actors.contact_count > 0;
         if blend {
+            let colors = [color(&t.hdr_view, wgpu::LoadOp::Load),
+                color(&t.moving, wgpu::LoadOp::Load)];
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blend"),
-                color_attachments: &[color(&t.hdr_view, wgpu::LoadOp::Load)],
+                color_attachments: &colors[..1 + water_tracking as usize],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &t.depth, depth_ops: None, stencil_ops: None }),
                 timestamp_writes: rstamp(Some(6), Some(7)),
                 occlusion_query_set: None,
@@ -1005,13 +1051,13 @@ impl Renderer {
                 // A dry scene discards its background texture. Don't bind
                 // it here and force a full-size initialization just for feet.
                 p.set_bind_group(2, &t.contact_bind, &[]);
-                p.set_pipeline(&self.contact);
+                p.set_pipeline(&self.contact[water_tracking as usize]);
                 self.actors.draw_contacts(&mut p);
             }
             if lists.blend.count > 0 {
                 p.set_bind_group(2, &t.water_bind, &[]);
                 p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
-                p.set_pipeline(&self.blend);
+                p.set_pipeline(&self.blend[below as usize][water_tracking as usize]);
                 quads(&mut p, lists.blend);
             }
         }
@@ -1198,7 +1244,7 @@ fn bind_frame(gpu: &Gpu, layout: &wgpu::BindGroupLayout, buf: &wgpu::Buffer, map
     })
 }
 
-fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu::Buffer, albedo: &wgpu::TextureView, surface: &wgpu::TextureView, [smp, plain]: [&wgpu::Sampler; 2]) -> wgpu::BindGroup {
+fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu::Buffer, albedo: &wgpu::TextureView, surface: &wgpu::TextureView, [smp, plain, oblique]: [&wgpu::Sampler; 3]) -> wgpu::BindGroup {
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("land"),
         layout,
@@ -1211,13 +1257,24 @@ fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(surface) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(smp) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(plain) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(oblique) },
         ],
     })
 }
 
-/// Paint and upload both texture arrays.
+const NOISE_SIZE: u32 = 512;
+
+fn prepare_assets() -> (Vec<paint::Layer>, Vec<u8>) {
+    rayon::join(paint::paint_all, || paint::noise_rgba(NOISE_SIZE as usize))
+}
+
+#[cfg(test)]
 fn upload_materials(gpu: &Gpu) -> (wgpu::TextureView, wgpu::TextureView) {
-    let layers = paint::paint_all();
+    upload_layers(gpu, &paint::paint_all())
+}
+
+/// Upload the original colour and surface arrays, mip for mip.
+fn upload_layers(gpu: &Gpu, layers: &[paint::Layer]) -> (wgpu::TextureView, wgpu::TextureView) {
     let make = |label, format| {
         gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -1239,7 +1296,7 @@ fn upload_materials(gpu: &Gpu) -> (wgpu::TextureView, wgpu::TextureView) {
         let size = (brush::SIZE >> m) as u32;
         for (tex, color) in [(&a, true), (&s, false)] {
             data.clear();
-            for layer in &layers {
+            for layer in layers {
                 let chain = if color { &layer.color } else { &layer.surface };
                 data.extend_from_slice(&chain[m as usize]);
             }
@@ -1256,11 +1313,9 @@ fn upload_materials(gpu: &Gpu) -> (wgpu::TextureView, wgpu::TextureView) {
 }
 
 /// Tiling fractal noise shared by clouds, water, stars and ground tint.
-fn noise_texture(gpu: &Gpu) -> wgpu::TextureView {
-    const N: u32 = 512;
-    let px = paint::noise_rgba(N as usize);
-    let t = gpu.target("noise", N, N, Fmt::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
-    gpu.queue.write_texture(t.as_image_copy(), &px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N * 4), rows_per_image: None }, t.size());
+fn upload_noise(gpu: &Gpu, px: &[u8]) -> wgpu::TextureView {
+    let t = gpu.target("noise", NOISE_SIZE, NOISE_SIZE, Fmt::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    gpu.queue.write_texture(t.as_image_copy(), px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(NOISE_SIZE * 4), rows_per_image: None }, t.size());
     view(&t)
 }
 
@@ -1304,7 +1359,9 @@ impl Targets {
         let reflected = view(&gpu.target("reflected scene", rw, rh, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
         let window = view(&gpu.target("land above water", rw, rh, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
         let reflected_actors = view(&gpu.target("reflected wildlife", rw, rh, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
-        let reflected_depth = view(&gpu.target("reflection depth", rw, rh, DEPTH, U::RENDER_ATTACHMENT));
+        // Each reflection pass clears then discards depth. The depth
+        // attachment has no lifetime outside its pass on tile-based GPUs.
+        let reflected_depth = view(&gpu.target("reflection depth", rw, rh, DEPTH, U::RENDER_ATTACHMENT | U::TRANSIENT_ATTACHMENT));
         let contact_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ground depth"),
             layout: contact,

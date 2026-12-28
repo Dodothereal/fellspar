@@ -297,14 +297,32 @@ fn take_from_catalogue(bag: &mut Bag, pack: &mut Inventory, stack: Stack) -> boo
     true
 }
 
+#[derive(Default)]
+pub(super) struct CatalogueList {
+    key: Option<(usize, String)>,
+    entries: Vec<ItemId>,
+}
+
+impl CatalogueList {
+    fn update(&mut self, query: &str, group: usize) {
+        if self.key.as_ref().is_some_and(|(g, q)| *g == group && q.eq_ignore_ascii_case(query)) { return; }
+        let q = query.to_ascii_lowercase();
+        self.entries.clear();
+        self.entries.extend(item::catalogue().into_iter().filter(|&id| {
+            if q.is_empty() { group == 0 || group == category(id) }
+            else { item(id).name.to_ascii_lowercase().contains(&q) }
+        }));
+        self.key = Some((group, q));
+    }
+}
+
 pub(super) fn catalogue(ui: &mut Ui, gpu: &Gpu, l: BagLayout, s: &mut Session, bag: &mut Bag) {
     let pack = &mut s.sim.player.pack;
     ui.icon(id::OCHRE_BRICK, Rect::new(l.panel.x + PAD, l.panel.y + 16.0, 36.0, 36.0), 1.0);
     heading(ui, gpu, l.panel, "Shape");
-    let query = bag.search.trim().to_ascii_lowercase();
-    let list: Vec<_> = item::catalogue().into_iter()
-        .filter(|&id| if query.is_empty() { bag.shape_group == 0 || bag.shape_group == category(id) } else { item(id).name.to_ascii_lowercase().contains(&query) })
-        .collect();
+    let mut listing = std::mem::take(&mut bag.catalogue);
+    listing.update(bag.search.trim(), bag.shape_group);
+    let list = &listing.entries;
     let noun = if list.len() == 1 { "item" } else { "items" };
     count(ui, gpu, l, &format!("{} {noun}", list.len()));
     let off = scroll(ui, l, list.len(), bag);
@@ -335,6 +353,7 @@ pub(super) fn catalogue(ui: &mut Ui, gpu: &Gpu, l: BagLayout, s: &mut Session, b
         }
     }
     ui.pop_clip(clip);
+    bag.catalogue = listing;
     if let Some(id) = preview {
         details(ui, gpu, l, id, pack, bag);
     } else {
@@ -345,6 +364,24 @@ pub(super) fn catalogue(ui: &mut Ui, gpu: &Gpu, l: BagLayout, s: &mut Session, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalogue_cache_matches_original_filters_in_order() {
+        let mut listing = CatalogueList::default();
+        for group in 0..7 {
+            for query in ["", "ember", "EMBER", "poppy", "stone", "zzzz"] {
+                let q = query.to_ascii_lowercase();
+                let before: Vec<_> = item::catalogue().into_iter().filter(|&id| {
+                    if q.is_empty() { group == 0 || group == category(id) }
+                    else { item(id).name.to_ascii_lowercase().contains(&q) }
+                }).collect();
+                for _ in 0..2 {
+                    listing.update(query, group);
+                    assert_eq!(listing.entries, before);
+                }
+            }
+        }
+    }
 
     #[test]
     fn changing_catalogue_selection_protects_inventory_items() {

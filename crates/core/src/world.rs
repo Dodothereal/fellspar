@@ -32,6 +32,10 @@ pub struct World {
     /// Block positions changed since the simulation last looked.
     pub changed: Vec<(i32, i32, i32)>,
     relight: Relight,
+    // Duplicate mesh invalidations during one synchronous light wave.
+    // The dirty set stays authoritative, and every first insertion is
+    // made in its original order.
+    light_marks: Option<[(ColPos, u32); 16]>,
 }
 
 impl World {
@@ -46,6 +50,7 @@ impl World {
             dirty: FxHashSet::default(),
             changed: Vec::new(),
             relight: Relight::default(),
+            light_marks: None,
         }
     }
 
@@ -162,7 +167,10 @@ impl World {
         // Light only needs repair when opacity or emission changed.
         if was != now || old_emit != emit {
             let mut fix = std::mem::take(&mut self.relight);
+            let own = self.light_marks.is_none();
+            if own { self.begin_edit_marks(); }
             fix.update(self, x, y, z, span);
+            if own { self.end_edit_marks(); }
             self.relight = fix;
         }
         self.mark(x, y, z);
@@ -185,7 +193,7 @@ impl World {
                 for dy in [0, ey] {
                     let sy = s + dy;
                     if (0..SY as i32).contains(&sy) {
-                        self.dirty.insert((pos.offset(dx, dz), sy as u8));
+                        self.mark_section(pos.offset(dx, dz), sy as u8);
                     }
                     if ey == 0 {
                         break;
@@ -199,6 +207,36 @@ impl World {
                 break;
             }
         }
+    }
+
+    /// Scope the duplicate proofs to one synchronous edit or simulation
+    /// step. No caller can drain dirty meshes within this scope.
+    pub(crate) fn begin_edit_marks(&mut self) {
+        debug_assert!(self.light_marks.is_none());
+        self.light_marks = Some([(ColPos::new(0, 0), 0); 16]);
+    }
+
+    pub(crate) fn end_edit_marks(&mut self) {
+        self.light_marks = None;
+    }
+
+    #[inline]
+    fn mark_section(&mut self, pos: ColPos, sy: u8) {
+        if let Some(recent) = &mut self.light_marks {
+            // Light travels locally, so the four-by-four direct-mapped
+            // cache never misses in ordinary waves. Collisions only forget
+            // a proof; the underlying dirty set handles them normally.
+            let i = ((pos.z & 3) * 4 + (pos.x & 3)) as usize;
+            let (at, mask) = &mut recent[i];
+            if *at != pos {
+                *at = pos;
+                *mask = 0;
+            }
+            let bit = 1 << sy;
+            if *mask & bit != 0 { return; }
+            *mask |= bit;
+        }
+        self.dirty.insert((pos, sy));
     }
 
     /// First solid ground at or below the sky, for spawning things.
@@ -218,7 +256,19 @@ impl World {
     pub fn heap_bytes(&self) -> usize {
         self.columns
             .values()
-            .map(|c| c.col.heap_bytes() + c.light.as_ref().map_or(0, |l| l.iter().map(|s| s.heap_bytes()).sum()))
+            .map(|c| {
+                let light = c.light.as_ref().map_or(0, |stack| {
+                    stack.iter().enumerate().map(|(i, section)| {
+                        let bytes = section.heap_bytes();
+                        // Repeated skylight may share one allocation across
+                        // several heights, even after an edit splits a run.
+                        if bytes != 0 && Arc::strong_count(section) > 1
+                            && stack[..i].iter().any(|other| Arc::ptr_eq(section, other))
+                        { 0 } else { bytes }
+                    }).sum()
+                });
+                c.col.heap_bytes() + light
+            })
             .sum()
     }
 }
@@ -243,6 +293,12 @@ impl LightWorld for World {
     #[inline]
     fn source(&self, x: i32, y: i32, z: i32) -> u16 {
         self.column(x, z).map_or(0, |c| c.col.source((x & 31) as usize, y, (z & 31) as usize))
+    }
+    #[inline]
+    fn loaded_light(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        let stack = self.column(x, z)?.light.as_ref()?;
+        let Some(s) = section_of(y) else { return Some(if y >= Y_MAX { SUN } else { 0 }) };
+        Some(stack[s].get(vi((x & 31) as usize, (y & 31) as usize, (z & 31) as usize)))
     }
     #[inline]
     fn loaded(&self, x: i32, z: i32) -> bool {
@@ -317,6 +373,28 @@ mod tests {
         w.set(-1, 350, -3, off).unwrap();
         assert!(lit.glow.contains(&p));
         assert_eq!(w.columns[&pos].col.glow, before.glow);
+    }
+
+    #[test]
+    fn light_mark_cache_preserves_dirty_set_and_first_insertion_order() {
+        let mut ordinary = World::new(2026);
+        let mut cached = World::new(2026);
+        cached.light_marks = Some([(ColPos::new(0, 0), 0); 16]);
+        for i in 0..400 {
+            // Negative columns, vertical limits, section corners and
+            // deliberate collisions in the small direct-mapped cache.
+            let x = [-128, -1, 0, 31, 32, 127, 128, 159][i % 8];
+            let y = [Y_MIN, -129, 0, 1, Y_MAX - 1][i % 5];
+            let z = [-129, 0, 1, 31, 32, 128, 129][i % 7];
+            ordinary.mark(x, y, z);
+            cached.mark(x, y, z);
+        }
+        assert_eq!(ordinary.dirty, cached.dirty);
+        assert!(ordinary.dirty.iter().eq(cached.dirty.iter()));
+        cached.light_marks = None;
+        cached.dirty.clear();
+        cached.mark(0, 0, 0);
+        assert_eq!(cached.dirty.len(), 8);
     }
 
     #[test]

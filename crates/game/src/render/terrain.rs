@@ -158,6 +158,8 @@ pub struct DrawLists {
     /// Above-water land visible along rays bent outside the main image.
     pub window: Option<[Run; 4]>,
     pub local_water: bool,
+    /// A visible blend run may actually contain water (including its sides).
+    pub has_water: bool,
     pub shadow: [Run; 4],
     pub shadow_cut: [Run; 4],
 }
@@ -613,15 +615,17 @@ impl Terrain {
 
     /// Cull and list what each pass should draw, then queue the expansion.
     pub(super) fn prepare(&mut self, gpu: &Gpu, s: &Streamer, v: &ViewSet,
-        mirror: impl FnOnce(Option<f32>) -> Option<super::reflection::View>) -> DrawLists {
+        mirror: impl FnOnce((Option<f32>, bool)) -> Option<super::reflection::View>) -> DrawLists {
         self.refresh(s, v.cam_block);
         self.sight_lines(v);
         self.batch_data.entries.clear();
         self.batch_data.clipped = false;
         let (mut lists, mut out) = self.main_passes(v);
-        let (plane, local) = if v.reflect != Reflection::Off { self.dominant_pool(v) } else { (None, false) };
+        lists.has_water = lists.blend.count > 0 && self.visibility.blend.iter().any(|&(_, i)|
+            self.pools[self.items[i as usize].slot as usize].has_water());
+        let (plane, local, close) = if v.reflect != Reflection::Off { self.dominant_pool(v) } else { (None, false, false) };
         lists.local_water = local;
-        let reflection = mirror(plane);
+        let reflection = mirror((plane, close));
         self.stats.quads_drawn = out;
         let data = &mut self.batch_data;
         let cut = &mut self.visibility.cut;

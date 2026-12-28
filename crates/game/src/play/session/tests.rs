@@ -1,6 +1,7 @@
 use super::*;
 use fellspar_core::chunk::{Blocks, CS2, Column, Light, Y_MIN};
 use fellspar_core::world::Loaded;
+use fellspar_core::worldgen::column::generate;
 use std::fs;
 
 fn settings() -> Settings {
@@ -396,9 +397,90 @@ fn birds_above_the_lens_remain_visible_to_the_lake() {
     let s = Session::assemble(sim, None, "Bird".into(), 2026, &set, false);
     let scene = Scene { eye, pitch: -30.0_f32.to_radians(), ..Default::default() };
     let mut stage = Stage::default();
-    s.populate(&mut stage, &scene, 16.0 / 9.0, false, &set);
+    s.populate(&mut stage, &scene, 16.0 / 9.0, false, None, &set);
     assert!(stage.world_end > 0);
     set.reflections = 1;
-    s.populate(&mut stage, &scene, 16.0 / 9.0, false, &set);
+    s.populate(&mut stage, &scene, 16.0 / 9.0, false, None, &set);
     assert_eq!(stage.world_end, 0);
+}
+
+#[test]
+fn reopening_edited_realm_rebuilds_saved_horizon_from_disk() {
+    use fellspar_core::chunk::{vi, section_of, Y_MAX};
+    let dir = std::env::temp_dir().join(format!("fellspar-index-land-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let set = settings();
+    for dimension in [Dimension::Surface, Dimension::Cinder, Dimension::Aether] {
+        let path = dir.join(dimension.name());
+        let vault = Vault::in_dimension(&path, dimension).unwrap();
+        let world = World::in_dimension(2026, dimension);
+        let p = ColPos::new(9, -11);
+        let mut c = generate(&world.generator, p);
+        let y = Y_MAX - 2;
+        let s = section_of(y).unwrap();
+        Arc::make_mut(&mut c.blocks[s]).set(vi(2, (y & 31) as usize, 5), id::FELT_RED);
+        vault.store(&c, 1 << s);
+        let mut sim = Sim::new(world, Player::new(DVec3::new(0.5, 120.0, 0.5), Mode::Shape));
+        vault.save("Horizon", 2026, &mut sim).unwrap();
+        drop(vault);
+
+        let game = Session::open(&path, &set).unwrap();
+        let (indexed, line) = game.built.as_ref().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(indexed, p);
+        assert_eq!((line.top[5 * 32 + 2], line.block[5 * 32 + 2]), ((y + 1) as i16, id::FELT_RED as u8));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// QA-only: append this IDENTICAL ignored fixture to play/session/tests.rs in V2 and V3.
+#[test]
+#[ignore = "controlled native save-open benchmark using disposable fixtures"]
+fn qa_saved_settlement_open() {
+    use std::{collections::BTreeSet, time::{Duration, Instant}};
+    let Some(root) = std::env::var_os("FELLSPAR_QA_SAVE_ROOT") else {
+        eprintln!("Needs a marked disposable settlement fixture to time; skipped."); return;
+    };
+    let root = std::path::PathBuf::from(root);
+    assert_eq!(std::fs::read_to_string(root.join("QA_ONLY")).unwrap(), "Fellspar synthetic saved settlement\n");
+    let realm = std::env::var("FELLSPAR_QA_REALM").unwrap();
+    let dimension = Dimension::ALL.into_iter().find(|d| d.name() == realm).unwrap();
+    let path = root.join(dimension.name());
+    let set = Settings::default();
+    let start = Instant::now();
+    let mut game = Session::open(&path, &set).unwrap();
+    let opened = start.elapsed();
+    assert_eq!(game.name, "V3 disposable settlement");
+    assert_eq!(game.sim.dimension(), dimension);
+    let at = game.sim.player.pos;
+    // The production Session::stream_at loop forwards at most 16 index results
+    // per update. Intercept that same loop here solely to know exactly when
+    // all 256 changed columns have been delivered; stream_at still drives the
+    // regular streamer, loaded columns, terrain updates and any arrival check.
+    let index = game.built.take().unwrap();
+    let mut delivered = BTreeSet::new();
+    let mut indexed = None;
+    let mut arrival = None;
+    loop {
+        for (p, k) in index.try_iter().take(16) {
+            assert!(delivered.insert((p.x,p.z)));
+            assert!(k.block.contains(&(id::FELT_RED as u8)));
+            game.stream.show_changes(p, k);
+        }
+        if delivered.len() == 256 && indexed.is_none() { indexed = Some(start.elapsed()); }
+        game.stream_at(at);
+        game.stream.events.clear(); // No renderer: drain CPU mesh handoffs as a live consumer would.
+        assert!(game.stream.read_error.is_none());
+        if arrival.is_none() && [-4,4].iter().all(|&x| [-4,4].iter().all(|&z|
+            game.sim.world.ready(at.x.floor() as i32+x, at.z.floor() as i32+z))) {
+            arrival = Some(start.elapsed());
+        }
+        if indexed.is_some() && game.stream.settled() { break; }
+        assert!(start.elapsed() < Duration::from_secs(30), "settlement never finished");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let complete = start.elapsed();
+    let ms = |d: Duration| d.as_secs_f64()*1000.;
+    assert_eq!(delivered.len(),256);
+    println!("session_open realm={} open_ms={:.3} spawn_neighborhood_ready_ms={:.3} all_outlines_delivered_ms={:.3} all_terrain_settled_ms={:.3} outlines={}",
+             dimension.name(),ms(opened),ms(arrival.unwrap()),ms(indexed.unwrap()),ms(complete),delivered.len());
 }

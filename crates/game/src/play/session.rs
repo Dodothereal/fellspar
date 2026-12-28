@@ -21,7 +21,6 @@ use fellspar_core::tex::Tex;
 use fellspar_core::world::World;
 use fellspar_core::chunk::ColPos;
 use fellspar_core::worldgen::{Dimension, Generator};
-use fellspar_core::worldgen::column::generate;
 use fellspar_core::worldgen::far::Skyline;
 use fellspar_core::worldgen::surface::{Biome, surface};
 use glam::{DVec3, Mat4, Quat, Vec2, Vec3, Vec4, vec2, vec3};
@@ -217,9 +216,7 @@ impl Session {
             let mut list = vault.edited_columns();
             list.sort_by_key(|p| ((p.x - at.x) as i64).pow(2) + ((p.z - at.z) as i64).pow(2));
             for p in list {
-                let mut c = generate(&g, p);
-                if vault.try_apply(&mut c).is_err() { continue; }
-                if let Some(k) = Skyline::of(&g, &c) {
+                if let Ok(Some(k)) = Skyline::from_saved(&g, p, |c| vault.try_apply(c)) {
                     // The world was closed: stop quietly.
                     if send.send((p, k)).is_err() {
                         return;
@@ -862,7 +859,7 @@ impl Session {
     }
 
     /// Everything that is not terrain.
-    pub fn populate(&self, stage: &mut Stage, scene: &Scene, aspect: f32, show_hand: bool, settings: &Settings) {
+    pub fn populate(&self, stage: &mut Stage, scene: &Scene, aspect: f32, show_hand: bool, hit: Option<fellspar_core::physics::Hit>, settings: &Settings) {
         stage.clear();
         stage.lens_scale2 = ((scene.fov_y * 0.5).tan() / 37.0_f32.to_radians().tan()).min(1.0).powi(2);
         let w = &self.sim.world;
@@ -899,7 +896,7 @@ impl Session {
         self.particles.draw(stage, w, eye, cam);
         self.particles.weather(stage, w, eye, scene.clock, [scene.rain, scene.snow], cam);
         if show_hand {
-            self.draw_target(stage, eye);
+            if let Some(h) = hit { self.draw_target(stage, eye, h); }
             self.draw_hand(stage, scene, settings.hand_motion);
         }
     }
@@ -960,8 +957,7 @@ impl Session {
     }
 
     /// Outline of the block in reach, and cracks while mining it.
-    fn draw_target(&self, s: &mut Stage, eye: DVec3) {
-        let Some(h) = self.sim.target() else { return };
+    fn draw_target(&self, s: &mut Stage, eye: DVec3, h: fellspar_core::physics::Hit) {
         let b = h.block;
         let state = self.sim.world.get(b[0], b[1], b[2]);
         let rel = (DVec3::new(b[0] as f64, b[1] as f64, b[2] as f64) - eye).as_vec3();

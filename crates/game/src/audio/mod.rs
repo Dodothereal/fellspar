@@ -10,7 +10,7 @@ use ambience::Ambience;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use fellspar_core::worldgen::Dimension;
-use music::{Composer, Mood, Room};
+use music::{Composer, MixerRoom, Mood, Room};
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -341,14 +341,13 @@ fn smooth(level: &mut f32, target: f32, amount: f32) {
 // A room per source lets the same fader silence both the sound and its
 // reflections, without cutting off echoes from the other sources.
 struct Bus {
-    room: Room,
     lp: [f32; 2],
     gain: f32,
 }
 
 impl Bus {
-    fn new(sr: f32) -> Self {
-        Self { room: Room::new(sr), lp: [0.0; 2], gain: 0.0 }
+    fn new() -> Self {
+        Self { lp: [0.0; 2], gain: 0.0 }
     }
 
     fn filter(&mut self, l: f32, r: f32, cutoff: f32) -> (f32, f32) {
@@ -366,6 +365,7 @@ pub struct Mixer {
     composer: Composer,
     ambience: Ambience,
     volume: f32,
+    room: MixerRoom,
     music: Bus,
     effects: Bus,
     environment: Bus,
@@ -385,9 +385,10 @@ impl Mixer {
             composer: Composer::new(sr, seed),
             ambience: Ambience::new(sr),
             volume: 0.0,
-            music: Bus::new(sr),
-            effects: Bus::new(sr),
-            environment: Bus::new(sr),
+            room: MixerRoom::new(sr),
+            music: Bus::new(),
+            effects: Bus::new(),
+            environment: Bus::new(),
             duck: 1.0,
             water: 0.94_f32.powf(44_100.0 / sr),
             direct: [0.0; 2],
@@ -478,9 +479,14 @@ impl Mixer {
             let cave = self.ambience.cave();
             let send = 0.10 + cave * 0.40;
             let decay = 0.80 + 0.08 * cave;
-            let (el, er) = self.effects.room.run(frame[0] * send, frame[1] * send, decay);
-            let (al, ar) = self.environment.room.run(a * send, b * send, decay);
-            let (wl, wr) = self.music.room.run(ml * 0.9, mr * 0.9, decay);
+            let (room_l, room_r) = self.room.run(
+                glam::Vec4::new(frame[0] * send, a * send, ml * 0.9, 0.0),
+                glam::Vec4::new(frame[1] * send, b * send, mr * 0.9, 0.0),
+                decay,
+            );
+            let (el, er) = (room_l.x, room_r.x);
+            let (al, ar) = (room_l.y, room_r.y);
+            let (wl, wr) = (room_l.z, room_r.z);
             // Below the surface, let direct strokes and impacts speak an
             // octave above the more distant score, weather and room (~435 Hz).
             let pole = self.ambience.under() * self.water;

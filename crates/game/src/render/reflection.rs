@@ -82,14 +82,20 @@ impl Capture {
             .all(|p| p.x.abs().max(p.y.abs()) < p.w)
     }
 
-    fn stale(&self, scene: &Scene, plane: f32, aspect: f32, dirty: bool) -> bool {
+    fn stale(&self, scene: &Scene, plane: f32, aspect: f32, dirty: bool, close: bool) -> bool {
         let age = (scene.clock - self.clock).abs();
         let tangent = (scene.fov_y * 0.5).tan();
         let shift = scene.eye - self.eye.with_y(2.0 * self.plane as f64 - self.eye.y);
-        let tolerance = 0.26 + (scene.eye.y - plane as f64).abs() * 0.036;
+        // The inverse-depth correction is an approximation at silhouettes.
+        // When walking right beside a reflecting pool, even a quarter block
+        // is a large parallax error, before the next capture snaps into place.
+        // Use the moving virtual eye for close water. Retain the old budget
+        // for distant pools and the expensive underwater Snell capture.
+        let tolerance = if close { 0.0001 } else { 0.26 + (scene.eye.y - plane as f64).abs() * 0.036 };
         plane != self.plane
             || self.underwater != (scene.submerged == 1)
             || tangent < self.tangent * 0.64
+            || (close && (tangent - self.tangent).abs() > 0.0001 * self.tangent.max(1.0))
             || shift.length_squared() > tolerance * tolerance
             || (scene.days - self.days).abs() > 0.00055
             || self.weather.distance_squared(Vec4::new(scene.clouds, scene.rain, scene.snow, scene.flash)) > 0.0025
@@ -117,15 +123,29 @@ impl Mirror {
         self.dirty = true;
     }
 
-    pub fn update(&mut self, scene: &Scene, plane: Option<f32>, aspect: f32) -> Option<View> {
+    pub fn update(&mut self, scene: &Scene, plane: Option<f32>, aspect: f32, near_water: bool) -> Option<View> {
         let Some(plane) = plane else {
             self.invalidate();
             return None;
         };
-        if self.image.is_some_and(|p| !p.stale(scene, plane, aspect, self.dirty)) {
+        let close = near_water && scene.submerged == 0 && (scene.eye.y - plane as f64).abs() < 6.0;
+        if self.image.is_some_and(|p| !p.stale(scene, plane, aspect, self.dirty, close)) {
             return None;
         }
-        let capture = Capture::new(scene, plane, aspect);
+        let mut capture = Capture::new(scene, plane, aspect);
+        // Translation changes the reflection origin, not the guard-band
+        // orientation. Keep the existing lens while it still covers the
+        // current view, avoiding a texture-grid jump on every bob or turn.
+        if close && let Some(previous) = self.image
+            && previous.plane == plane && !previous.underwater
+            // The guard can retain orientation, not a wider optical lens.
+            // A zoom change needs the new projection even at a fixed eye.
+            && (capture.tangent - previous.tangent).abs() <= 0.0001 * previous.tangent.max(1.0)
+            && previous.covers(scene, aspect, capture.tangent)
+        {
+            capture.projection = previous.projection;
+            capture.tangent = previous.tangent;
+        }
         let eye = (capture.eye - scene.eye).as_vec3();
         let frustum = Frustum::new(&(capture.projection * Mat4::from_translation(-eye)));
         self.image = Some(capture);
@@ -190,7 +210,7 @@ mod tests {
     #[test]
     fn sky_window_uses_the_actual_guarded_lens_including_roll() {
         let mut scene = Scene { submerged: 1, pitch: -15f32.to_radians(), ..Default::default() };
-        let needs = |s: &Scene| Mirror::default().update(s, Some(-0.125), 16. / 9.).unwrap().window;
+        let needs = |s: &Scene| Mirror::default().update(s, Some(-0.125), 16. / 9., false).unwrap().window;
         assert!(!needs(&scene));
         scene.pitch = 60f32.to_radians();
         assert!(needs(&scene));
@@ -214,6 +234,36 @@ mod tests {
     }
 
     #[test]
+    fn close_walk_tracks_virtual_eye_without_reorienting_the_lens() {
+        let mut m = Mirror::default();
+        let plane = -0.125;
+        let aspect = 16.0 / 9.0;
+        let mut scene = Scene { eye: DVec3::new(0.0,2.4,0.0), pitch: -0.2, ..Default::default() };
+        assert!(m.update(&scene, Some(plane), aspect, true).is_some());
+        let lens = m.image.unwrap().projection;
+        for i in 1..=12 {
+            scene.eye.x += 0.073;
+            scene.yaw += 0.003;
+            scene.clock = i as f32 / 60.0;
+            assert!(m.update(&scene, Some(plane), aspect, true).is_some());
+            let c = m.image.unwrap();
+            assert_eq!(c.eye, scene.eye.with_y(2.0 * plane as f64 - scene.eye.y));
+            assert_eq!(c.projection, lens);
+        }
+        assert!(m.update(&scene, Some(plane), aspect, true).is_none());
+        scene.fov_y *= 0.82;
+        scene.clock += 1.0 / 60.0;
+        assert!(m.update(&scene, Some(plane), aspect, true).is_some());
+        assert_ne!(m.image.unwrap().projection, lens);
+        assert_eq!(m.image.unwrap().tangent, (0.5 * scene.fov_y).tan());
+        let mut far = Mirror::default();
+        assert!(far.update(&scene, Some(plane), aspect, false).is_some());
+        scene.eye.x += 0.073;
+        scene.clock += 1.0 / 60.0;
+        assert!(far.update(&scene, Some(plane), aspect, false).is_none());
+    }
+
+    #[test]
     fn cache_tracks_the_edges_of_the_lens_and_lightning() {
         for (fov, pitch, turn, roll) in [
             (74.0_f32, -1.553, 90.0_f32, 0.0),
@@ -222,7 +272,7 @@ mod tests {
         ] {
             let mut s = Scene { pitch, fov_y: fov.to_radians(), ..Default::default() };
             let mut m = Mirror::default();
-            let mut redraw = |s: &Scene| m.update(s, Some(-0.125), 16.0 / 9.0).is_some();
+            let mut redraw = |s: &Scene| m.update(s, Some(-0.125), 16.0 / 9.0, false).is_some();
             assert!(redraw(&s));
             assert!(!redraw(&s));
             s.yaw += turn.to_radians();
@@ -260,22 +310,22 @@ mod tests {
     fn capture_is_reused_and_invalidated_on_crossings_and_turns() {
         let mut m = Mirror::default();
         let mut s = Scene::default();
-        assert!(m.update(&s, None, 1.5).is_none());
-        assert!(m.update(&s, Some(-0.125), 1.5).is_some());
+        assert!(m.update(&s, None, 1.5, false).is_none());
+        assert!(m.update(&s, Some(-0.125), 1.5, false).is_some());
         s.yaw += 0.01;
-        assert!(m.update(&s, Some(-0.125), 1.5).is_none());
+        assert!(m.update(&s, Some(-0.125), 1.5, false).is_none());
         s.yaw += 0.5;
-        assert!(m.update(&s, Some(-0.125), 1.5).is_some());
-        assert!(m.update(&s, Some(12.875), 1.5).is_some());
+        assert!(m.update(&s, Some(-0.125), 1.5, false).is_some());
+        assert!(m.update(&s, Some(12.875), 1.5, false).is_some());
         m.changed();
         s.clock += 0.1;
-        assert!(m.update(&s, Some(12.875), 1.5).is_some());
-        assert!(m.update(&s, None, 1.5).is_none() && m.image.is_none());
+        assert!(m.update(&s, Some(12.875), 1.5, false).is_some());
+        assert!(m.update(&s, None, 1.5, false).is_none() && m.image.is_none());
         s.eye.y = -0.10;
-        assert!(m.update(&s, Some(-0.125), 1.5).unwrap().eye.y < 0.0);
+        assert!(m.update(&s, Some(-0.125), 1.5, false).unwrap().eye.y < 0.0);
         s.eye.y = -0.15;
         s.submerged = 1;
-        assert!(m.update(&s, Some(-0.125), 1.5).unwrap().eye.y > 0.0);
-        assert!(m.update(&s, Some(-0.125), 1.5).is_none());
+        assert!(m.update(&s, Some(-0.125), 1.5, false).unwrap().eye.y > 0.0);
+        assert!(m.update(&s, Some(-0.125), 1.5, false).is_none());
     }
 }

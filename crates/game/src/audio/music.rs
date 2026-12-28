@@ -358,6 +358,8 @@ impl Composer {
     }
 }
 
+const ROOM_DELAYS_MS: [f32; 8] = [41.3, 47.9, 53.7, 61.1, 68.3, 74.9, 83.1, 91.7];
+
 /// A feedback network of eight delays: a large, soft room.
 pub struct Room {
     lines: [Vec<f32>; 8],
@@ -368,8 +370,7 @@ pub struct Room {
 
 impl Room {
     pub fn new(sr: f32) -> Room {
-        let ms = [41.3, 47.9, 53.7, 61.1, 68.3, 74.9, 83.1, 91.7];
-        Room { lines: ms.map(|m| vec![0.0; (m * 0.001 * sr) as usize + 1]), at: [0; 8], damp: [0.0; 8], cutoff: 1.0 - 0.58_f32.powf(44_100.0 / sr) }
+        Room { lines: ROOM_DELAYS_MS.map(|m| vec![0.0; (m * 0.001 * sr) as usize + 1]), at: [0; 8], damp: [0.0; 8], cutoff: 1.0 - 0.58_f32.powf(44_100.0 / sr) }
     }
     pub fn run(&mut self, l: f32, r: f32, decay: f32) -> (f32, f32) {
         let mut v = [0.0f32; 8];
@@ -397,9 +398,76 @@ impl Room {
     }
 }
 
+/// Three independent rooms share a delay clock. Pack effects, environment
+/// and score into SIMD lanes; there is no mixing between sources. The
+/// fourth lane stays zero. Feedback sums retain the original tap order,
+/// and each source still has exactly the same delay lengths and damping.
+pub(super) struct MixerRoom {
+    lines: [Vec<glam::Vec4>; 8],
+    at: [usize; 8],
+    damp: [glam::Vec4; 8],
+    cutoff: f32,
+}
+
+impl MixerRoom {
+    pub(super) fn new(sr: f32) -> Self {
+        Self {
+            lines: ROOM_DELAYS_MS.map(|m| vec![glam::Vec4::ZERO; (m * 0.001 * sr) as usize + 1]),
+            at: [0; 8],
+            damp: [glam::Vec4::ZERO; 8],
+            cutoff: 1.0 - 0.58_f32.powf(44_100.0 / sr),
+        }
+    }
+
+    pub(super) fn run(&mut self, l: glam::Vec4, r: glam::Vec4, decay: f32) -> (glam::Vec4, glam::Vec4) {
+        use glam::Vec4;
+        let mut sum = Vec4::ZERO;
+        for i in 0..8 {
+            let x = self.lines[i][self.at[i]];
+            let y = self.damp[i] + (x - self.damp[i]) * self.cutoff;
+            self.damp[i] = Vec4::select(y.abs().cmplt(Vec4::splat(1e-20)), Vec4::ZERO, y);
+            sum += self.damp[i];
+        }
+        let sum = sum * 0.25;
+        for i in 0..8 {
+            let input = if i & 1 == 0 { l } else { r };
+            let line = &mut self.lines[i];
+            line[self.at[i]] = input * 0.5 + (self.damp[i] - sum) * decay;
+            self.at[i] += 1;
+            if self.at[i] == line.len() {
+                self.at[i] = 0;
+            }
+        }
+        let v = self.damp;
+        ((v[0] + v[2] - v[4] + v[6]) * 0.5, (v[1] + v[3] - v[5] + v[7]) * 0.5)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_clock_rooms_match_three_independent_delay_networks_bit_for_bit() {
+        use glam::Vec4;
+        for sr in [8_000.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            let mut reference = std::array::from_fn::<_, 3, _>(|_| Room::new(sr));
+            let mut packed = MixerRoom::new(sr);
+            let mut rng = Rng(5822);
+            for i in 0..120_000 {
+                let input = |rng: &mut Rng| if i < 30_000 || i % 3671 == 0 { rng.f() - 0.5 } else { 0.0 };
+                let l = Vec4::new(input(&mut rng), input(&mut rng), input(&mut rng), 0.0);
+                let r = Vec4::new(input(&mut rng), input(&mut rng), input(&mut rng), 0.0);
+                let decay = 0.80 + 0.08 * rng.f();
+                let (out_l, out_r) = packed.run(l, r, decay);
+                for k in 0..3 {
+                    let (a, b) = reference[k].run(l[k], r[k], decay);
+                    assert_eq!((out_l[k].to_bits(), out_r[k].to_bits()), (a.to_bits(),b.to_bits()));
+                }
+                assert_eq!((out_l.w, out_r.w), (0.0,0.0));
+            }
+        }
+    }
 
     #[test]
     fn long_rests_count_down_at_studio_rates() {

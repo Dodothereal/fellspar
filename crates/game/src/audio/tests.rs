@@ -5,7 +5,7 @@ use fellspar_core::creature::Kind;
 
 #[test]
 fn quiet_underwater_filters_reach_digital_silence() {
-    let mut bus = Bus::new(192_000.0);
+    let mut bus = Bus::new();
     bus.gain = 1.0;
     bus.filter(0.7, -0.5, 1.0);
     let mut direct = -0.5;
@@ -426,4 +426,52 @@ fn multichannel_leaves_surround_channels_silent() {
     assert!(unsigned.as_chunks::<6>().0.iter().all(|s| s[2..] == [32768; 4]));
     assert!(unsigned.iter().any(|&s| s != 32768));
     assert!(unsigned.as_chunks::<6>().0.iter().any(|s| s[0] != s[1]));
+}
+
+/// Replay the existing audio engine at actual callback granularity without a
+/// host or output device. Hash every sample bit; time buffer production itself.
+#[test]
+#[ignore = "deterministic native audio performance trace"]
+fn recorded_audio_callback() {
+    use std::{hint::black_box,time::Instant};
+    fn fold(h:&mut u64, x:f32) { *h=(*h^u64::from(x.to_bits())).wrapping_mul(1099511628211); }
+    let sr=48_000.;
+    let start=Instant::now();
+    let (mut audio,mut callback)=Audio::offscreen();
+    let bank_ms=start.elapsed().as_secs_f64()*1000.;
+    let mut bank=14695981039346656037u64;
+    let mut samples=0;
+    for c in synth::every_cue() {
+        for take in audio.bank[&c].get().unwrap() {
+            for &x in take.iter() { fold(&mut bank,x);samples+=1; }
+        }
+    }
+    let mut overall=14695981039346656037u64;
+    let mut timings=Vec::new();
+    let n=512;
+    let mut out=vec![0.0f32;n*2];
+    let cues=[Cue::Step(Sound::Sward),Cue::Dig(Sound::Wood),Cue::Dive,Cue::Swing,Cue::Thunder,Cue::Swim,Cue::Voice(Kind::Bramblehart),Cue::Break(Sound::Stone),Cue::Place(Sound::Wood),Cue::Equip,Cue::Surface];
+    for (realm,d) in [Dimension::Surface,Dimension::Cinder,Dimension::Aether,Dimension::Surface].into_iter().enumerate() {
+        audio.dimension(d);
+        let mut h=14695981039346656037u64;
+        for i in 0..1800 {
+            let t=i as f32*n as f32/sr;
+            let air=Air {wind:0.6+0.2*(t*0.2).sin(),rain:0.6+0.2*(t*0.6).cos(),shore:0.8,forest:0.7,cave:(0.6*(t*0.43).sin()).max(0.),under:if i<700 {0.} else if i<1300 {1.} else {0.}, crickets:0.5};
+            let mood=if i<400 {Mood::Day} else if i<800 {Mood::Night} else if i<1200 {Mood::Deep} else {Mood::Danger};
+            audio.air(air,mood);
+            audio.mix_levels(0.7,0.6,0.8,0.8,(1500..1550).contains(&i));
+            if i%11==0 {
+                audio.play(cues[(i/11+realm)%cues.len()],0.65, (t*1.1).sin(),0.93+(t*0.9).cos()*0.1);
+            }
+            if i%130==0 {
+                for (j,&c) in cues.iter().enumerate() { audio.play(c,0.45+0.02*j as f32,0.1*j as f32-0.5,1.); }
+            }
+            let start=Instant::now(); callback(black_box(&mut out)); timings.push(start.elapsed().as_secs_f64()*1e6);
+            for &x in &out { assert!(x.is_finite());fold(&mut h,x);fold(&mut overall,x); }
+        }
+        println!("AUDIO_REALM,{realm},{h:016x}");
+    }
+    timings.sort_by(f64::total_cmp);
+    let elapsed=timings.iter().sum::<f64>()/1000.;
+    println!("AUDIO_TRACE,bank_ms={bank_ms:.3},bank_samples={samples},bank_hash={bank:016x},callbacks={},samples={},hash={overall:016x},total_ms={elapsed:.3},p50_us={:.3},p99_us={:.3},p999_us={:.3}",timings.len(),timings.len()*n*2,timings[timings.len()/2],timings[timings.len()*99/100],timings[timings.len()*999/1000]);
 }
