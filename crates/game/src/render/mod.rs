@@ -909,6 +909,7 @@ impl Renderer {
         frame
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, water_tracking: bool, shafts: bool, below: bool, out: &wgpu::TextureView) -> Frame {
         let g = &self.gpu;
         let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });

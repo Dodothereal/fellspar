@@ -459,7 +459,7 @@ fn recorded_audio_callback() {
             let air=Air {wind:0.6+0.2*(t*0.2).sin(),rain:0.6+0.2*(t*0.6).cos(),shore:0.8,forest:0.7,cave:(0.6*(t*0.43).sin()).max(0.),under:if i<700 {0.} else if i<1300 {1.} else {0.}, crickets:0.5};
             let mood=if i<400 {Mood::Day} else if i<800 {Mood::Night} else if i<1200 {Mood::Deep} else {Mood::Danger};
             audio.air(air,mood);
-            audio.mix_levels(0.7,0.6,0.8,0.8,i>=1500&&i<1550);
+            audio.mix_levels(0.7,0.6,0.8,0.8,(1500..1550).contains(&i));
             if i%11==0 {
                 audio.play(cues[(i/11+realm)%cues.len()],0.65, (t*1.1).sin(),0.93+(t*0.9).cos()*0.1);
             }

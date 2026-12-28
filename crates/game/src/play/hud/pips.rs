@@ -138,6 +138,7 @@ fn halves(value: f32, max: f32) -> f32 {
     (value.clamp(0.0, max) * (20.0 / max)).ceil() * 0.5
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pip(ui: &mut Ui, gpu: &Gpu, slot: usize, at: Vec2, u: f32, shape: usize, shades: &Palette, fill: f32) {
     let rows = [&HEART, &ROAST, &BITTEN, &COAT, &BUBBLE][shape];
     let end = (fill.clamp(0.0, 1.0) * 14.0).round() as usize;

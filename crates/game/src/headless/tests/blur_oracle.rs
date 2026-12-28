@@ -69,7 +69,7 @@ fn detail_motion_replay() {
                 st.world.set(x,y+yy,-11,if (x+yy)&1==0{id::FELT_INK}else{id::FELT_WHITE}).unwrap();
             }}
             st.settle(&base);
-            base.pitch=-0.08;
+            base.pitch = -0.08;
         } else if name=="natural" {
             base.eye.y=st.world.sky_at(0,0) as f64+1.75;
             base.yaw=0.28;

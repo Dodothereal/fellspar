@@ -236,7 +236,7 @@ impl MixedLight {
 
     #[inline]
     fn copy_row(&self, start: usize, out: &mut [u16]) {
-        if start % CS == 0 && out.len() == CS {
+        if start.is_multiple_of(CS) && out.len() == CS {
             let row = self.rows[start / CS];
             let at = (row & !Self::COLOR) as usize;
             if row & Self::COLOR != 0 {

@@ -366,6 +366,116 @@ fn profiles_match_individual_world_reads_across_sections() {
 }
 
 #[cfg(test)]
+impl Profile {
+    fn read_v3(w: &World, x: i32, base: i32, z: i32) -> Self {
+        let Some(col) = w.column(x, z).filter(|c| c.light.is_some()) else {
+            return Self { blocked: u32::MAX, available: 0 };
+        };
+        let r = reg();
+        let mut blocked = 0;
+        let mut support = 0;
+        let mut classify = |state: State, mask: u32| {
+            if r.solid(state) {
+                blocked |= mask;
+                if !matches!(r.def(state).shape, Shape::Fence | Shape::Model(Model::Door)) {
+                    support |= mask;
+                }
+            } else if id_of(state) == id::EMBERFLOW {
+                // Heat blocks passage but is never a floor.
+                blocked |= mask;
+            } else if crate::mesh::fluid_in(state) == Some(id::WATER) {
+                // Route along the surface, not through every layer of a lake.
+                blocked |= mask;
+                support |= mask;
+            }
+        };
+        // Most columns cross only one or two sections. Classify a uniform
+        // run in one operation, and index mixed sections without redoing
+        // the section lookup for each height.
+        let (lx, lz) = (x as usize & (CS - 1), z as usize & (CS - 1));
+        let mut y = 0;
+        while y < HEIGHT {
+            let ly = (base + y) as usize & (CS - 1);
+            let count = (HEIGHT - y).min((CS - ly) as i32);
+            let mask = ((1 << count) - 1) << y;
+            match section_of(base + y).map(|s| col.col.blocks[s].as_ref()) {
+                Some(Blocks::Uniform(state)) => classify(*state, mask),
+                Some(blocks) => {
+                    let start = vi(lx, ly, lz);
+                    for i in 0..count {
+                        classify(blocks.get(start + i as usize * CS2), 1 << (y + i));
+                    }
+                }
+                None => classify(col.col.get(lx, base + y, lz), mask),
+            }
+            y += count;
+        }
+        let available = (support << 1) & !(blocked | (blocked >> 1)) & ((1 << (HEIGHT - 2)) - 1);
+        Self { blocked, available }
+    }
+}
+
+#[cfg(test)]
+impl FlowField {
+    fn rebuild_v3(&mut self, w: &World, player: DVec3) {
+        let c = player.floor().as_ivec3();
+        self.origin = [c.x - SIDE / 2, c.y - HEIGHT / 2, c.z - SIDE / 2];
+        self.routes.fill(UNREACHED);
+        self.columns.fill(Profile::UNKNOWN);
+        let mut queue = VecDeque::new();
+
+        // Project a jumping player down to the first actual floor. Never
+        // seed a route in mid-air or on the far side of a dangerous surface.
+        let center = column(SIDE / 2, SIDE / 2);
+        let mut start = Profile::read_v3(w, self.origin[0]+SIDE/2, self.origin[1], self.origin[2]+SIDE/2);
+        let floor = start.blocked & ((1 << (HEIGHT / 2 + 1)) - 1);
+        let y = (u32::BITS - floor.leading_zeros()) as i32;
+        if start.available & (1 << y) == 0 {
+            return;
+        }
+        start.available &= !(1 << y);
+        self.columns[center] = start;
+        self.routes[center + y as usize * AREA] = 0;
+        queue.push_back((SIDE / 2, y, SIDE / 2));
+        while let Some((x, y, z)) = queue.pop_front() {
+            let here = column(x, z);
+            let d = self.routes[here + y as usize * AREA] >> 2;
+            if d >= 60 {
+                continue;
+            }
+
+            // In reverse, a hunter can arrive from one block lower, or
+            // drop from up to three higher. Check the entire drop shaft.
+            let overhead = (self.columns[here].blocked >> (y + 2)).trailing_zeros();
+            let arrivals = ((1u32 << (2 + overhead.min(3))) - 1) << (y - 1);
+            for (dir, (dx, dz)) in DIRS.into_iter().enumerate() {
+                let (nx, nz) = (x - dx, z - dz);
+                if !(0..SIDE).contains(&nx) || !(0..SIDE).contains(&nz) {
+                    continue;
+                }
+                let index = column(nx, nz);
+                if self.columns[index].available == Profile::UNKNOWN.available {
+                    self.columns[index] = Profile::read_v3(w, self.origin[0]+nx, self.origin[1], self.origin[2]+nz);
+                }
+                let next = &mut self.columns[index];
+                let mut candidates = next.available & arrivals;
+                // A step up needs room to jump on the takeoff side too.
+                if next.blocked & (1 << (y + 1)) != 0 {
+                    candidates &= !(1 << (y - 1));
+                }
+                next.available &= !candidates;
+                while candidates != 0 {
+                    let ny = candidates.trailing_zeros() as i32;
+                    candidates &= candidates - 1;
+                    self.routes[index + ny as usize * AREA] = ((d + 1) << 2) | dir as u8;
+                    queue.push_back((nx, ny, nz));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod retained_tests {
     use super::*;
     use crate::physics::tests::stage;
@@ -508,115 +618,4 @@ mod retained_tests {
             }
         }
     }
-}
-
-#[cfg(test)]
-impl Profile {
-    fn read_v3(w: &World, x: i32, base: i32, z: i32) -> Self {
-        let Some(col) = w.column(x, z).filter(|c| c.light.is_some()) else {
-            return Self { blocked: u32::MAX, available: 0 };
-        };
-        let r = reg();
-        let mut blocked = 0;
-        let mut support = 0;
-        let mut classify = |state: State, mask: u32| {
-            if r.solid(state) {
-                blocked |= mask;
-                if !matches!(r.def(state).shape, Shape::Fence | Shape::Model(Model::Door)) {
-                    support |= mask;
-                }
-            } else if id_of(state) == id::EMBERFLOW {
-                // Heat blocks passage but is never a floor.
-                blocked |= mask;
-            } else if crate::mesh::fluid_in(state) == Some(id::WATER) {
-                // Route along the surface, not through every layer of a lake.
-                blocked |= mask;
-                support |= mask;
-            }
-        };
-        // Most columns cross only one or two sections. Classify a uniform
-        // run in one operation, and index mixed sections without redoing
-        // the section lookup for each height.
-        let (lx, lz) = (x as usize & (CS - 1), z as usize & (CS - 1));
-        let mut y = 0;
-        while y < HEIGHT {
-            let ly = (base + y) as usize & (CS - 1);
-            let count = (HEIGHT - y).min((CS - ly) as i32);
-            let mask = ((1 << count) - 1) << y;
-            match section_of(base + y).map(|s| col.col.blocks[s].as_ref()) {
-                Some(Blocks::Uniform(state)) => classify(*state, mask),
-                Some(blocks) => {
-                    let start = vi(lx, ly, lz);
-                    for i in 0..count {
-                        classify(blocks.get(start + i as usize * CS2), 1 << (y + i));
-                    }
-                }
-                None => classify(col.col.get(lx, base + y, lz), mask),
-            }
-            y += count;
-        }
-        let available = (support << 1) & !(blocked | (blocked >> 1)) & ((1 << (HEIGHT - 2)) - 1);
-        Self { blocked, available }
-    }
-}
-
-#[cfg(test)]
-impl FlowField {
-    fn rebuild_v3(&mut self, w: &World, player: DVec3) {
-        let c = player.floor().as_ivec3();
-        self.origin = [c.x - SIDE / 2, c.y - HEIGHT / 2, c.z - SIDE / 2];
-        self.routes.fill(UNREACHED);
-        self.columns.fill(Profile::UNKNOWN);
-        let mut queue = VecDeque::new();
-
-        // Project a jumping player down to the first actual floor. Never
-        // seed a route in mid-air or on the far side of a dangerous surface.
-        let center = column(SIDE / 2, SIDE / 2);
-        let mut start = Profile::read_v3(w, self.origin[0]+SIDE/2, self.origin[1], self.origin[2]+SIDE/2);
-        let floor = start.blocked & ((1 << (HEIGHT / 2 + 1)) - 1);
-        let y = (u32::BITS - floor.leading_zeros()) as i32;
-        if start.available & (1 << y) == 0 {
-            return;
-        }
-        start.available &= !(1 << y);
-        self.columns[center] = start;
-        self.routes[center + y as usize * AREA] = 0;
-        queue.push_back((SIDE / 2, y, SIDE / 2));
-        while let Some((x, y, z)) = queue.pop_front() {
-            let here = column(x, z);
-            let d = self.routes[here + y as usize * AREA] >> 2;
-            if d >= 60 {
-                continue;
-            }
-
-            // In reverse, a hunter can arrive from one block lower, or
-            // drop from up to three higher. Check the entire drop shaft.
-            let overhead = (self.columns[here].blocked >> (y + 2)).trailing_zeros();
-            let arrivals = ((1u32 << (2 + overhead.min(3))) - 1) << (y - 1);
-            for (dir, (dx, dz)) in DIRS.into_iter().enumerate() {
-                let (nx, nz) = (x - dx, z - dz);
-                if !(0..SIDE).contains(&nx) || !(0..SIDE).contains(&nz) {
-                    continue;
-                }
-                let index = column(nx, nz);
-                if self.columns[index].available == Profile::UNKNOWN.available {
-                    self.columns[index] = Profile::read_v3(w, self.origin[0]+nx, self.origin[1], self.origin[2]+nz);
-                }
-                let next = &mut self.columns[index];
-                let mut candidates = next.available & arrivals;
-                // A step up needs room to jump on the takeoff side too.
-                if next.blocked & (1 << (y + 1)) != 0 {
-                    candidates &= !(1 << (y - 1));
-                }
-                next.available &= !candidates;
-                while candidates != 0 {
-                    let ny = candidates.trailing_zeros() as i32;
-                    candidates &= candidates - 1;
-                    self.routes[index + ny as usize * AREA] = ((d + 1) << 2) | dir as u8;
-                    queue.push_back((nx, ny, nz));
-                }
-            }
-        }
-    }
-
 }
