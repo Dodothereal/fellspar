@@ -376,6 +376,11 @@ fn halton(mut i: u32, b: u32) -> f32 {
 
 impl Renderer {
     pub fn new(gpu: Gpu, output: Fmt, width: u32, height: u32, quality: Quality) -> Renderer {
+        // The procedural painters are pure CPU work. Let them run while the
+        // main thread asks the graphics driver to compile the pipelines.
+        // On single-core hosts, or if called from a Rayon worker, stay inline.
+        let asset_job = (rayon::current_thread_index().is_none() && rayon::current_num_threads() > 1)
+            .then(|| std::thread::Builder::new().name("fellspar-art".into()).spawn(prepare_assets).ok()).flatten();
         use wgpu::ShaderStages as S;
         use wgpu::TextureViewDimension as D;
         let dev = &gpu.device;
@@ -521,7 +526,12 @@ impl Renderer {
         let finish = post("finish", "fs_final", output, None);
 
         // Textures.
-        let (albedo, surface) = upload_materials(&gpu);
+        let (layers, noise) = match asset_job {
+            Some(job) => job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            None => prepare_assets(),
+        };
+        let (albedo, surface) = upload_layers(&gpu, &layers);
+        drop(layers);
         let mats = paint::materials();
         let materials = gpu.buffer("materials", (mats.len() * 16) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
         gpu.queue.write_buffer(&materials, 0, bytemuck::cast_slice(&mats));
@@ -544,7 +554,8 @@ impl Renderer {
             ..Default::default()
         });
         let linear = dev.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        let noise_view = noise_texture(&gpu);
+        let noise_view = upload_noise(&gpu, &noise);
+        drop(noise);
         let noise_smp = dev.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
@@ -1215,9 +1226,19 @@ fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu
     })
 }
 
-/// Paint and upload both texture arrays.
+const NOISE_SIZE: u32 = 512;
+
+fn prepare_assets() -> (Vec<paint::Layer>, Vec<u8>) {
+    rayon::join(paint::paint_all, || paint::noise_rgba(NOISE_SIZE as usize))
+}
+
+#[cfg(test)]
 fn upload_materials(gpu: &Gpu) -> (wgpu::TextureView, wgpu::TextureView) {
-    let layers = paint::paint_all();
+    upload_layers(gpu, &paint::paint_all())
+}
+
+/// Upload the original colour and surface arrays, mip for mip.
+fn upload_layers(gpu: &Gpu, layers: &[paint::Layer]) -> (wgpu::TextureView, wgpu::TextureView) {
     let make = |label, format| {
         gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -1239,7 +1260,7 @@ fn upload_materials(gpu: &Gpu) -> (wgpu::TextureView, wgpu::TextureView) {
         let size = (brush::SIZE >> m) as u32;
         for (tex, color) in [(&a, true), (&s, false)] {
             data.clear();
-            for layer in &layers {
+            for layer in layers {
                 let chain = if color { &layer.color } else { &layer.surface };
                 data.extend_from_slice(&chain[m as usize]);
             }
@@ -1256,11 +1277,9 @@ fn upload_materials(gpu: &Gpu) -> (wgpu::TextureView, wgpu::TextureView) {
 }
 
 /// Tiling fractal noise shared by clouds, water, stars and ground tint.
-fn noise_texture(gpu: &Gpu) -> wgpu::TextureView {
-    const N: u32 = 512;
-    let px = paint::noise_rgba(N as usize);
-    let t = gpu.target("noise", N, N, Fmt::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
-    gpu.queue.write_texture(t.as_image_copy(), &px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N * 4), rows_per_image: None }, t.size());
+fn upload_noise(gpu: &Gpu, px: &[u8]) -> wgpu::TextureView {
+    let t = gpu.target("noise", NOISE_SIZE, NOISE_SIZE, Fmt::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    gpu.queue.write_texture(t.as_image_copy(), px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(NOISE_SIZE * 4), rows_per_image: None }, t.size());
     view(&t)
 }
 
