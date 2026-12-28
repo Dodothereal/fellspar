@@ -86,10 +86,25 @@ impl<'a> Field<'a> {
     /// `i` indexes the 64×64×HEIGHT domain.
     #[inline(always)]
     fn loss(&self, i: usize) -> u8 {
-        let (x, z, y) = ((i & 63) + 16, (i >> 6 & 63) + 16, i >> 12);
-        let c = (z >> 5) * 3 + (x >> 5);
-        let v = vi(x & 31, y & 31, z & 31);
-        match self.secs[c * SY + (y >> 5)] {
+        // Horizontal coordinates are independent of the height. Reuse the
+        // padded neighbourhood's exact column and local voxel offset.
+        const ADDRESS: [u32; D * D] = {
+            let mut out = [0; D * D];
+            let mut i = 0;
+            while i < D * D {
+                let x = i % D + M;
+                let z = i / D + M;
+                let column = ((z >> 5) * 3 + (x >> 5)) * SY;
+                let local = (z & 31) * CS + (x & 31);
+                out[i] = ((column << 10) | local) as u32;
+                i += 1;
+            }
+            out
+        };
+        let row = ADDRESS[i & (D * D - 1)] as usize;
+        let s = (row >> 10) + (i >> 17);
+        let v = (row & 1023) | ((i >> 2) & (31 << 10));
+        match self.secs[s] {
             Sec::Uniform(a) => a,
             Sec::Byte(b) => self.absorb[b[v] as usize],
             Sec::Wide(b) => self.absorb[id_of(b[v]) as usize],
@@ -130,6 +145,9 @@ fn neighbors(i: usize) -> [usize; 6] {
 // A single subtraction can then compare all channels without borrowing.
 const RGB_GUARD: u16 = 0x4210;
 const RGB_ONE: u16 = RGB_GUARD >> 4;
+// The unused high bit marks a cell awaiting propagation. Several sources
+// can brighten a cell before it is processed, so queue that cell just once.
+const PENDING: u16 = 1 << 15;
 
 #[inline(always)]
 fn unpack_rgb(e: u16) -> u16 {
@@ -327,10 +345,13 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
             if !can_reach(e, distance) {
                 continue;
             }
-            let v = merge_rgb(glow[i], e);
-            if v != glow[i] {
-                glow[i] = v;
-                queue.push(i as u32);
+            let old = glow[i];
+            let v = merge_rgb(old & !PENDING, e);
+            if v != (old & !PENDING) {
+                glow[i] = v | PENDING;
+                if old & PENDING == 0 {
+                    queue.push(i as u32);
+                }
             }
         }
     }
@@ -340,24 +361,34 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
         let i = queue[at] as usize;
         at += 1;
         glowing |= ((reach(i) == 0) as u32) << (i >> 17);
-        let l = glow[i];
+        let l = glow[i] & !PENDING;
+        glow[i] = l;
         let next = fade_rgb(l);
         if next == 0 {
             continue;
         }
         for n in neighbors(i) {
-            let old = glow[n];
-            if improvements(old, next) == 0 {
+            let pending = glow[n] & PENDING;
+            let old = glow[n] & !PENDING;
+            let improved = improvements(old, next);
+            if improved == 0 {
                 continue;
             }
             let a = f.loss(n);
             if a >= 15 {
                 continue;
             }
-            let v = if a <= 1 { merge_rgb(old, next) } else { merge_rgb(old, unpack_rgb(dim(pack_rgb(l), a))) };
+            let v = if a <= 1 {
+                let mask = (improved >> 4) * 15;
+                (old & !mask) | (next & mask)
+            } else {
+                merge_rgb(old, unpack_rgb(dim(pack_rgb(l), a)))
+            };
             if v != old && can_reach(v, reach(n)) {
-                glow[n] = v;
-                queue.push(n as u32);
+                glow[n] = v | PENDING;
+                if pending == 0 {
+                    queue.push(n as u32);
+                }
             }
         }
     }
@@ -576,6 +607,32 @@ mod tests {
     use super::*;
     use crate::block::id;
     use crate::worldgen::{Dimension, Generator, column::generate};
+
+    #[test]
+    fn padded_field_addresses_match_block_storage() {
+        let g = Generator::new(2026);
+        let mut cols: [Column; 9] = std::array::from_fn(|i| generate(&g, ColPos::new(i as i32 % 3 - 1, i as i32 / 3 - 1)));
+        // Include all storage representations, and a wide state carrying metadata.
+        cols[0].blocks[0] = Arc::new(Blocks::Uniform(id::GLASS));
+        let mut wide = boxed::<u16, CS3>();
+        for (i, state) in wide.iter_mut().enumerate() {
+            *state = block::with_meta([id::WATER, id::FELLSTONE, id::GLASS, id::LANTERN_CYAN][i % 4], (i % 7) as u16);
+        }
+        cols[4].blocks[SY / 2] = Arc::new(Blocks::Wide(wide));
+        let field = Field::new(&std::array::from_fn(|i| &cols[i]));
+        for y in 0..HEIGHT {
+            for z in 0..D {
+                for x in 0..D {
+                    let wx = x + M;
+                    let wz = z + M;
+                    let col = &cols[(wz / CS) * 3 + wx / CS];
+                    let state = col.get(wx % CS, y as i32 + Y_MIN, wz % CS);
+                    let expected = reg().absorb[id_of(state) as usize];
+                    assert_eq!(field.loss((y * D + z) * D + x), expected, "{x},{y},{z}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn nibble_maths() {
