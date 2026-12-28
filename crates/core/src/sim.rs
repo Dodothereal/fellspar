@@ -225,6 +225,7 @@ impl Sim {
     /// Advance one twentieth of a second.
     pub fn step(&mut self) {
         let t0 = std::time::Instant::now();
+        self.world.begin_edit_marks();
         self.tick += 1;
         if self.rules.clock {
             self.days += DT / DAY_SECONDS;
@@ -251,6 +252,7 @@ impl Sim {
         if self.tick.is_multiple_of(5) {
             self.tread();
         }
+        self.world.end_edit_marks();
         self.stats.creatures = self.creatures.len() as u32;
         self.stats.micros = t0.elapsed().as_micros() as u32;
     }
