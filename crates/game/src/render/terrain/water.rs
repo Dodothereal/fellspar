@@ -88,11 +88,12 @@ impl Pool {
 }
 
 impl Terrain {
-    pub(super) fn dominant_pool(&self, v: &ViewSet) -> (Option<f32>, bool) {
+    pub(super) fn dominant_pool(&self, v: &ViewSet) -> (Option<f32>, bool, bool) {
         let y = v.cam_block.y as f32 + v.cam_frac.y;
         let mut plane = None;
         let mut best = 0.0;
         let mut local = false;
+        let mut close = false;
         for &(_, i) in self.visibility.blend.iter().rev() {
             let item = &self.items[i as usize];
             let levels = self.pools[item.slot as usize].levels();
@@ -108,6 +109,9 @@ impl Terrain {
                 // Wildlife is drawn within 150 blocks. A distant sea cannot
                 // reflect any of it, so it needs no dynamic layer.
                 local |= d2 < 156.0 * 156.0;
+                // Close visible water needs the actual moving virtual eye;
+                // far pools continue to reuse the guarded cached image.
+                close |= d2 < 24.0 * 24.0;
                 let area = pool.area / (d2 + pool.area * 0.25);
                 if area > best {
                     best = area;
@@ -115,7 +119,7 @@ impl Terrain {
                 }
             }
         }
-        (plane, local)
+        (plane, local, close)
     }
 }
 

@@ -613,15 +613,15 @@ impl Terrain {
 
     /// Cull and list what each pass should draw, then queue the expansion.
     pub(super) fn prepare(&mut self, gpu: &Gpu, s: &Streamer, v: &ViewSet,
-        mirror: impl FnOnce(Option<f32>) -> Option<super::reflection::View>) -> DrawLists {
+        mirror: impl FnOnce((Option<f32>, bool)) -> Option<super::reflection::View>) -> DrawLists {
         self.refresh(s, v.cam_block);
         self.sight_lines(v);
         self.batch_data.entries.clear();
         self.batch_data.clipped = false;
         let (mut lists, mut out) = self.main_passes(v);
-        let (plane, local) = if v.reflect != Reflection::Off { self.dominant_pool(v) } else { (None, false) };
+        let (plane, local, close) = if v.reflect != Reflection::Off { self.dominant_pool(v) } else { (None, false, false) };
         lists.local_water = local;
-        let reflection = mirror(plane);
+        let reflection = mirror((plane, close));
         self.stats.quads_drawn = out;
         let data = &mut self.batch_data;
         let cut = &mut self.visibility.cut;

@@ -873,8 +873,8 @@ impl Renderer {
         let set = ViewSet { cam_block, cam_frac, main: Frustum::new(&steady), reflect, shadows: &redraw, light: sky.light_dir };
         let began = std::time::Instant::now();
         let mut requested = false;
-        let lists = self.terrain.prepare(&self.gpu, stream, &set, |plane| {
-            let view = self.mirror.update(scene, plane, aspect);
+        let lists = self.terrain.prepare(&self.gpu, stream, &set, |(plane, close)| {
+            let view = self.mirror.update(scene, plane, aspect, close);
             requested = view.is_some();
             view
         });
