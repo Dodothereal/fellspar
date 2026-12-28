@@ -11,6 +11,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 struct Live {
@@ -19,11 +20,49 @@ struct Live {
     config: wgpu::SurfaceConfiguration,
     game: Game,
     last: Instant,
+    deadline: Option<(Duration, Instant)>,
     grabbed: bool,
     focused: bool,
     occluded: bool,
     vsync: bool,
-    fullscreen: bool,
+    fullscreen: FullscreenState,
+}
+
+/// Keep simulation time on the actual acquisition clock. The limiter
+/// instead advances its own deadlines so a small wake-up delay doesn't
+/// reduce the requested rate on every subsequent frame.
+fn next_deadline(previous: Option<(Duration, Instant)>, now: Instant, interval: Option<Duration>) -> Option<(Duration, Instant)> {
+    let interval = interval?;
+    let anchor = match previous {
+        Some((old, due)) if old == interval && due <= now && now - due < interval => due,
+        // A forced early redraw, changed cap or a long stall starts a new cadence.
+        _ => now,
+    };
+    Some((interval, anchor + interval))
+}
+
+#[derive(Default)]
+struct FullscreenState {
+    requested: bool,
+    pending: Option<Instant>,
+}
+
+impl FullscreenState {
+    /// OS title-bar controls and F11 can both switch the window mode. Let
+    /// an outstanding native transition finish before adopting its result.
+    fn sync(&mut self, preference: &mut bool, native: bool, now: Instant) -> Option<bool> {
+        if *preference != self.requested {
+            self.requested = *preference;
+            self.pending = Some(now + Duration::from_secs(2));
+            return Some(*preference);
+        }
+        if native == self.requested || self.pending.is_none_or(|until| now >= until) {
+            self.pending = None;
+            self.requested = native;
+            *preference = native;
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -90,6 +129,12 @@ fn present_mode(surface: &wgpu::Surface, adapter: &wgpu::Adapter, vsync: bool) -
     [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox].into_iter().find(|m| have.contains(m)).unwrap_or(wgpu::PresentMode::Fifo)
 }
 
+fn refresh_limit(window: &Window, mode: wgpu::PresentMode) -> Option<f32> {
+    if mode != wgpu::PresentMode::Fifo { return None; }
+    let rate = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).filter(|&hz| hz > 0);
+    Some(rate.unwrap_or(60_000) as f32 * 0.001)
+}
+
 impl Live {
     fn open(events: &ActiveEventLoop) -> Result<Live, String> {
         let root = home();
@@ -110,11 +155,13 @@ impl Live {
         config.desired_maximum_frame_latency = 2;
         surface.configure(&gpu.device, &config);
         let vsync = settings.vsync;
-        let game = Game::new(gpu, config.format, (config.width, config.height), settings, root, Audio::open());
-        Ok(Live { window, surface, config, game, last: Instant::now(), grabbed: false, focused: true, occluded: false, vsync, fullscreen: false })
+        let mut game = Game::new(gpu, config.format, (config.width, config.height), settings, root, Audio::open());
+        game.refresh_hz = refresh_limit(&window, config.present_mode);
+        Ok(Live { window, surface, config, game, last: Instant::now(), deadline: None, grabbed: false, focused: true, occluded: false, vsync, fullscreen: FullscreenState::default() })
     }
 
-    fn configure(&self) {
+    fn configure(&mut self) {
+        self.game.refresh_hz = refresh_limit(&self.window, self.config.present_mode);
         self.surface.configure(&self.game.renderer.gpu.device, &self.config);
     }
 
@@ -137,15 +184,14 @@ impl Live {
         self.window.set_cursor_visible(!want);
     }
 
-    fn draw(&mut self) {
+    fn draw(&mut self) -> bool {
         if self.game.settings.vsync != self.vsync {
             self.vsync = self.game.settings.vsync;
             self.config.present_mode = present_mode(&self.surface, &self.game.renderer.gpu.adapter, self.vsync);
             self.configure();
         }
-        if self.game.settings.fullscreen != self.fullscreen {
-            self.fullscreen = self.game.settings.fullscreen;
-            self.window.set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
+        if let Some(full) = self.fullscreen.sync(&mut self.game.settings.fullscreen, self.window.fullscreen().is_some(), Instant::now()) {
+            self.window.set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
         }
         self.grab();
         use wgpu::CurrentSurfaceTexture as C;
@@ -154,12 +200,12 @@ impl Live {
             C::Suboptimal(t) => (t, true),
             C::Outdated | C::Lost => {
                 self.configure();
-                return;
+                return false;
             }
             // Hidden or busy: try again on the next pass.
             _ => {
                 std::thread::sleep(std::time::Duration::from_millis(8));
-                return;
+                return false;
             }
         };
         let view = frame.texture.create_view(&Default::default());
@@ -170,9 +216,12 @@ impl Live {
         self.game.frame(dt, &view);
         self.window.pre_present_notify();
         self.game.renderer.gpu.queue.present(frame);
+        let interval = frame_interval(self.game.screen, self.game.settings.frame_limit);
+        self.deadline = next_deadline(self.deadline, now, interval);
         if stale {
             self.configure();
         }
+        true
     }
 }
 
@@ -226,7 +275,9 @@ impl ApplicationHandler for App {
             if !l.focused || l.occluded {
                 return;
             }
-            l.window.request_redraw();
+            if wake_on_input(l.game.screen, l.game.settings.frame_limit) {
+                l.window.request_redraw();
+            }
         }
         let input = &mut l.game.input;
         match e {
@@ -242,9 +293,11 @@ impl ApplicationHandler for App {
                     l.game.resize(s.width, s.height);
                 }
             }
+            WindowEvent::Moved(_) => l.game.refresh_hz = refresh_limit(&l.window, l.config.present_mode),
             WindowEvent::Occluded(hidden) => {
                 l.occluded = hidden;
                 l.last = Instant::now();
+                l.deadline = None;
                 if hidden {
                     l.game.lost_focus();
                 } else {
@@ -255,6 +308,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(f) => {
                 l.focused = f;
                 l.last = Instant::now();
+                l.deadline = None;
                 if !f {
                     l.game.lost_focus();
                 }
@@ -266,6 +320,7 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(k) = event.physical_key {
                     let down = event.state == ElementState::Pressed;
+                    let k = input.shortcut(k, &event.key_without_modifiers(), down);
                     if event.repeat {
                         input.repeat(k);
                     } else {
@@ -301,8 +356,7 @@ impl ApplicationHandler for App {
                 };
             }
             WindowEvent::RedrawRequested => {
-                if !l.occluded {
-                    l.draw();
+                if !l.occluded && l.draw() {
                     self.frames += 1;
                 }
                 let over = self.limit.zip(self.started).is_some_and(|(s, t)| t.elapsed().as_secs_f32() > s);
@@ -326,7 +380,7 @@ impl ApplicationHandler for App {
             return;
         }
         let Some(l) = &mut self.live else { return };
-        if !l.focused || l.occluded {
+        if !keep_drawing(l.focused, l.occluded, self.limit) {
             if let Some((limit, start)) = self.limit.zip(self.started) {
                 let remaining = limit - start.elapsed().as_secs_f32();
                 if remaining > 0.0 {
@@ -339,12 +393,9 @@ impl ApplicationHandler for App {
             }
             return;
         }
-        if let Some(interval) = menu_interval(l.game.screen) {
-            let next = l.last + interval;
-            if Instant::now() < next {
-                events.set_control_flow(ControlFlow::WaitUntil(next));
-                return;
-            }
+        if let Some((_, next)) = l.deadline && Instant::now() < next {
+            events.set_control_flow(ControlFlow::WaitUntil(next));
+            return;
         }
         events.set_control_flow(ControlFlow::Poll);
         l.window.request_redraw();
@@ -352,6 +403,40 @@ impl ApplicationHandler for App {
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.finish();
+    }
+}
+
+/// A timed window smoke test can launch without keyboard focus. Let it
+/// exercise presentation without taking focus or accepting background
+/// input. A hidden surface should always sleep until it becomes visible.
+fn keep_drawing(focused: bool, hidden: bool, limit: Option<f32>) -> bool {
+    !hidden && (focused || limit.is_some())
+}
+
+#[test]
+fn a_visible_timed_test_can_draw_without_taking_focus() {
+    assert!(keep_drawing(true, false, None));
+    assert!(!keep_drawing(false, false, None));
+    assert!(keep_drawing(false, false, Some(3.0)));
+    for focused in [false, true] {
+        for limit in [None, Some(3.0)] {
+            assert!(!keep_drawing(focused, true, limit));
+        }
+    }
+}
+
+// A capped frame should not leave a click sitting in an interactive menu
+// while the pointer is already moving to the next slot.
+fn wake_on_input(screen: Screen, limit: u32) -> bool {
+    screen != Screen::Play && frame_interval(screen, limit).is_some()
+}
+
+fn frame_interval(screen: Screen, limit: u32) -> Option<Duration> {
+    if limit > 0 && !matches!(screen, Screen::Arriving | Screen::ReadFailure) {
+        let minimum = Duration::from_secs_f64(1.0 / limit as f64);
+        Some(minimum.max(menu_interval(screen).unwrap_or_default()))
+    } else {
+        menu_interval(screen)
     }
 }
 
@@ -372,6 +457,61 @@ fn gameplay_and_loading_are_never_paced_by_menu_timers() {
         assert_eq!(menu_interval(s), None);
     }
     assert!(menu_interval(Screen::Pause) > menu_interval(Screen::Title));
+}
+
+#[test]
+fn caps_are_optional_and_never_delay_streaming() {
+    assert_eq!(frame_interval(Screen::Play, 0), None);
+    assert_eq!(frame_interval(Screen::Play, 100), Some(Duration::from_millis(10)));
+    assert_eq!(frame_interval(Screen::Arriving, 30), None);
+    assert_eq!(frame_interval(Screen::Pause, 144), menu_interval(Screen::Pause));
+}
+
+#[test]
+fn input_wakes_interactive_screens_even_at_a_low_cap() {
+    for screen in [Screen::Satchel, Screen::Machine((1, 2, 3)), Screen::Console, Screen::Pause] {
+        assert!(wake_on_input(screen, 15));
+    }
+    assert!(!wake_on_input(Screen::Play, 15));
+    assert!(!wake_on_input(Screen::Arriving, 15));
+}
+
+#[test]
+fn delayed_wakes_keep_their_cadence_without_a_backlog_after_stalls() {
+    let start = Instant::now();
+    let interval = frame_interval(Screen::Play, 240).unwrap();
+    let mut due = next_deadline(None, start, Some(interval));
+    for i in 1..=240 {
+        let wake = start + interval * i + Duration::from_micros(500);
+        due = next_deadline(due, wake, Some(interval));
+        assert_eq!(due.unwrap().1, start + interval * (i + 1));
+    }
+    let late = start + Duration::from_secs(2);
+    let rebased = next_deadline(due, late, Some(interval));
+    assert_eq!(rebased.unwrap().1, late + interval);
+    let changed = next_deadline(rebased, late, Some(2 * interval));
+    assert_eq!(changed.unwrap().1, late + 2 * interval);
+    assert_eq!(next_deadline(changed, late, None), None);
+}
+
+#[test]
+fn native_and_requested_fullscreen_changes_stay_in_sync() {
+    let mut mode = FullscreenState::default();
+    let mut full = false;
+    let t = Instant::now();
+    assert_eq!(mode.sync(&mut full, true, t), None);
+    assert!(full);
+    full = false;
+    assert_eq!(mode.sync(&mut full, true, t), Some(false));
+    assert_eq!(mode.sync(&mut full, true, t), None);
+    assert!(!full);
+    assert_eq!(mode.sync(&mut full, false, t), None);
+    assert_eq!(mode.sync(&mut full, true, t), None);
+    assert!(full);
+    full = false;
+    assert_eq!(mode.sync(&mut full, true, t), Some(false));
+    assert_eq!(mode.sync(&mut full, true, t + Duration::from_secs(3)), None);
+    assert!(full, "recover from a rejected request");
 }
 
 #[test]

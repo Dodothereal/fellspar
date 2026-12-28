@@ -12,7 +12,7 @@ const WEDGES: usize = 256;
 pub struct Horizon {
     /// Tangent of the highest blocked angle per wedge.
     blocked: [f32; WEDGES],
-    /// Directions of wedge edges.
+    /// Reciprocal directions of wedge edges for ray-box intersections.
     edges: Vec<Vec2>,
 }
 
@@ -52,26 +52,30 @@ impl Plot {
     /// First wedge and number of wedges covered, rounded outward.
     #[inline]
     fn wedges(&self) -> (usize, usize) {
-        let c = [self.lo, Vec2::new(self.hi.x, self.lo.y), self.hi, Vec2::new(self.lo.x, self.hi.y)];
-        let mid = bearing((self.lo + self.hi) * 0.5);
-        let (mut a, mut b) = (0.0f32, 0.0f32);
-        for p in c {
-            // Offsets from the middle, so wrapping past zero is harmless.
-            let d = bearing(p) - mid;
-            let d = if d < -2.0 { d + 4.0 } else if d >= 2.0 { d - 4.0 } else { d };
-            a = a.min(d);
-            b = b.max(d);
-        }
-        let k = WEDGES as f32 / 4.0;
-        let first = ((mid + a) * k).floor();
-        let last = ((mid + b) * k).floor();
-        (first as i32 as usize % WEDGES, (last - first) as usize + 1)
+        // A rectangle outside the eye spans at most half a turn. In
+        // each half-plane its extreme bearings are the two tangent
+        // corners. On an axis crossing both are on the nearer edge.
+        let (a, b) = (self.lo, self.hi);
+        let (left, right) = if a.x >= 0.0 {
+            (Vec2::new(if a.y < 0.0 { a.x } else { b.x }, a.y),
+             Vec2::new(if b.y < 0.0 { b.x } else { a.x }, b.y))
+        } else if b.x <= 0.0 {
+            (Vec2::new(if b.y < 0.0 { a.x } else { b.x }, b.y),
+             Vec2::new(if a.y < 0.0 { b.x } else { a.x }, a.y))
+        } else if a.y >= 0.0 {
+            (Vec2::new(b.x, a.y), a)
+        } else {
+            (Vec2::new(a.x, b.y), b)
+        };
+        let bin = |point| (bearing(point) * (WEDGES as f32 * 0.25)) as usize % WEDGES;
+        let first = bin(left);
+        let last = bin(right);
+        (first, (last + WEDGES - first) % WEDGES + 1)
     }
 
     /// Where a ray from the eye enters and leaves.
     #[inline(always)]
-    fn cross(&self, d: Vec2) -> Option<(f32, f32)> {
-        let inv = Vec2::new(1.0 / d.x, 1.0 / d.y);
+    fn cross(&self, inv: Vec2) -> Option<(f32, f32)> {
         let (a, b) = (self.lo * inv, self.hi * inv);
         let near = a.min(b).max_element();
         let far = a.max(b).min_element();
@@ -81,7 +85,7 @@ impl Plot {
 
 impl Horizon {
     pub fn new() -> Horizon {
-        Horizon { blocked: [f32::NEG_INFINITY; WEDGES], edges: (0..=WEDGES).map(|i| heading(i as f32 * 4.0 / WEDGES as f32)).collect() }
+        Horizon { blocked: [f32::NEG_INFINITY; WEDGES], edges: (0..WEDGES).map(|i| heading(i as f32 * 4.0 / WEDGES as f32).recip()).collect() }
     }
 
     pub fn reset(&mut self) {
@@ -135,6 +139,31 @@ impl Sight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tangent_corners_cover_the_plot_even_across_axis_crossings() {
+        for size in [32.0, 64.0, 512.0, 8192.0] {
+            for eye in [Vec2::ZERO, Vec2::new(0.13, 0.87), Vec2::new(0.98, 0.31), Vec2::splat(0.5)] {
+                for x in -18..=18 {
+                    for y in -18..=18 {
+                        let lo = (Vec2::new(x as f32, y as f32) - eye) * size;
+                        let p = Plot { lo, hi: lo + size };
+                        if p.nearest_squared() < 1.0 { continue; }
+                        let (first, count) = p.wedges();
+                        assert!(count <= WEDGES / 2 + 1);
+                        for ix in 0..=4 {
+                            for iy in 0..=4 {
+                                let v = lo + Vec2::new(ix as f32, iy as f32) * (size * 0.25);
+                                let index = (bearing(v) * (WEDGES as f32 * 0.25)) as usize % WEDGES;
+                                assert!((index + WEDGES - first) % WEDGES < count,
+                                    "{v:?} in {lo:?} + {size}, wedge {index}, span {first} + {count}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// March a dense fan of rays and see what they really reach.
     #[test]

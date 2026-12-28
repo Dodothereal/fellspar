@@ -2,7 +2,11 @@
 //! A sleeping dimension keeps no streamed columns, meshes or worker threads.
 
 use super::*;
+use crate::creature::Mood;
 use crate::worldgen::Dimension;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReturnPoint {
@@ -29,6 +33,59 @@ struct Resident {
     seed: u32,
     #[serde(default)]
     appearance: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    summoned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    behavior: Option<Behavior>,
+}
+
+/// Only living residents have a gait and decisions in progress. Contact
+/// drives both the first pose and steering before the next collision sweep.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Behavior {
+    mood: Mood,
+    mull: f32,
+    alert: f32,
+    attention: f32,
+    stride: f32,
+    hurt: f32,
+    cooldown: f32,
+    attack_age: f32,
+    floor: bool,
+    wall: bool,
+    ceiling: bool,
+    in_fluid: bool,
+}
+
+impl Resident {
+    fn resume(self) -> Creature {
+        // Start interpolation at the saved pose. Keep the exact random state
+        // reached by the resident, even if the constructor normalizes its seed.
+        let mut c = Creature {
+            seed: self.seed, vel: self.velocity, yaw: self.yaw, age: self.age,
+            last_yaw: self.yaw, last_vel: self.velocity.as_vec3(),
+            health: self.health, item: self.item, lost: self.lost,
+            appearance: self.appearance.unwrap_or(self.seed), summoned: self.summoned,
+            ..Creature::new(self.kind, self.pos, self.seed)
+        };
+        if let Some(b) = self.behavior.filter(|_| self.kind.is_living()) {
+            c.mood = b.mood;
+            c.mull = b.mull;
+            c.alert = b.alert;
+            c.attention = b.attention;
+            c.stride = b.stride;
+            c.hurt = b.hurt;
+            c.cooldown = b.cooldown;
+            c.attack_age = b.attack_age;
+            c.contact = physics::Contact { floor: b.floor, wall: b.wall, ceiling: b.ceiling };
+            c.in_fluid = b.in_fluid;
+        } else if let Mood::Roam { heading } = &mut c.mood {
+            // Older saves only recorded facing. Fly or swim along that
+            // bearing instead of turning toward the constructor's random yaw.
+            *heading = c.yaw;
+        }
+        c
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +131,13 @@ impl Realm {
                 .map(|c| Resident {
                     kind: c.kind, pos: c.pos, velocity: c.vel, yaw: c.yaw, age: c.age,
                     health: c.health, item: c.item, lost: c.lost, seed: c.seed, appearance: Some(c.appearance),
+                    summoned: c.summoned,
+                    behavior: c.kind.is_living().then_some(Behavior {
+                        mood: c.mood, mull: c.mull, alert: c.alert, attention: c.attention,
+                        stride: c.stride, hurt: c.hurt, cooldown: c.cooldown, attack_age: c.attack_age,
+                        floor: c.contact.floor, wall: c.contact.wall, ceiling: c.contact.ceiling,
+                        in_fluid: c.in_fluid,
+                    }),
                 }).collect(),
             chart: s.chart_seen.clone(),
             pin: s.pin,
@@ -136,15 +200,7 @@ impl Realm {
                 sim.later.push(Reverse((tick, pos)));
             }
         }
-        for r in self.residents {
-            sim.creatures.push(Creature {
-                // A new creature normalizes its starting seed. Preserve the
-                // exact random state already reached by a returning resident.
-                seed: r.seed, vel: r.velocity, yaw: r.yaw, last_yaw: r.yaw, age: r.age, health: r.health, item: r.item, lost: r.lost,
-                last_vel: r.velocity.as_vec3(), appearance: r.appearance.unwrap_or(r.seed),
-                ..Creature::new(r.kind, r.pos, r.seed)
-            });
-        }
+        sim.creatures.extend(self.residents.into_iter().map(Resident::resume));
         sim
     }
 }

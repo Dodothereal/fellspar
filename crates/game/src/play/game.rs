@@ -1,5 +1,6 @@
 //! The whole game without a window: input goes in, frames come out.
 
+mod resolution;
 mod worlds;
 use worlds::WorldIndex;
 
@@ -106,6 +107,8 @@ pub struct Game {
     figure_time: f32,
     pub hud: bool,
     applied: Settings,
+    pub(crate) refresh_hz: Option<f32>,
+    adaptive: resolution::Adaptive,
     /// Recent frame times in milliseconds.
     pace: [f32; 120],
     at: usize,
@@ -155,6 +158,8 @@ impl Game {
             figure_time: -1.0,
             hud: true,
             applied: settings.clone(),
+            refresh_hz: None,
+            adaptive: resolution::Adaptive::default(),
             settings,
             pace: [16.0; 120],
             at: 0,
@@ -181,6 +186,7 @@ impl Game {
     pub fn resize(&mut self, w: u32, h: u32) {
         if (w, h) != self.size && w > 0 && h > 0 {
             self.size = (w, h);
+            self.adaptive = resolution::Adaptive::default();
             self.renderer.resize(w, h);
         }
     }
@@ -318,6 +324,7 @@ impl Game {
 
     pub fn lost_focus(&mut self) {
         self.input.release_all();
+        self.session.release_zoom();
         self.input.end_frame();
         self.wheel_steps = 0.0;
         self.session.jump_queued = false;
@@ -342,8 +349,9 @@ impl Game {
         self.clock += dt;
         if self.settings != self.applied {
             let old = std::mem::replace(&mut self.applied, self.settings.clone());
-            if old.quality() != self.settings.quality() {
+            if old.quality() != self.settings.quality() || old.auto_fps != self.settings.auto_fps {
                 self.renderer.set_quality(self.settings.quality(), self.size.0, self.size.1);
+                self.adaptive = resolution::Adaptive::default();
             }
             if old.detail != self.settings.detail || old.horizon != self.settings.horizon {
                 self.session.stream.configure(self.settings.detail, self.settings.horizon);
@@ -355,7 +363,16 @@ impl Game {
 
         let was_playing = self.screen == Screen::Play;
         let want = self.controls(dt);
+        if self.settings.auto_fps > 0 {
+            let target = if was_playing && self.screen == Screen::Play {
+                resolution::target(&self.settings, self.refresh_hz)
+            } else { 0.0 };
+            if let Some(scale) = self.adaptive.sample(dt, self.prepared_ms, target, self.renderer.quality.scale, self.settings.scale) {
+                self.renderer.set_scale(scale, self.size.0, self.size.1);
+            }
+        }
         if was_playing && self.screen != Screen::Play {
+            self.session.release_zoom();
             self.session.jump_queued = false;
             self.session.sim.rest();
             self.session.sim.draw = 0.0;
@@ -390,6 +407,7 @@ impl Game {
                     self.session.sim.lose(held);
                     self.bag.clear_search();
                     self.screen = Screen::Fallen;
+                    self.session.release_zoom();
                     self.input.release_all();
                 }
                 // A pointer stack belongs to the current UI. Saving it while
@@ -413,7 +431,7 @@ impl Game {
         if let Some(a) = &self.audio {
             let hush = matches!(self.screen, Screen::Pause | Screen::ReadFailure | Screen::Guide(_) | Screen::Settings(true));
             a.dimension(self.session.sim.dimension());
-            a.levels(self.settings.volume, self.settings.music, hush);
+            a.mix_levels(self.settings.volume, self.settings.music, self.settings.effects, self.settings.ambience, hush);
         }
 
         let playing = !self.session.is_backdrop();
@@ -425,7 +443,8 @@ impl Game {
             self.renderer.terrain.apply(&self.renderer.gpu, events);
             self.renderer.overlay_only()
         } else {
-            self.session.populate(&mut self.stage, &scene, playing && self.hud && self.screen == Screen::Play);
+            let aspect = self.size.0 as f32 / self.size.1 as f32;
+            self.session.populate(&mut self.stage, &scene, aspect, playing && self.hud && self.screen == Screen::Play, &self.settings);
             self.renderer.render(&scene, &self.session.stream, events, &self.stage, out)
         };
 
@@ -524,6 +543,7 @@ impl Game {
             Screen::Console => {
                 if esc {
                     self.screen = Screen::Play;
+                    self.input.release_all();
                 } else {
                     self.console(&typed);
                 }
@@ -555,6 +575,7 @@ impl Game {
             }
             Screen::Pause => {
                 if esc {
+                    self.input.release_all();
                     self.screen = Screen::Play;
                 } else if self.input.take(K::KeyH) {
                     self.open_guide();
@@ -646,7 +667,8 @@ impl Game {
         // Looking.
         let s = &mut self.session;
         let look = self.input.look;
-        let speed = 0.0021 * self.settings.sensitivity * (1.0 - s.sim.draw * 0.4);
+        let scale = s.zoom(self.input.down(K::KeyZ), dt, self.settings.magnification);
+        let speed = 0.0021 * self.settings.sensitivity * scale * (1.0 - s.sim.draw * 0.4);
         let p = &mut s.sim.player;
         p.yaw = (p.yaw + look.x * speed).rem_euclid(std::f32::consts::TAU);
         let dy = look.y * speed * if self.settings.invert { -1.0 } else { 1.0 };
@@ -698,7 +720,7 @@ impl Game {
         let [mine, act, _] = self.input.buttons;
         let fresh = self.input.clicked[0];
         if mine || fresh {
-            s.sim.strike(dt, fresh);
+            s.strike(dt, fresh);
         } else {
             s.sim.rest();
         }
@@ -886,7 +908,7 @@ impl Game {
                     let (a, r) = (i as f64 * 2.4, 0.7 * (i as f64).sqrt());
                     let (x, z) = (base.x + a.cos() * r, base.z + a.sin() * r);
                     let y = sim.world.ground(x.floor() as i32, z.floor() as i32).map_or(base.y, |y| y as f64);
-                    sim.creatures.push(Creature::new(k, DVec3::new(x, y + 0.05, z), i * 7919 + 13));
+                    sim.creatures.push(Creature { summoned: true, ..Creature::new(k, DVec3::new(x, y + 0.05, z), i * 7919 + 13) });
                 }
                 format!("{n} {}", k.traits().name)
             }
@@ -1055,6 +1077,10 @@ impl Game {
 
     pub(crate) fn map_ready(&self) -> bool { self.atlas.ready() }
 
+    pub(crate) fn guide_page(&self) -> Option<usize> {
+        matches!(self.screen, Screen::Guide(_)).then_some(self.guide_page)
+    }
+
     pub(crate) fn search_text(&self) -> &str { &self.bag.search }
 
     pub fn fps(&self) -> (f32, f32) {
@@ -1081,9 +1107,13 @@ impl Game {
             lines.push(format!("{}    {}", s.sim.dimension().name(), s.sim.dimension().biome_name(s.sim.world.biome_at(c.x, c.z))));
             lines.push(format!("X {:.1}   Y {:.1}   Z {:.1}", p.pos.x, p.pos.y, p.pos.z));
             lines.push(format!("Frame {:.1} ms   99th percentile {worst:.1} ms", 1000.0 / fps));
+            if self.settings.auto_fps > 0 {
+                let goal = resolution::target(&self.settings, self.refresh_hz);
+                lines.push(format!("Scene {:.0}%   Auto target {goal:.0} FPS", self.renderer.quality.scale * 100.0));
+            }
             if self.renderer.gpu.timestamps {
                 lines.push(format!("CPU {:.2} ms   GPU {:.2} ms   Tick {:.2} ms", self.cpu_ms, g.total, s.sim.stats.micros as f32 / 1000.0));
-                lines.push(format!("Shadow {:.2}   Land {:.2}   Water {:.2}   Post {:.2} ms", g.shadow, g.opaque, g.blend, g.post));
+                lines.push(format!("Shadow {:.2}   Land {:.2}   Water {:.2}   Post {:.2} ms", g.shadow, g.opaque, g.blend + g.mirror, g.post));
             } else {
                 lines.push(format!("CPU {:.2} ms   GPU timings unavailable", self.cpu_ms));
             }

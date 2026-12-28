@@ -1,6 +1,22 @@
 use super::*;
 use fellspar_core::chunk::Y_MAX;
 
+#[test]
+fn density_scales_the_work_and_zero_stops_weather_and_debris() {
+    let mut effects = Particles::default();
+    effects.set_density(0.5);
+    effects.splash(DVec3::ZERO, 12);
+    assert_eq!(effects.len(), 6);
+    effects.set_density(0.0);
+    effects.splash(DVec3::ZERO, 12);
+    effects.burst([0; 3], id::FELL_BRICK);
+    let world = World::new(2026);
+    effects.ambient(&world, DVec3::ZERO, true, 0.1);
+    let mut stage = Stage::default();
+    effects.weather(&mut stage, &world, DVec3::Y * 180.0, 9.0, [1.0, 0.0], Quat::IDENTITY);
+    assert!(stage.list.is_empty() && effects.len() == 0 && effects.probes == 0.0);
+}
+
 /// Drive actual crossing events, camera and temporal smoothing on a test save.
 /// Optional PNGs go only to a caller-supplied review folder.
 #[test]

@@ -1,7 +1,10 @@
 //! Weather and distant, unlocalized sounds. All sources are continuous or
 //! have their own envelopes, including when a portal crossing is reversed.
-use super::Air;
+mod layer;
+
+use super::{Air, smooth};
 use fellspar_core::worldgen::Dimension;
+use layer::Layer;
 use std::f32::consts::TAU;
 
 fn noise(seed: &mut u32) -> f32 {
@@ -15,14 +18,6 @@ fn tone(phase: &mut f32, step: f32) -> f32 {
         *phase -= TAU;
     }
     phase.sin()
-}
-
-fn smooth(level: &mut f32, target: f32, amount: f32) {
-    *level += (target - *level) * amount;
-    // A weather fade can otherwise spend hours in subnormal arithmetic.
-    if level.abs() < 1e-16 {
-        *level = 0.0;
-    }
 }
 
 /// A narrow band of wind through a hollow. The noise excites the resonance
@@ -92,6 +87,13 @@ pub(super) struct Ambience {
     air: Air,
     cinder: f32,
     sky: f32,
+    submerged: Layer,
+    shore: Layer,
+    forest: Layer,
+    rainfall: Layer,
+    gusts: Layer,
+    night: Layer,
+    cavern: Layer,
     // Slow modulation at control rate, interpolated over 64 frames.
     level: [f32; 4],
     delta: [f32; 4],
@@ -117,6 +119,13 @@ impl Ambience {
             air: Air::default(),
             cinder: 0.0,
             sky: 0.0,
+            submerged: Layer::load("submerged", sr, 17),
+            shore: Layer::load("drift", sr, 931),
+            forest: Layer::load("canopy", sr, 3061),
+            rainfall: Layer::load("rain", sr, 741),
+            gusts: Layer::load("wind", sr, 5333),
+            night: Layer::load("night", sr, 6473),
+            cavern: Layer::load("cave", sr, 2179),
             level: [0.0; 4],
             delta: [0.0; 4],
             wind: [0.0; 3],
@@ -166,6 +175,8 @@ impl Ambience {
         let air = &mut self.air;
         smooth(&mut air.wind, target.wind, ease);
         smooth(&mut air.rain, target.rain, ease);
+        smooth(&mut air.shore, target.shore, ease);
+        smooth(&mut air.forest, target.forest, ease * 0.65);
         smooth(&mut air.cave, target.cave, ease);
         smooth(&mut air.under, target.under, ease * 6.0);
         smooth(&mut air.crickets, target.crickets, ease);
@@ -174,6 +185,12 @@ impl Ambience {
         self.cinder = if dimension == Dimension::Cinder { (self.cinder + fade).min(1.0) } else { (self.cinder - fade).max(0.0) };
         self.sky = if dimension == Dimension::Aether { (self.sky + fade).min(1.0) } else { (self.sky - fade).max(0.0) };
         let surface = (1.0 - self.cinder - self.sky).max(0.0);
+        // The mixer filters the entire scene underwater. Also let the current
+        // replace distant outdoor sounds, keeping just a hint of rain overhead.
+        let above = 1.0 - air.under;
+        let open = surface * above * (1.0 - air.cave);
+        let rain = air.rain * (1.0 - air.under * 0.82);
+        let insects = open * air.crickets * (1.0 - air.rain);
 
         let n = noise(&mut self.seed);
         let side = noise(&mut self.seed);
@@ -183,22 +200,46 @@ impl Ambience {
         self.wind[2] += (side - self.wind[2]) * self.low;
         // Wind at island height catches the high hollows. Leave the low
         // gusts to the Surface and the volcanic valleys.
-        let breeze = self.wind[1] * air.wind * gust * (1.5 - self.cinder - 1.36 * self.sky);
+        let wind_gain = if self.gusts.available() { 0.35 } else { 1.5 };
+        let breeze = self.wind[1] * air.wind * gust * (wind_gain * open + 0.5 * self.cinder + 0.14 * self.sky);
         self.rain[0] += (n - self.rain[0]) * self.hiss;
         self.rain[1] += (self.rain[0] - self.rain[1]) * self.low;
         let hiss = self.rain[0] - self.rain[1];
-        let drops = (hiss * 0.10 + self.rain[1] * 0.22) * air.rain * (1.0 - self.cinder);
-        let chirp =
-            if air.crickets * surface > 0.0001 { tone(&mut self.phase[0], (26_300.0 / self.sr).min(2.7)) * cricket * air.crickets * surface * 0.010 } else { 0.0 };
+        let rain_gain = if self.rainfall.available() { 0.14 } else { 1.0 };
+        let drops = (hiss * 0.10 + self.rain[1] * 0.22) * rain * (rain_gain * surface + self.sky);
+        let chirp = if !self.night.available() && insects > 0.0001 {
+            tone(&mut self.phase[0], (26_300.0 / self.sr).min(2.7)) * cricket * insects * 0.010
+        } else {
+            0.0
+        };
         let drone = if air.cave > 0.0001 {
             let a = tone(&mut self.phase[1], TAU * 41.2 / self.sr);
             let b = tone(&mut self.phase[2], TAU * 61.9 / self.sr);
-            (a + 0.6 * b) * air.cave * 0.018 * swell
+            let depth = if self.cavern.available() { 1.0 - surface * 0.55 } else { 1.0 };
+            (a + 0.6 * b) * air.cave * 0.018 * swell * depth
         } else {
             0.0
         };
         let mut l = breeze + drops + chirp + drone;
         let mut r = breeze * 0.86 + drops * 0.94 + chirp * 0.6 + drone;
+
+        let shore = air.shore * open;
+        let leaves = air.forest * open; // the forest probe already accounts for night and storms
+        let water = air.under * surface;
+        self.shore.mix(shore * (0.125 + 0.040 * drift), &mut l, &mut r);
+        self.forest.mix(leaves * (0.070 + 0.035 * gust), &mut l, &mut r);
+        self.submerged.mix(water * (0.21 + 0.045 * swell), &mut l, &mut r);
+        self.gusts.mix(air.wind * open * (0.11 + 0.14 * gust), &mut l, &mut r);
+        self.rainfall.mix(rain * surface * 0.19, &mut l, &mut r);
+        self.night.mix(insects * (0.048 + 0.018 * drift), &mut l, &mut r);
+        self.cavern.mix(air.cave * surface * above * 0.115, &mut l, &mut r);
+
+        // Keep the new environments audible in builds with incomplete banks.
+        let wash = if self.shore.available() { 0.0 } else { shore * (0.035 + 0.070 * drift) };
+        let rustle = if self.forest.available() { 0.0 } else { leaves * (0.012 + 0.032 * gust) };
+        let current = if self.submerged.available() { 0.0 } else { water * (0.19 + 0.16 * swell) };
+        l += self.wind[1] * current + self.rain[1] * wash + self.wind[2] * rustle;
+        r += self.wind[1] * current + self.wind[2] * wash + self.rain[1] * rustle;
 
         if self.cinder > 0.0 {
             let bed = self.rumble.run(n) * (0.010 + 0.009 * swell) + 0.006 * hiss;
@@ -224,8 +265,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recorded_environments_have_width_and_leave_room_for_the_score() {
+        let mut a = Ambience::new(48_000.0);
+        let quiet = Air::default();
+        for (name, available, air) in [
+            ("submerged", a.submerged.available(), Air { under: 1.0, ..quiet }),
+            ("drift", a.shore.available(), Air { shore: 1.0, ..quiet }),
+            ("canopy", a.forest.available(), Air { forest: 1.0, ..quiet }),
+            ("rain", a.rainfall.available(), Air { rain: 1.0, ..quiet }),
+            ("wind", a.gusts.available(), Air { wind: 1.0, ..quiet }),
+            ("night", a.night.available(), Air { crickets: 1.0, ..quiet }),
+            ("cave", a.cavern.available(), Air { cave: 1.0, ..quiet }),
+        ] {
+            if !available {
+                continue;
+            }
+            a.air = air;
+            let (mut center, mut side, mut peak) = (0.0, 0.0, 0.0_f32);
+            let frames = 48_000 * 24;
+            for _ in 0..frames {
+                let (l, r) = a.next(&air, Dimension::Surface);
+                center += ((l + r) * 0.5).powi(2);
+                side += ((l - r) * 0.5).powi(2);
+                peak = peak.max(l.abs()).max(r.abs());
+            }
+            let rms = (center / frames as f32).sqrt();
+            eprintln!("{name}: RMS {rms:.4}, peak {peak:.4}, side power {:.3}", side / center);
+            assert!((0.002..0.04).contains(&rms) && peak < 0.28, "{name}");
+            assert!(side > center * 0.005, "{name}");
+        }
+    }
+
+    #[test]
+    fn dives_and_reversed_portals_fade_out_surface_layers() {
+        let mut a = Ambience::new(8_000.0);
+        let mut reference = Ambience::new(8_000.0);
+        let shore = Air { shore: 0.9, forest: 0.5, ..Air::default() };
+        let dive = Air { under: 1.0, ..shore };
+        for (air, realm, frames) in [
+            (shore, Dimension::Surface, 16_000),
+            (dive, Dimension::Surface, 6_000),
+            (shore, Dimension::Cinder, 5_000),
+            (shore, Dimension::Surface, 2_000),
+            (dive, Dimension::Aether, 24_000),
+            (shore, Dimension::Cinder, 24_000),
+        ] {
+            let mut energy = 0.0;
+            for i in 0..frames {
+                let (l, r) = a.next(&air, realm);
+                let (x, y) = reference.next(&Air::default(), realm);
+                if i < 4_000 {
+                    energy += (l - x).powi(2) + (r - y).powi(2);
+                }
+                if i >= 16_000 {
+                    assert_eq!((l, r), (x, y));
+                }
+            }
+            if realm == Dimension::Surface {
+                assert!(energy > 0.001);
+            }
+        }
+    }
+
+    #[test]
     fn insects_still_pulse_after_a_long_expedition() {
         let mut a = Ambience::new(96_000.0);
+        a.night = Layer::default(); // Exercise the oscillator even with recordings installed.
         a.frames = 96_000 * 60 * 60 * 48;
         let air = Air { crickets: 1.0, ..Air::default() };
         a.air = air;

@@ -28,6 +28,8 @@ Extract the entire ZIP, then open Fellspar.exe.
 Use a GPU with DirectX 12 or Vulkan. Worlds are stored in %APPDATA%\Fellspar.
 
 H opens the field guide. Press Esc to pause or adjust settings.
+Press H then 9 for wildlife or 0 for building materials.
+Hold Z to zoom in. Adjust Magnification in Settings to change the zoom.
 Move with WASD, jump with Space, crouch with Shift and sprint with Ctrl.
 Left click to mine or strike. Right click to use, eat or place.
 Choose an item with 1 through 0 or the mouse wheel.
@@ -37,6 +39,9 @@ Press M near home or use a waystone to travel to Cinderdeep or Skyreach.
 You can always return to the Surface through the atlas.
 
 Back up the whole world folder before upgrading an older save.
+Opening a 0.1.0 or 0.2.0 world also creates a playable backup inside it.
+Use $version for the upgraded world. Copy the backup to a separate world
+folder to play the original save in the older game.
 Keep the realms folder with the world and use the newer game to reopen it.
 EOF
 (cd "$stage" && zip -q -X -r "downloads/$win.zip" Fellspar)

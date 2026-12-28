@@ -102,6 +102,14 @@ impl Job {
 }
 
 impl Done {
+    fn quads(&self) -> usize {
+        match self {
+            Self::Mesh(_, sections, ..) => sections.iter().map(|(_, m)| m.quads.len()).sum(),
+            Self::Far(_, sections, ..) => sections.iter().map(|(_, m)| m.quads.len()).sum(),
+            _ => 0,
+        }
+    }
+
     fn request(&self) -> Request {
         match self {
             Self::Generate(col, ..) => Request::Generate(col.pos),
@@ -156,7 +164,7 @@ struct Queue {
 }
 
 impl Queue {
-    /// About 4 MiB of uploads or 128 results per frame, plus jobs already
+    /// About 4 MiB of uploads or 128 buffered results, plus jobs already
     /// running. Put backpressure on production instead of stockpiling meshes
     /// and whole columns when the game is busy or paused.
     fn full(&self) -> bool {
@@ -166,6 +174,33 @@ impl Queue {
     fn take_done(&mut self) -> Vec<Done> {
         self.quads = 0;
         std::mem::take(&mut self.done)
+    }
+
+    /// Smooth upload bursts after arrival. Leave excess meshes in the same
+    /// bounded queue so backpressure, cancellation and overlay edits still
+    /// see them. Never delay reads or jobs that unblock the next stage.
+    fn take_frame(&mut self, progress: f32, upload: impl Fn(Node) -> bool) -> Vec<Done> {
+        const FRAME_QUADS: usize = 65_536; // 1 MiB
+        if self.quads <= FRAME_QUADS || progress <= 0.90 {
+            return self.take_done();
+        }
+        let mut used = 0;
+        let mut blocked = false;
+        let mut batch = Vec::with_capacity(self.done.len());
+        batch.extend(self.done.extract_if(.., |d| {
+            let Request::Mesh(n) = d.request() else { return true };
+            let count = d.quads();
+            // Obsolete meshes can be cancelled or retried immediately.
+            if upload(n) {
+                // FIFO, allowing a single oversize mesh to make progress.
+                blocked |= used != 0 && used + count > FRAME_QUADS;
+                if blocked { return false; }
+                used += count;
+            }
+            self.quads -= count;
+            true
+        }));
+        batch
     }
 }
 
@@ -218,6 +253,51 @@ enum Stage {
     Lit,
 }
 
+/// A part of the current draw list which can change before the next plan.
+/// The range holds its stand-ins, or is empty for previously unseen ground.
+struct Gap {
+    node: Node,
+    range: std::ops::Range<usize>,
+}
+
+/// Horizontal spans for the one-column light and two-column block aprons.
+/// At each level a horizontal slice of the distance test is an interval
+/// containing the focus X. Intersecting those tests down the tree, and then
+/// padding neighbouring rows, keeps it an interval. Avoid hashing the same
+/// nine neighbours for every column twice on every half-column crossing.
+#[derive(Default)]
+struct Apron {
+    z0: i32,
+    rows: Vec<(i32, i32)>,
+}
+
+impl Apron {
+    fn fill(&mut self, leaves: &[ColPos], pad: i32) {
+        self.rows.clear();
+        let Some(z) = leaves.iter().map(|p| p.z).min() else { return };
+        self.z0 = z - pad;
+        for p in leaves {
+            let first = (p.z - z) as usize;
+            let end = first + 2 * pad as usize + 1;
+            if self.rows.len() < end {
+                self.rows.resize(end, (i32::MAX, i32::MIN));
+            }
+            for (lo, hi) in &mut self.rows[first..end] {
+                *lo = (*lo).min(p.x - pad);
+                *hi = (*hi).max(p.x + pad);
+            }
+        }
+    }
+
+    fn contains(&self, p: &ColPos) -> bool {
+        self.rows.get(p.z.wrapping_sub(self.z0) as usize).is_some_and(|&(lo, hi)| lo <= p.x && p.x <= hi)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = ColPos> + '_ {
+        self.rows.iter().zip(self.z0..).flat_map(|(&(lo, hi), z)| (lo..=hi).map(move |x| ColPos::new(x, z)))
+    }
+}
+
 pub struct Streamer {
     pub config: StreamConfig,
     shared: Arc<Shared>,
@@ -234,8 +314,8 @@ pub struct Streamer {
     stand_ins: FxHashSet<Node>,
     roots: Vec<Node>,
     /// Columns that must be generated / lit to support the full-detail leaves.
-    want_lit: FxHashSet<ColPos>,
-    want_blocks: FxHashSet<ColPos>,
+    want_lit: Apron,
+    want_blocks: Apron,
 
     stage: FxHashMap<ColPos, Stage>,
     /// Pristine outlines for resident Cinder and Aether columns only.
@@ -257,6 +337,9 @@ pub struct Streamer {
     pub drawn_version: u64,
     pub events: Vec<SceneEvent>,
     dirty_tree: bool,
+    gaps: Vec<Gap>,
+    next_gaps: Vec<Gap>,
+    next_drawn: Vec<Node>,
     /// Columns leaving the active area; the owner should save them.
     pub unloaded: Vec<(ColPos, Loaded)>,
     pub in_flight: usize,
@@ -297,8 +380,8 @@ impl Streamer {
             finer: FxHashSet::default(),
             stand_ins: FxHashSet::default(),
             roots: Vec::new(),
-            want_lit: FxHashSet::default(),
-            want_blocks: FxHashSet::default(),
+            want_lit: Apron::default(),
+            want_blocks: Apron::default(),
             stage: FxHashMap::default(),
             natural: FxHashMap::default(),
             meshing: FxHashSet::default(),
@@ -312,6 +395,9 @@ impl Streamer {
             drawn_version: 0,
             events: Vec::new(),
             dirty_tree: false,
+            gaps: Vec::new(),
+            next_gaps: Vec::new(),
+            next_drawn: Vec::new(),
             unloaded: Vec::new(),
             in_flight: 0,
             read_error: None,
@@ -352,15 +438,18 @@ impl Streamer {
     pub fn update(&mut self, world: &mut World, px: f64, pz: f64) {
         self.focus = (px, pz);
         let here = ((px / 16.0).floor() as i32, (pz / 16.0).floor() as i32);
-        let done = if self.centre != Some(here) {
+        let replan = self.centre != Some(here);
+        let done = if replan {
             self.centre = Some(here);
             self.plan(world)
         } else {
             let mut queue = self.shared.queue.lock().unwrap();
-            if queue.full() {
+            let full = queue.full();
+            let done = self.take_completed(&mut queue);
+            if full && !queue.full() && !queue.pending.is_empty() {
                 self.shared.wake.notify_all();
             }
-            queue.take_done()
+            done
         };
         if !done.is_empty() {
             self.collect(world, done);
@@ -371,8 +460,12 @@ impl Streamer {
         }
         if self.dirty_tree {
             self.dirty_tree = false;
-            self.choose_drawn();
+            self.choose_drawn(replan);
         }
+    }
+
+    fn take_completed(&self, queue: &mut Queue) -> Vec<Done> {
+        queue.take_frame(self.progress(), |n| self.wanted.contains(&n) && !self.refresh_far.contains(&n))
     }
 
     fn rank(&self, n: Node) -> i64 {
@@ -436,6 +529,7 @@ impl Streamer {
         let (x0, x1) = (((px - h) / size).floor() as i32, ((px + h) / size).floor() as i32);
         let (z0, z1) = (((pz - h) / size).floor() as i32, ((pz + h) / size).floor() as i32);
         let mut stack = Vec::new();
+        let mut leaves = Vec::new();
         for z in z0..=z1 {
             for x in x0..=x1 {
                 let n = Node { level: top, x, z };
@@ -455,6 +549,9 @@ impl Streamer {
                 stack.extend(n.children());
             } else {
                 self.wanted.insert(n);
+                if n.level == 0 {
+                    leaves.push(ColPos::new(n.x, n.z));
+                }
             }
         }
         // A shorter horizon can put the old stand-in *above* a new root.
@@ -482,24 +579,8 @@ impl Streamer {
             }
         }
 
-        self.want_lit.clear();
-        self.want_blocks.clear();
-        for n in &self.wanted {
-            if n.level == 0 {
-                for dz in -1..=1 {
-                    for dx in -1..=1 {
-                        self.want_lit.insert(ColPos::new(n.x + dx, n.z + dz));
-                    }
-                }
-            }
-        }
-        for c in &self.want_lit {
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    self.want_blocks.insert(c.offset(dx, dz));
-                }
-            }
-        }
+        self.want_lit.fill(&leaves, 1);
+        self.want_blocks.fill(&leaves, 2);
 
         let done = self.reprioritize();
 
@@ -523,7 +604,7 @@ impl Streamer {
             }
         }
 
-        for &p in &self.want_blocks {
+        for p in self.want_blocks.iter() {
             if let std::collections::hash_map::Entry::Vacant(v) = self.stage.entry(p) {
                 v.insert(Stage::Generating);
                 self.pending.push(Entry { rank: self.rank(Node::column(p)), job: Job::Generate(p) });
@@ -536,13 +617,12 @@ impl Streamer {
                 self.in_flight += 1;
             }
         }
-        let lit: Vec<ColPos> = self.want_lit.iter().copied().collect();
+        let lit: Vec<_> = self.want_lit.iter().filter(|p| self.stage.get(p) == Some(&Stage::Generated)).collect();
         for p in lit {
             self.try_light(world, p);
         }
-        let leaves: Vec<Node> = self.wanted.iter().filter(|n| n.level == 0).copied().collect();
-        for n in leaves {
-            self.try_mesh(world, ColPos::new(n.x, n.z));
+        for p in leaves {
+            self.try_mesh(world, p);
         }
         self.dirty_tree = true;
         done
@@ -581,7 +661,7 @@ impl Streamer {
                 shared.cancelled[i].store(true, Ordering::Relaxed);
             }
         }
-        let mut done = queue.take_done();
+        let mut done = self.take_completed(&mut queue);
         let mut entries = std::mem::take(&mut queue.pending).into_vec();
         drop(queue);
         done.retain(|d| self.retain_request(d.request()));
@@ -615,15 +695,19 @@ impl Streamer {
         if self.pending.is_empty() {
             return;
         }
-        let many = self.pending.len() > 1;
         let mut queue = self.shared.queue.lock().unwrap();
+        let wake = if queue.full() { 0 } else { self.pending.len().min(queue.running.iter().filter(|r| r.is_none()).count()) };
         if queue.pending.is_empty() {
             queue.pending = std::mem::take(&mut self.pending).into();
         } else {
             queue.pending.extend(self.pending.drain(..));
         }
         drop(queue);
-        if many { self.shared.wake.notify_all() } else { self.shared.wake.notify_one() }
+        if wake == self.threads.len() {
+            self.shared.wake.notify_all();
+        } else {
+            for _ in 0..wake { self.shared.wake.notify_one(); }
+        }
     }
 
     /// Check dependencies before allocating a job or cloning any Arcs.
@@ -775,17 +859,32 @@ impl Streamer {
 
     /// Pick meshes to draw: the wanted leaf where it is ready, otherwise the
     /// best stand-in that still covers the same ground.
-    fn choose_drawn(&mut self) {
-        let mut out = std::mem::take(&mut self.drawn);
+    fn choose_drawn(&mut self, replan: bool) {
+        let mut out = std::mem::take(&mut self.next_drawn);
+        let mut gaps = std::mem::take(&mut self.next_gaps);
         out.clear();
-        for &r in &self.roots {
-            self.cover(r, &mut out);
+        gaps.clear();
+        if replan {
+            for &r in &self.roots {
+                self.cover(r, &mut out, &mut gaps);
+            }
+        } else {
+            // Until the next plan, ready wanted leaves can only accumulate.
+            // Copy complete runs in tree order and reconsider just the gaps.
+            let mut start = 0;
+            for gap in &self.gaps {
+                out.extend_from_slice(&self.drawn[start..gap.range.start]);
+                self.cover(gap.node, &mut out, &mut gaps);
+                start = gap.range.end;
+            }
+            out.extend_from_slice(&self.drawn[start..]);
         }
         if !self.stand_ins.is_empty() {
             let mut obsolete = std::mem::take(&mut self.stand_ins);
-            for n in &out {
-                if obsolete.remove(n) {
-                    self.stand_ins.insert(*n);
+            for gap in &gaps {
+                for &n in &out[gap.range.clone()] {
+                    obsolete.remove(&n);
+                    self.stand_ins.insert(n);
                 }
             }
             for n in obsolete {
@@ -799,20 +898,28 @@ impl Streamer {
                 self.events.push(SceneEvent::Drop(n));
             }
         }
-        self.drawn = out;
-        self.drawn_version += 1;
+        if self.drawn != out {
+            std::mem::swap(&mut self.drawn, &mut out);
+            self.drawn_version += 1;
+        }
+        self.next_drawn = out;
+        self.next_gaps = std::mem::replace(&mut self.gaps, gaps);
     }
 
-    fn cover(&self, n: Node, out: &mut Vec<Node>) -> bool {
+    fn cover(&self, n: Node, out: &mut Vec<Node>, gaps: &mut Vec<Gap>) -> bool {
         if self.interior.contains(&n) {
             let mark = out.len();
+            let first_gap = gaps.len();
             let mut all = true;
             for c in n.children() {
-                all &= self.cover(c, out);
+                all &= self.cover(c, out, gaps);
             }
             if !all && self.ready.contains(&n) {
                 out.truncate(mark);
                 out.push(n);
+                // This entire branch must switch as a unit.
+                gaps.truncate(first_gap);
+                gaps.push(Gap { node: n, range: mark..out.len() });
                 return true;
             }
             return all;
@@ -827,7 +934,10 @@ impl Streamer {
             return true;
         }
         // Wanted but not here yet: any finer meshes left over from before?
-        n.level > 0 && self.leftovers(n, out)
+        let mark = out.len();
+        let all = n.level > 0 && self.leftovers(n, out);
+        gaps.push(Gap { node: n, range: mark..out.len() });
+        all
     }
 
     fn leftovers(&self, n: Node, out: &mut Vec<Node>) -> bool {
@@ -903,11 +1013,7 @@ fn worker(s: &Shared, id: usize) {
         let Some(done) = done else { continue };
         let mut q = s.queue.lock().unwrap();
         if q.running[id].take().is_some() && !s.stop.load(Ordering::Relaxed) {
-            q.quads += match &done {
-                Done::Mesh(_, sections, ..) => sections.iter().map(|(_, m)| m.quads.len()).sum::<usize>(),
-                Done::Far(_, sections, ..) => sections.iter().map(|(_, m)| m.quads.len()).sum(),
-                _ => 0,
-            };
+            q.quads += done.quads();
             q.done.push(done);
         }
     }

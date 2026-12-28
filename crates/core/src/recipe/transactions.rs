@@ -9,6 +9,37 @@ fn recipe(out: ItemId) -> &'static Recipe {
 }
 
 #[test]
+fn house_blocks_are_placeable_in_shape_and_craftable_in_wander() {
+    use crate::item::{Use, catalogue, item};
+    let catalogue = catalogue();
+    let mut blocks: Vec<_> = (id::LIME_PLASTER..=id::BOOKSHELF).collect();
+    for base in [id::CLAY_ROOF, id::SLATE_SHINGLE, id::RIVER_PAVING, id::PARQUET] {
+        for variant in [reg().slab_of(base).unwrap(), reg().stair_of(base).unwrap()] {
+            assert_eq!(reg().def(variant).base, base);
+            assert_eq!(recipe(variant).needs[0].any, [base]);
+            blocks.push(variant);
+        }
+    }
+    let sickle = Stack::new(it::FLINT_SICKLE, 1);
+    for block in blocks {
+        let d = item(block);
+        assert!(catalogue.contains(&block), "{}", d.name);
+        assert_eq!(d.does, Use::Place(block));
+        let mut pack = Inventory::default();
+        let r = recipe(block);
+        assert_eq!(r.at, Station::Bench);
+        for need in &r.needs {
+            pack.add(Stack::new(need.any[0], need.n));
+        }
+        assert_eq!(Crafting::new(&pack, &[Station::Bench]).status(r), CraftStatus::Ready);
+        assert!(r.craft(&mut pack));
+        assert_eq!(pack.count(block), r.out.n as u32);
+        assert_eq!(drops(block, &sickle, || 0.0), [Stack::new(block, 1)]);
+    }
+    assert!(drops(id::LATTICE_GLASS, &Stack::EMPTY, || 0.0).is_empty());
+}
+
+#[test]
 fn two_logs_three_reeds_and_scree_bootstrap_the_first_pick() {
     let mut pack = Inventory::default();
     for (b, n) in [(id::LANTERN_LOG, 2), (id::REED, 3), (id::SCREE, 3)] {

@@ -21,10 +21,24 @@ const MAGIC: &[u8; 4] = b"FSP1";
 /// Columns per region side.
 const REGION: i32 = 16;
 
+// 0.2 ignores unknown fields and replaces unknown blocks with air. Use a
+// tagged value in a field that its header AND recovery journal parse as u64.
+// In particular it must not replay a half-published dictionary upgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Generation {
+    V2(u64),
+    V3 { v3: u64 },
+}
+
+impl Default for Generation {
+    fn default() -> Self { Self::V2(0) } // No checkpoint in 0.1.
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Header {
     #[serde(default)]
-    checkpoint: u64,
+    checkpoint: Generation,
     pub name: String,
     pub seed: u64,
     // Flat so version-one saves still read as the Surface.
@@ -36,12 +50,21 @@ pub struct Header {
     /// Item names by id at the time of saving.
     items: Vec<(u16, String)>,
     /// Seconds since 1970, for sorting the world list.
+    // Older world browsers require "played" but skip the checkpoint.
+    #[serde(rename = "played_at", alias = "played")]
     pub played: u64,
 }
 
 struct Checkpoint {
     columns: Vec<(Arc<Column>, u32)>,
     header: Header,
+}
+
+// Keep the exact original files until the first checkpoint. A crossing
+// may prepare an unvisited dimension before saving the departing one.
+struct DictionaryUpgrade {
+    original: Option<Vec<u8>>,
+    expanded: Vec<u8>,
 }
 
 #[must_use]
@@ -80,8 +103,10 @@ pub struct Vault {
     /// Append-only dictionary. A reordered registry never invalidates old regions.
     to_disk: Vec<u16>,
     land: land::Land,
-    /// Serialize saves to the same temporary files. Land workers never need this lock.
-    saving: Mutex<()>,
+    /// Also defer changes to destinations opened before the first save.
+    upgrading: bool,
+    /// Serialize saves and retain any pending expansion until publication succeeds.
+    saving: Mutex<Option<DictionaryUpgrade>>,
 }
 
 fn region_of(p: ColPos) -> (i32, i32) {
@@ -92,12 +117,23 @@ fn bad(m: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, m)
 }
 
-/// A leftover .part may be linked to a real save. Never truncate it in place.
-fn create_part(tmp: &Path) -> io::Result<fs::File> {
-    match fs::File::create_new(tmp) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && fs::symlink_metadata(tmp)?.is_file() => {
-            fs::remove_file(tmp)?;
-            fs::File::create_new(tmp)
+/// Don't widen a private file's permissions when replacing it. A leftover
+/// .part may be linked to a real save, so never truncate it in place.
+fn create_part(path: &Path) -> io::Result<fs::File> {
+    let tmp = path.with_extension("part");
+    let mut options = fs::File::options();
+    options.write(true).create_new(true);
+    if let Some(_prior) = checkpoint::regular_file(path)? {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(_prior.permissions().mode() & 0o777);
+        }
+    }
+    match options.open(&tmp) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && fs::symlink_metadata(&tmp)?.is_file() => {
+            fs::remove_file(&tmp)?;
+            options.open(tmp)
         }
         result => result,
     }
@@ -106,7 +142,7 @@ fn create_part(tmp: &Path) -> io::Result<fs::File> {
 /// Write through a temporary file so a crash never leaves half a save.
 pub fn write_safely(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("part");
-    create_part(&tmp)?.write_all(data)?;
+    create_part(path)?.write_all(data)?;
     fs::rename(&tmp, path)
 }
 
@@ -208,18 +244,26 @@ impl Vault {
     }
 
     pub fn other(&self, dimension: Dimension) -> io::Result<Vault> {
-        Self::in_dimension(&self.root, dimension)
+        Self::load_dimension(&self.root, dimension, self.upgrading)
     }
 
+    /// Lower-level entry point for callers that already own the world.
+    /// Use open_world to acquire the lock and recover interrupted saves.
     pub fn in_dimension(root: &Path, dimension: Dimension) -> io::Result<Vault> {
+        if checkpoint::regular(&root.join(checkpoint::JOURNAL))? {
+            return Err(bad("Recover the interrupted checkpoint with Vault::open_world first."));
+        }
+        let upgrading = checkpoint::regular(&root.join("world.json"))?
+            && Self::header(root)?.prepare_upgrade(root)?;
+        Self::load_dimension(root, dimension, upgrading)
+    }
+
+    fn load_dimension(root: &Path, dimension: Dimension, upgrading: bool) -> io::Result<Vault> {
         let dir = checkpoint::directory(root, dimension);
         let land = checkpoint::land_directory(root, dimension, true)?;
         let table = dir.join("blocks.json");
-        let mut keys: Vec<String> = if checkpoint::regular(&table)? {
-            serde_json::from_slice(&fs::read(&table)?)?
-        } else {
-            Vec::new()
-        };
+        let original = checkpoint::regular(&table)?.then(|| fs::read(&table)).transpose()?;
+        let mut keys: Vec<String> = original.as_deref().map(serde_json::from_slice).transpose()?.unwrap_or_default();
         // Never guess historical numeric IDs from today's registry. An
         // unrelated fresh dictionary can silently turn every saved block
         // into a different material, even in a healthy region.
@@ -242,15 +286,21 @@ impl Vault {
         if keys.len() > crate::block::MAX_BLOCKS {
             return Err(bad("block dictionary is full"));
         }
-        // Old indices are stable even if a future version removes a block.
-        // Persist appended names before any new section can reference them.
+        // An older header triggers a byte-for-byte backup check on each open.
+        // Commit new names with the first checkpoint so closing early is a no-op.
+        let mut upgrade = None;
         if keys.len() != old_len {
-            write_safely(&table, &serde_json::to_vec(&keys)?)?;
+            let expanded = serde_json::to_vec(&keys)?;
+            if upgrading {
+                upgrade = Some(DictionaryUpgrade { original, expanded });
+            } else {
+                write_safely(&table, &expanded)?;
+            }
         }
         let from_disk = keys.iter().map(|k| reg().by_key(k).unwrap_or(0)).collect();
         Ok(Vault {
             root: root.to_path_buf(), dimension, dir, from_disk, to_disk,
-            land: land::Land::default(), saving: Mutex::new(()),
+            land: land::Land::default(), upgrading, saving: Mutex::new(upgrade),
         })
     }
 
@@ -275,7 +325,7 @@ impl Vault {
         realm.stacks().chain(sim.away.iter().flat_map(Realm::stacks)).for_each(&mut note);
         let played = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let h = Header {
-            checkpoint: checkpoint::number(),
+            checkpoint: Generation::V3 { v3: checkpoint::number() },
             name: name.into(),
             seed,
             realm,
@@ -288,12 +338,14 @@ impl Vault {
     }
 
     fn commit(&self, checkpoint: Checkpoint) -> io::Result<()> {
-        let _saving = self.saving.lock().unwrap();
+        let mut upgrade = self.saving.lock().unwrap();
         checkpoint::recover(&self.root)?;
         for (col, mask) in checkpoint.columns {
             self.store(&col, mask);
         }
-        self.flush(&checkpoint.header)
+        self.flush(&checkpoint.header, upgrade.as_ref())?;
+        *upgrade = None;
+        Ok(())
     }
 
     pub fn save(&self, name: &str, seed: u64, sim: &mut Sim) -> io::Result<()> {
@@ -426,6 +478,7 @@ pub struct Summary {
     pub dimension: Dimension,
     pub days: f64,
     player: PlayerSummary,
+    #[serde(rename = "played_at", alias = "played")]
     played: u64,
 }
 

@@ -379,7 +379,7 @@ pub fn drops(s: State, held: &Stack, mut roll: impl FnMut() -> f32) -> Vec<Stack
         id::SNOW_COVER => Vec::new(),
         id::KILN_LIT => one(id::KILN),
         id::LAMP_ON => one(id::LAMP),
-        id::GLASS | id::GLASS_AMBER | id::GLASS_TEAL | id::GLASS_ROSE | id::ICE if !sickle => Vec::new(),
+        _ if matches!(reg().def(s).shape, Shape::Glass) && !sickle => Vec::new(),
         // The upper half of a door is not a second door.
         id::DOOR | id::DOOR_IRON if meta_of(s) & 8 != 0 => Vec::new(),
         _ if matches!(reg().def(s).shape, Shape::Slab) && meta_of(s) & 2 != 0 => vec![Stack::new(b, 2)],

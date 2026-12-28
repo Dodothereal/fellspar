@@ -1,7 +1,9 @@
 //! Audio output: a voice mixer, ambience and music on one stream.
 
 mod ambience;
+mod foley;
 pub mod music;
+mod patches;
 pub mod synth;
 
 use ambience::Ambience;
@@ -21,6 +23,37 @@ const TAILS: usize = 8;
 const PENDING: usize = 64;
 const BLOCK: usize = 128;
 
+// Each cue has its own shuffle bag, so interleaved steps and tool strikes
+// don't reset one another. Bit positions refer to the immutable bank.
+#[derive(Default)]
+struct Shuffle {
+    remaining: u16,
+    last: u16,
+}
+
+impl Shuffle {
+    fn draw(&mut self, len: usize, roll: u32) -> usize {
+        debug_assert!((1..=16).contains(&len));
+        let mut choices = self.remaining;
+        if choices == 0 {
+            self.remaining = u16::MAX >> (16 - len);
+            choices = if len > 1 { self.remaining & !self.last } else { self.remaining };
+        }
+        let skip = ((roll >> 16) * choices.count_ones()) >> 16;
+        for _ in 0..skip {
+            choices &= choices - 1;
+        }
+        let index = choices.trailing_zeros() as usize;
+        self.last = 1 << index;
+        self.remaining &= !self.last;
+        index
+    }
+}
+
+fn load_takes(c: Cue, sr: f32) -> Vec<Arc<[f32]>> {
+    (0..synth::takes(c)).map(|k| synth::render(c, k, sr).into()).collect()
+}
+
 struct Voice {
     data: Arc<[f32]>,
     at: f32,
@@ -33,7 +66,7 @@ struct Voice {
 
 impl Voice {
     fn mix(&mut self, out: &mut [[f32; 2]], fade_frames: u32) -> bool {
-        // Footsteps, digging, placing, etc. generally play at native rate.
+        // Avoid interpolation when a take plays at its native rate.
         if self.rate == 1.0 && self.fade.is_none() {
             let from = self.at as usize;
             let source = &self.data[from..];
@@ -65,13 +98,19 @@ impl Voice {
     }
 }
 
-/// Continuous levels, set by the game and read by the audio thread.
+/// The game publishes continuous levels and the mixer reports its clock.
 #[derive(Default)]
 pub struct Dials {
+    /// Output clock for spacing calls, including during offscreen playback.
+    frames: AtomicU32,
     volume: AtomicU32,
     music: AtomicU32,
+    effects: AtomicU32,
+    ambience: AtomicU32,
     wind: AtomicU32,
     rain: AtomicU32,
+    shore: AtomicU32,
+    forest: AtomicU32,
     /// Echoing dark, 0 in the open to 1 deep underground.
     cave: AtomicU32,
     /// 1 with ears under water.
@@ -82,6 +121,16 @@ pub struct Dials {
     dimension: AtomicU32,
     /// Everything pauses with the game.
     hush: AtomicU32,
+}
+
+impl Dials {
+    fn new() -> Self {
+        Self {
+            effects: AtomicU32::new(1.0f32.to_bits()),
+            ambience: AtomicU32::new(1.0f32.to_bits()),
+            ..Self::default()
+        }
+    }
 }
 
 fn set(a: &AtomicU32, v: f32) {
@@ -97,6 +146,8 @@ fn get(a: &AtomicU32) -> f32 {
 pub struct Air {
     pub wind: f32,
     pub rain: f32,
+    pub shore: f32,
+    pub forest: f32,
     pub cave: f32,
     pub under: f32,
     pub crickets: f32,
@@ -108,9 +159,11 @@ pub struct Audio {
     bank: Arc<Bank>,
     dials: Arc<Dials>,
     roll: u32,
-    previous: Option<(Cue, usize)>,
+    shuffles: FxHashMap<Cue, Shuffle>,
     foot: f32,
     rate: f32,
+    sample_rate: f32,
+    last_call: Option<u32>,
 }
 
 impl Audio {
@@ -123,9 +176,8 @@ impl Audio {
         if sr < 8_000.0 || config.channels == 0 {
             return None;
         }
-        let dials = Arc::new(Dials::default());
-        set(&dials.volume, 0.8);
-        set(&dials.music, 0.6);
+        // Stay silent until the game publishes the player's saved levels.
+        let dials = Arc::new(Dials::new());
         let (send, recv) = sync_channel(PENDING);
         let mixer = Mixer::new(sr, recv, dials.clone());
         let stream = match supported.sample_format() {
@@ -152,7 +204,7 @@ impl Audio {
         let mut cues = synth::every_cue();
         cues.sort_by_key(|c| match c {
             Cue::Tap => 0,
-            Cue::Pick | Cue::Warp | Cue::Step(_) => 1,
+            Cue::Pick | Cue::Warp | Cue::Step(_) | Cue::Equip | Cue::Dive | Cue::Swim | Cue::Surface => 1,
             _ => 2,
         });
         let bank: Arc<Bank> = Arc::new(cues.iter().map(|&c| (c, OnceLock::new())).collect());
@@ -161,12 +213,22 @@ impl Audio {
             .name("sound bank".into())
             .spawn(move || {
                 for c in cues {
-                    let takes = (0..synth::takes(c)).map(|k| Arc::from(synth::render(c, k, bank_sr))).collect();
-                    let _ = loading[&c].set(takes);
+                    let _ = loading[&c].set(load_takes(c, bank_sr));
                 }
             })
             .ok()?;
-        Some(Audio { _stream: Some(stream), send, bank, dials, roll: 0x5EED, previous: None, foot: 1.0, rate: bank_sr / sr })
+        Some(Audio {
+            shuffles: FxHashMap::with_capacity_and_hasher(bank.len(), Default::default()),
+            _stream: Some(stream),
+            send,
+            bank,
+            dials,
+            roll: 0x5EED,
+            foot: 1.0,
+            rate: bank_sr / sr,
+            sample_rate: sr,
+            last_call: None,
+        })
     }
 
     /// Play a sound. Pan runs -1..1 and pitch multiplies speed.
@@ -175,12 +237,30 @@ impl Audio {
             return;
         }
         let Some(takes) = self.bank.get(&c).and_then(OnceLock::get) else { return };
+        // Share one gap across peaceful species before they can fill the
+        // queue. Distant calls leave more space for nearby ones. Enemy
+        // warnings and the feedback from a strike always pass through.
+        let call = if matches!(c, Cue::Voice(k) if !k.traits().hostile) {
+            let now = self.dials.frames.load(Ordering::Relaxed);
+            let gap = if gain < 0.1 { 2.4 } else { 1.1 };
+            if gain < 0.015 || self.last_call.is_some_and(|last| now.wrapping_sub(last) < (gap * self.sample_rate) as u32) {
+                return;
+            }
+            Some(now)
+        } else {
+            None
+        };
         self.roll = self.roll.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let mut index = (self.roll >> 16) as usize % takes.len();
-        if self.previous == Some((c, index)) {
-            index = (index + 1) % takes.len();
-        }
-        self.previous = Some((c, index));
+        let index = self.shuffles.entry(c).or_default().draw(takes.len(), self.roll);
+        // A little variation in pressure and speed on repeated physical
+        // actions. Keep pitched instruments and stacked pickups exact.
+        let spread = match c {
+            Cue::Step(_) | Cue::Swim | Cue::Swing | Cue::Dig(_) => 0.055,
+            Cue::Break(_) | Cue::Place(_) | Cue::Equip | Cue::Draw | Cue::Shot | Cue::Splash | Cue::Voice(_) => 0.035,
+            _ => 0.0,
+        };
+        let pitch = pitch * (1.0 + spread * (((self.roll >> 8) & 255) as f32 / 127.5 - 1.0));
+        let gain = gain * (1.0 + spread * ((self.roll & 255) as f32 / 127.5 - 1.0));
         let pan = if matches!(c, Cue::Step(_)) {
             self.foot = -self.foot;
             pan + self.foot * 0.09
@@ -189,20 +269,29 @@ impl Audio {
         };
         let pan = pan.clamp(-1.0, 1.0) * 0.8;
         let gain = gain.min(2.0);
-        let _ = self.send.try_send(Voice {
+        let voice = Voice {
             data: takes[index].clone(),
             at: 0.0,
             rate: self.rate * pitch.clamp(0.25, 4.0),
             left: gain * (0.5 - pan * 0.5).sqrt(),
             right: gain * (0.5 + pan * 0.5).sqrt(),
             fade: None,
-        });
+        };
+        if self.send.try_send(voice).is_ok() && call.is_some() {
+            self.last_call = call;
+        }
     }
 
     pub fn levels(&self, volume: f32, music: f32, hush: bool) {
         set(&self.dials.volume, volume);
         set(&self.dials.music, music);
         set(&self.dials.hush, hush as u8 as f32);
+    }
+
+    pub fn mix_levels(&self, volume: f32, music: f32, effects: f32, ambience: f32, hush: bool) {
+        set(&self.dials.effects, effects);
+        set(&self.dials.ambience, ambience);
+        self.levels(volume, music, hush);
     }
 
     /// Safe to call every frame. Repeated values leave the fade and score alone.
@@ -217,6 +306,8 @@ impl Audio {
         let d = &self.dials;
         set(&d.wind, a.wind);
         set(&d.rain, a.rain);
+        set(&d.shore, a.shore);
+        set(&d.forest, a.forest);
         set(&d.cave, a.cave);
         set(&d.under, a.under);
         set(&d.crickets, a.crickets);
@@ -238,19 +329,49 @@ fn output<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal:
     )
 }
 
+// Flush inaudible tails before they get stuck in subnormal arithmetic
+// on hosts that retain denormals in the audio callback.
+fn smooth(level: &mut f32, target: f32, amount: f32) {
+    *level += (target - *level) * amount;
+    if level.abs() < 1e-16 {
+        *level = 0.0;
+    }
+}
+
+// A room per source lets the same fader silence both the sound and its
+// reflections, without cutting off echoes from the other sources.
+struct Bus {
+    room: Room,
+    lp: [f32; 2],
+    gain: f32,
+}
+
+impl Bus {
+    fn new(sr: f32) -> Self {
+        Self { room: Room::new(sr), lp: [0.0; 2], gain: 0.0 }
+    }
+
+    fn filter(&mut self, l: f32, r: f32, cutoff: f32) -> (f32, f32) {
+        smooth(&mut self.lp[0], l, cutoff);
+        smooth(&mut self.lp[1], r, cutoff);
+        (self.lp[0] * self.gain, self.lp[1] * self.gain)
+    }
+}
+
 pub struct Mixer {
     sr: f32,
     recv: Receiver<Voice>,
     dials: Arc<Dials>,
     voices: Vec<Voice>,
     composer: Composer,
-    room: Room,
     ambience: Ambience,
     volume: f32,
-    music: f32,
+    music: Bus,
+    effects: Bus,
+    environment: Bus,
     duck: f32,
     water: f32,
-    lp: [f32; 2],
+    direct: [f32; 2],
 }
 
 impl Mixer {
@@ -262,13 +383,14 @@ impl Mixer {
             dials,
             voices: Vec::with_capacity(VOICES + TAILS),
             composer: Composer::new(sr, seed),
-            room: Room::new(sr),
             ambience: Ambience::new(sr),
             volume: 0.0,
-            music: 0.0,
+            music: Bus::new(sr),
+            effects: Bus::new(sr),
+            environment: Bus::new(sr),
             duck: 1.0,
             water: 0.94_f32.powf(44_100.0 / sr),
-            lp: [0.0; 2],
+            direct: [0.0; 2],
         }
     }
 
@@ -309,9 +431,11 @@ impl Mixer {
         };
         self.composer.set_mood(mood);
         self.composer.set_dimension(dimension);
-        let air = Air { wind: get(&d.wind), rain: get(&d.rain), cave: get(&d.cave), under: get(&d.under), crickets: get(&d.crickets) };
-        let levels = [get(&d.volume), get(&d.music), 1.0 - get(&d.hush)];
+        let air =
+            Air { wind: get(&d.wind), rain: get(&d.rain), shore: get(&d.shore), forest: get(&d.forest), cave: get(&d.cave), under: get(&d.under), crickets: get(&d.crickets) };
+        let levels = [get(&d.volume), get(&d.music), get(&d.effects), get(&d.ambience), 1.0 - get(&d.hush)];
         let channels = channels.max(1);
+        d.frames.fetch_add(out.len().div_ceil(channels) as u32, Ordering::Relaxed);
         for block in out.chunks_mut(BLOCK * channels) {
             let mut buffer = [[0.0; 2]; BLOCK];
             let frames = &mut buffer[..block.len().div_ceil(channels)];
@@ -330,36 +454,54 @@ impl Mixer {
         }
     }
 
-    fn mix(&mut self, frames: &mut [[f32; 2]], air: &Air, dimension: Dimension, levels: [f32; 3]) {
+    fn mix(&mut self, frames: &mut [[f32; 2]], air: &Air, dimension: Dimension, levels: [f32; 5]) {
         let fade_frames = (self.sr * 0.004) as u32;
         self.voices.retain_mut(|v| v.mix(frames, fade_frames));
         let dt = 1.0 / self.sr;
-        let [volume, music, duck] = levels;
+        let [volume, music, effects, ambience, duck] = levels;
+        // Start at the saved balance under the master fade, even if a
+        // sound is already queued for the first callback.
+        if self.volume == 0.0 {
+            self.effects.gain = effects;
+            self.environment.gain = ambience;
+        }
         for frame in frames {
             // Fixed-time ramps reach digital silence, even at high sample rates.
             self.volume += (volume - self.volume).clamp(-dt * 80.0, dt * 80.0);
-            self.music += (music - self.music).clamp(-dt * 16.0, dt * 16.0);
+            self.music.gain += (music - self.music.gain).clamp(-dt * 16.0, dt * 16.0);
+            self.effects.gain += (effects - self.effects.gain).clamp(-dt * 80.0, dt * 80.0);
+            self.environment.gain += (ambience - self.environment.gain).clamp(-dt * 16.0, dt * 16.0);
             self.duck += (duck - self.duck).clamp(-dt * 8.0, dt * 8.0);
 
             let (a, b) = self.ambience.next(air, dimension);
-            let (l, r) = (frame[0] + a, frame[1] + b);
             let (ml, mr) = self.composer.next();
             let cave = self.ambience.cave();
             let send = 0.10 + cave * 0.40;
-            let (wl, wr) = self.room.run(l * send + ml * self.music * 0.9, r * send + mr * self.music * 0.9, 0.80 + 0.08 * cave);
-            let k = 1.0 - self.ambience.under() * self.water;
-            self.lp[0] += (l + ml * self.music + wl * 0.6 - self.lp[0]) * k;
-            self.lp[1] += (r + mr * self.music + wr * 0.6 - self.lp[1]) * k;
+            let decay = 0.80 + 0.08 * cave;
+            let (el, er) = self.effects.room.run(frame[0] * send, frame[1] * send, decay);
+            let (al, ar) = self.environment.room.run(a * send, b * send, decay);
+            let (wl, wr) = self.music.room.run(ml * 0.9, mr * 0.9, decay);
+            // Below the surface, let direct strokes and impacts speak an
+            // octave above the more distant score, weather and room (~435 Hz).
+            let pole = self.ambience.under() * self.water;
+            let direct = 1.0 - pole * self.water;
+            smooth(&mut self.direct[0], frame[0], direct);
+            smooth(&mut self.direct[1], frame[1], direct);
+            let (el, er) = self.effects.filter(el * 0.6, er * 0.6, 1.0 - pole);
+            let (al, ar) = self.environment.filter(a + al * 0.6, b + ar * 0.6, 1.0 - pole);
+            let (ml, mr) = self.music.filter(ml + wl * 0.6, mr + wr * 0.6, 1.0 - pole);
+            let l = self.direct[0] * self.effects.gain + el + al + ml;
+            let r = self.direct[1] * self.effects.gain + er + ar + mr;
 
             // Stereo-linked soft knee. Preserve the image and leave a little
             // headroom even if many loud strikes align on a single sample.
             let mut gain = self.volume * self.duck;
-            let peak = self.lp[0].abs().max(self.lp[1].abs()) * gain;
+            let peak = l.abs().max(r.abs()) * gain;
             if peak > 0.72 {
                 let over = peak - 0.72;
                 gain *= (0.72 + 0.25 * over / (0.25 + over)) / peak;
             }
-            *frame = [self.lp[0] * gain, self.lp[1] * gain];
+            *frame = [l * gain, r * gain];
         }
     }
 }

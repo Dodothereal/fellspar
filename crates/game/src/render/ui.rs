@@ -9,9 +9,11 @@ use fontdue::Font;
 use glam::{Vec2, vec2};
 use rustc_hash::FxHashMap;
 
+mod batch;
 mod controls;
 mod typeface;
-use typeface::Strike;
+use batch::{Batch, PixelClip, Quad};
+pub(crate) use typeface::Strike;
 
 const ATLAS: u32 = 2048;
 const MAX_ITEMS: usize = 24_000;
@@ -100,12 +102,28 @@ pub mod ink {
 
 #[derive(Clone, Copy)]
 struct Glyph {
-    uv: [f32; 4],
+    atlas: Vec2,
     w: f32,
     h: f32,
     left: f32,
     top: f32,
     advance: f32,
+}
+
+/// HUD captions are stamped several times with different colours and
+/// offsets. Cache just the last layout, independent of position and clip.
+#[derive(Default)]
+struct Line {
+    key: Option<(Face, u16)>,
+    text: String,
+    glyphs: Vec<Glyph>,
+    width: f32,
+}
+
+impl Line {
+    fn matches(&self, face: Face, px: f32, text: &str) -> bool {
+        self.key == Some((face, (px * 2.0) as u16)) && self.text == text
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -153,7 +171,13 @@ fn viewport(px: Vec2, zoom: f32) -> (f32, Vec2) {
 }
 
 pub struct Ui {
-    items: Vec<Item>,
+    items: Batch,
+    previous: Batch,
+    uploaded_size: Vec2,
+    art_size: Vec2,
+    pixel_clip: PixelClip,
+    line: Line,
+    instances: wgpu::Buffer,
     /// Pixels per interface unit.
     pub scale: f32,
     /// Screen size in interface units.
@@ -186,13 +210,14 @@ impl Ui {
         let fonts = [font(include_bytes!("../../../../assets/fonts/marcellus/Marcellus-Regular.ttf")), font(include_bytes!("../../../../assets/fonts/alegreya-sans/AlegreyaSans-Medium.ttf"))];
         let atlas = gpu.target("glyphs", ATLAS, ATLAS, wgpu::TextureFormat::R8Unorm, T::TEXTURE_BINDING | T::COPY_DST);
         let chart = gpu.target("chart", CHART, CHART, wgpu::TextureFormat::Rgba8UnormSrgb, T::TEXTURE_BINDING | T::COPY_DST);
+        let instances = gpu.buffer("ui instances", (MAX_ITEMS * size_of::<Quad>()) as u64, U::VERTEX | U::COPY_DST);
         let buffer = gpu.buffer("ui items", (MAX_ITEMS * size_of::<Item>()) as u64, U::STORAGE | U::COPY_DST);
         let globals = gpu.buffer("ui globals", 16, U::UNIFORM | U::COPY_DST);
         let module = gpu.shader("ui", &[include_str!("../shaders/ui.wgsl")]);
         let pipe = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("ui"),
             layout: None,
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_ui"), compilation_options: Default::default(), buffers: &[] },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_ui"), compilation_options: Default::default(), buffers: &[Some(Quad::layout())] },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
             depth_stencil: None,
             multisample: Default::default(),
@@ -224,7 +249,13 @@ impl Ui {
             ],
         });
         Ui {
-            items: Vec::new(),
+            items: Batch::default(),
+            previous: Batch::default(),
+            uploaded_size: Vec2::ZERO,
+            art_size: vec2(art.texture().width() as f32, art.texture().height() as f32),
+            pixel_clip: [0.0, 0.0, 1e6, 1e6].into(),
+            line: Line::default(),
+            instances,
             scale: 1.0,
             size: vec2(1920.0, 1080.0),
             mouse: Pointer::default(),
@@ -252,6 +283,7 @@ impl Ui {
         // Reclaim old zoom levels between frames, before queuing any UVs.
         if self.pen.1 + self.pen.2 > ATLAS * 3 / 4 {
             self.glyphs.clear();
+            self.line.key = None;
             self.pen = (1, 1, 0);
         }
         // Keep the zoom slider stationary while it is being dragged.
@@ -260,7 +292,7 @@ impl Ui {
         }
         let px = px.max(Vec2::ONE);
         (self.scale, self.size) = viewport(px, self.zoom);
-        self.clip = [0.0, 0.0, px.x, px.y];
+        self.set_clip([0.0, 0.0, px.x, px.y]);
         self.time = time;
         self.captured = false;
         self.tip = None;
@@ -274,13 +306,19 @@ impl Ui {
         if let Some(lines) = self.tip.take() {
             self.draw_tip(gpu, &lines);
         }
-        if self.items.is_empty() {
+        let n = self.items.quads.len();
+        if n == 0 {
             return;
         }
-        let n = self.items.len().min(MAX_ITEMS);
         let px = self.size * self.scale;
-        gpu.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&[px.x, px.y, self.time, 0.0]));
-        gpu.queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.items[..n]));
+        if self.uploaded_size != px {
+            gpu.queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&[px.x, px.y, self.art_size.x, self.art_size.y]));
+            self.uploaded_size = px;
+        }
+        batch::upload(gpu, &self.instances, &self.previous.quads, &self.items.quads);
+        batch::upload(gpu, &self.buffer, &self.previous.details, &self.items.details);
+        std::mem::swap(&mut self.items, &mut self.previous);
+        self.items.clear();
         let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: out, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
@@ -291,18 +329,24 @@ impl Ui {
         });
         p.set_pipeline(&self.pipe);
         p.set_bind_group(0, &self.bind, &[]);
+        p.set_vertex_buffer(0, self.instances.slice(..));
         p.draw(0..4, 0..n as u32);
+    }
+
+    fn set_clip(&mut self, clip: [f32; 4]) {
+        self.clip = clip;
+        self.pixel_clip = clip.into();
     }
 
     /// Restrict drawing to a box until the returned value is restored.
     pub fn push_clip(&mut self, r: Rect) -> [f32; 4] {
         let old = self.clip;
         let s = self.scale;
-        self.clip = [old[0].max(r.x * s), old[1].max(r.y * s), old[2].min((r.x + r.w) * s), old[3].min((r.y + r.h) * s)];
+        self.set_clip([old[0].max(r.x * s), old[1].max(r.y * s), old[2].min((r.x + r.w) * s), old[3].min((r.y + r.h) * s)]);
         old
     }
     pub fn pop_clip(&mut self, old: [f32; 4]) {
-        self.clip = old;
+        self.set_clip(old);
     }
 
     fn raw(&self, r: Rect) -> Item {
@@ -338,7 +382,13 @@ impl Ui {
     }
 
     pub fn rect(&mut self, r: Rect, c: Ink) {
-        self.boxed(r, c, c, 0.0, 0.0, Ink(0));
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let p = vec2(r.x, r.y) * self.scale;
+        let origin = p.round();
+        let size = ((p + vec2(r.w, r.h) * self.scale).round() - origin).max(Vec2::ONE);
+        self.items.pixels(origin, size, c, self.pixel_clip, None);
     }
 
     /// Rounded box with a vertical gradient and an optional border.
@@ -458,6 +508,7 @@ impl Ui {
             // Full: start over. Glyphs already queued keep their old spots this
             // frame, which is harmless in practice.
             self.glyphs.clear();
+            self.line.key = None;
             self.pen = (1, 1, 0);
         }
         let (x, y) = (self.pen.0, self.pen.1);
@@ -470,9 +521,8 @@ impl Ui {
             );
         }
         self.pen = (x + w + 1, y, self.pen.2.max(h));
-        let k = 1.0 / ATLAS as f32;
         let g = Glyph {
-            uv: [x as f32 * k, y as f32 * k, (x + w) as f32 * k, (y + h) as f32 * k],
+            atlas: vec2(x as f32, y as f32),
             w: w as f32,
             h: h as f32,
             left: m.xmin as f32,
@@ -485,6 +535,9 @@ impl Ui {
 
     pub fn width(&self, f: Face, size: f32, s: &str) -> f32 {
         let px = self.text_px(size);
+        if self.line.matches(f, px, s) {
+            return self.line.width / self.scale;
+        }
         let strike = Strike::new(f, px);
         s.chars().map(|c| match self.fallback_font(f, c) {
             Some(font) => font.metrics(c, px).advance_width,
@@ -495,27 +548,29 @@ impl Ui {
     /// Draw a line with its baseline box starting at `at`. Returns its width.
     pub fn text(&mut self, gpu: &Gpu, f: Face, size: f32, at: Vec2, c: Ink, s: &str) -> f32 {
         let px = self.text_px(size);
-        let strike = Strike::new(f, px);
+        if !self.line.matches(f, px, s) {
+            let strike = Strike::new(f, px);
+            self.line.key = Some((f, (px * 2.0) as u16));
+            self.line.text.clear();
+            self.line.text.push_str(s);
+            self.line.glyphs.clear();
+            let mut x = 0.0;
+            for ch in s.chars() {
+                let mut g = self.glyph(gpu, f, ch, px, strike);
+                if g.w > 0.0 {
+                    g.left = (x + g.left).round();
+                    self.line.glyphs.push(g);
+                }
+                x += g.advance;
+            }
+            self.line.width = x;
+        }
         let start = (at.x * self.scale).round();
         let base = (at.y * self.scale + px * 0.84).round();
-        let mut x = 0.0;
-        for ch in s.chars() {
-            let g = self.glyph(gpu, f, ch, px, strike);
-            if g.w > 0.0 {
-                let mut i = self.raw(Rect::new(0.0, 0.0, 0.0, 0.0));
-                i.origin = [start + (x + g.left).round(), base - g.top];
-                i.u = [g.w, 0.0];
-                i.v = [0.0, g.h];
-                i.size = [g.w, g.h];
-                i.uv = g.uv;
-                i.top = c.0;
-                i.bottom = c.0;
-                i.kind = 1;
-                self.items.push(i);
-            }
-            x += g.advance;
+        for g in &self.line.glyphs {
+            self.items.pixels(vec2(start + g.left, base - g.top), vec2(g.w, g.h), c, self.pixel_clip, Some(g.atlas));
         }
-        x / self.scale
+        self.line.width / self.scale
     }
 
     pub fn text_mid(&mut self, gpu: &Gpu, f: Face, size: f32, mid: Vec2, c: Ink, s: &str) {

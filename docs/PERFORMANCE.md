@@ -1,5 +1,7 @@
 # Fellspar on Apple M2
 
+For the newer comparison, see [Fellspar 0.3.0 on Apple M2](PERFORMANCE-0.3.md).
+
 These measurements compare local Apple Silicon packages of 0.1.0 and 0.2.0 on one Mac mini running macOS 27.0.1. The M2 has eight CPU cores, ten GPU cores and 16 GB of shared memory. The tests use Metal at 1920 × 1080 offscreen without a frame cap. In a window, display refresh, vertical sync and the actual pixel dimensions affect frame rate.
 
 The main tables report the median of five complete runs per build on a shared machine, alongside ranges where noted. All ten runs, including stalls, are in the [per-run CSV](benchmarks/m2-runs.csv). The [0.2.0 medians](benchmark-m2.json) retain the benchmark's JSON field names. The change column measures the newer value relative to the older one. Higher FPS and throughput are better. Lower times and memory use are better.

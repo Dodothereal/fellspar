@@ -10,6 +10,8 @@ use crate::worldgen::flora::Tree;
 
 pub(super) const CELL: i32 = 240;
 pub(super) const OFFSET: i32 = -72;
+/// Full columns prefill all rock below the first band in one contiguous pass.
+pub(in crate::worldgen) const STRATA_BASE: i32 = -25;
 const LANDING: i32 = 18;
 pub(super) const MINE: Site = Site { x: 34, y: LANDING, z: 8, hash: 31, kind: Landmark::Mine };
 
@@ -245,14 +247,16 @@ fn grotto(seed: u32, x: i32, z: i32, top: i32, mut put: impl FnMut(i32, u16)) {
     }
 }
 
+#[inline]
 pub(super) fn paint(p: Profile, seed: u32, x: i32, z: i32, step: i32, mut put: impl FnMut(i32, u16)) {
     let h = mix(x, 61, z, seed);
-    let base = if step == 1 { -80 } else { -16 };
+    let base = if step == 1 { STRATA_BASE } else { -16 };
+    debug_assert!(p.top > STRATA_BASE);
     for y in (base..p.top - 1).step_by(step as usize) {
         let band = (y + p.strata).rem_euclid(17);
         let rock = if y >= 0.max(p.top - 15) && p.cap == id::EMBERFLOW {
             id::EMBERFLOW
-        } else if y < -25 || band <= 3 {
+        } else if band <= 3 {
             id::DARKFELL
         } else if band == 4 && h & 15 == 0 {
             id::CINDERROCK

@@ -42,8 +42,9 @@ const SPADE: &[&str] = &[
     "...######...",
 ];
 const BLADE: &[&str] = &[
-    "...+...", "..+=#..", "..+=*..", ".+==*#.", ".+=**#.", ".+=--#.", ".+=*-#.", ".+=*-#.", ".+=*-#.", ".+=*-#.", ".+=*-#.", ".+=*-#.", ".+=*-#.",
-    ".+=*-#.", "..=*-..", "..=*-..",
+    "...+...", "..+=#..", "..+=#..", "..+=*..", ".+==*#.", ".+==*#.", ".+=**#.", ".+=**#.",
+    ".+=**#.", ".+=*-#.", ".+=*-#.", ".+=*-#.", ".+=*-#.", ".+=*-#.", ".+=*-#.", ".+=*-#.",
+    ".+=*-#.", ".+=*-#.", ".+=*-#.", ".+=*-#.", ".+=**#.", ".+==*#.", "..=*#..", "..=*#..",
 ];
 const SICKLE: &[&str] = &[
     "....#####.......",
@@ -66,39 +67,52 @@ const METALS: [[u32; 5]; 5] = [
     [0x32205A, 0x553592, 0x7256CF, 0xA484F5, 0xFFF4FF],
 ];
 
+/// The same bound wood under the tool heads, the wick and a loose haft.
+pub(super) fn haft(s: &mut Stage, height: i32) {
+    for (z, depth, dye) in [(-2, 1, 0xE6994F), (-1, 2, 0xB56534), (1, 1, 0x6C392D)] {
+        part(s, [-2, -32, z], [4, height + 32, depth], dye);
+    }
+    for (y, trim) in [(-12, BRASS), (6, 0xA85832)] {
+        part(s, [-3, y, -3], [6, 2, 6], WRAP);
+        part(s, [-3, y + 2, -3], [6, 1, 6], trim);
+    }
+}
+
 pub(super) fn tool(s: &mut Stage, tool: Tool, tier: u8) {
     let metal = METALS[tier.clamp(1, 5) as usize - 1];
     let (rows, socket, top, pitch, collar) = match tool {
         Tool::Pick => (PICK, 8.0, 36.0, 1.65, 26),
         Tool::Axe => (AXE, 10.0, 36.0, 1.65, 24),
-        Tool::Blade => (BLADE, 3.5, 43.0, 1.70, 16),
+        Tool::Blade => (BLADE, 3.5, 50.0, 1.65, 9),
         Tool::Spade => (SPADE, 6.0, 37.0, 1.60, 19),
         Tool::Sickle => (SICKLE, 10.5, 36.0, 1.70, 20),
         Tool::None => return,
     };
-    // Extend the handle through the lower edge throughout the swing. The
-    // painted light and dark edges follow it all the way to the socket.
+    // The wrapped handle runs out through the bottom of the view.
     if tool == Tool::Blade {
-        part(s, [-2, -28, -2], [4, collar + 28, 4], WRAP);
-        for y in [-7, -1, 5, 11] {
-            part(s, [-3, y, -3], [6, 2, 6], 0x905238);
+        part(s, [-2, -32, -2], [4, 41, 4], WRAP);
+        for y in [-18, -12, -6, 0, 6] {
+            part(s, [-3, y, -3], [6, 2, 6], 0x955337);
         }
-        part(s, [-2, 14, -8], [4, 3, 16], metal[1]);
-        part(s, [-2, 17, -8], [4, 1, 16], metal[3]);
-        for z in [-9, 7] {
-            part(s, [-2, 16, z], [4, 4, 2], BRASS);
+        part(s, [-2, 8, -8], [4, 2, 16], metal[1]);
+        part(s, [-2, 10, -8], [4, 1, 16], metal[3]);
+        for z in [-10, 7] {
+            part(s, [-2, 9, z], [4, 3, 3], BRASS);
+            part(s, [-2, 12, z], [4, 1, 3], SEAM);
         }
-        part(s, [-3, 14, -3], [6, 5, 6], BRASS);
+        part(s, [-3, 7, -3], [6, 5, 6], BRASS);
+        part(s, [-4, 8, -1], [8, 3, 2], metal[3]);
     } else {
-        for (z, depth, dye) in [(-2, 1, 0xE6994F), (-1, 2, 0xB56534), (1, 1, 0x6C392D)] {
-            part(s, [-2, -28, z], [4, collar + 28, depth], dye);
-        }
+        haft(s, collar);
         part(s, [-3, collar, -3], [6, 2, 6], WRAP);
         part(s, [-3, collar + 2, -3], [6, 1, 6], BRASS);
         part(s, [-2, collar + 3, -2], [4, 3, 4], metal[1]);
     }
-    for (row, line) in rows.iter().enumerate() {
-        let line = line.as_bytes();
+    // Identical rows along the blade share a single span of each colour.
+    let mut y = top;
+    for strip in rows.chunk_by(|a, b| a == b) {
+        let line = strip[0].as_bytes();
+        let height = pitch * strip.len() as f32;
         let mut start = 0;
         while start < line.len() {
             let code = line[start];
@@ -117,8 +131,8 @@ pub(super) fn tool(s: &mut Stage, tool: Tool, tier: u8) {
                     _ => unreachable!(),
                 };
                 let z = ((start + end) as f32 * 0.5 - socket) * pitch;
-                let mid = vec3(0.0, top - (row as f32 + 0.5) * pitch, z) * PX;
-                let size = vec3(depth, pitch, (end - start) as f32 * pitch) * PX;
+                let mid = vec3(0.0, y - height * 0.5, z) * PX;
+                let size = vec3(depth, height, (end - start) as f32 * pitch) * PX;
                 let glow = match tier {
                     4 => 0.20,
                     5 => 0.10,
@@ -128,5 +142,6 @@ pub(super) fn tool(s: &mut Stage, tool: Tool, tier: u8) {
             }
             start = end;
         }
+        y -= height;
     }
 }

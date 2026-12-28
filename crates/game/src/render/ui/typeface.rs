@@ -143,7 +143,7 @@ fn letter(c: char) -> Cut {
 /// Compute in device pixels. A subpixel advance keeps the logical length
 /// of a label stable, while the actual strokes always meet on pixel edges.
 #[derive(Clone, Copy)]
-pub(super) struct Strike {
+pub(crate) struct Strike {
     unit: f32,
     cap: usize,
     extra_x: usize,

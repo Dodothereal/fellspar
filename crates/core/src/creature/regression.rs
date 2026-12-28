@@ -16,6 +16,42 @@ fn attack(deed: &Deed) -> bool {
 }
 
 #[test]
+fn bramblehart_arrows_use_facing_and_seeded_grazing_across_cells() {
+    let w = stage(0);
+    let flow = FlowField::default();
+    let feet = DVec3::new(9.95, 0.0, 8.5);
+    let mut hart = Creature::new(Kind::Bramblehart, feet, 0);
+    hart.contact.floor = true;
+    hart.yaw = std::f32::consts::FRAC_PI_2;
+    // The alarm points towards -X, but the animal still faces +X.
+    hart.mood = Mood::Panic { from: feet + DVec3::X };
+    hart.mull = 2.0;
+    let hits = |hart: &Creature, forward: f64, height: f64| {
+        // Force hashed lookup. With the old half-width the nose and the
+        // entire padded arrow sweep were in the next cell along X.
+        let mut all: Vec<_> = (0..12).map(|i| Creature::new(Kind::Tuftling, DVec3::new(2.5, 0.0, 2.5), i)).collect();
+        all.push(hart.clone());
+        let start = feet + DVec3::new(forward, height, 1.0);
+        all.push(shot(Kind::Arrow, start, DVec3::new(0.0, 0.7, -40.0)));
+        let deeds = step_all(&mut all, &scene(&w, DVec3::ZERO, &flow, 0));
+        deeds.iter().any(|d| matches!(d, Deed::Pierce { target: 12, .. }))
+    };
+    assert!(hits(&hart, 1.10, 1.65));
+    assert!(!hits(&hart, -1.10, 1.65));
+    assert!(!hits(&hart, 0.70, 2.20));
+    assert!(!hits(&hart, 1.19, 0.10));
+
+    hart.mood = Mood::Idle;
+    hart.appearance = 1 << 31; // 5.5 seconds into the animation at birth
+    assert!(!hits(&hart, 1.10, 1.65));
+    assert!(hits(&hart, 1.19, 0.10));
+    hart.attention = 1.0;
+    hart.alert = 0.3;
+    assert!(!hits(&hart, 1.19, 0.10));
+    assert!(hits(&hart, 0.95, 1.75));
+}
+
+#[test]
 fn glass_stops_arrows_and_barbs_before_their_targets() {
     let mut w = stage(0);
     w.set(4, 0, 3, id::GLASS);

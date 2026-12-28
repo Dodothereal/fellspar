@@ -67,7 +67,7 @@ impl Studio {
     pub fn shoot(&mut self, scene: &Scene, path: &str) {
         self.settle(scene);
         self.renderer.cut();
-        let mut s = *scene;
+        let mut s = scene.in_world(&self.world);
         for i in 0..40 {
             s.clock = scene.clock + i as f32 / 240.0;
             self.frame(&s);

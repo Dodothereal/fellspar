@@ -13,7 +13,7 @@ fn offscreen_menu_clicks() {
     let gpu = &renderer.gpu;
     let mut ui = Ui::new(gpu, fmt, &renderer.albedo);
     let list: Vec<_> = (0..10).map(|i| (format!("World {i}"), "Wander  /  Surface  /  Day 789  /  Seed -1234567890123456789".to_owned())).collect();
-    for (px, zoom) in [(vec2(1280.0, 850.0), 1.5), (vec2(1920.0, 1080.0), 1.0), (vec2(1024.0, 576.0), 1.0)] {
+    for (px, zoom) in [(vec2(1280.0, 850.0), 1.5), (vec2(1920.0, 1080.0), 1.0), (vec2(1024.0, 576.0), 1.0), (vec2(720.0, 460.0), 1.5)] {
         let start = |ui: &mut Ui, x, y| {
             ui.mouse = Pointer::default();
             ui.begin(px, zoom, 0.0);
@@ -58,12 +58,53 @@ fn offscreen_menu_clicks() {
         assert!(scroll > 100.0 && scroll < 110.0);
 
         let mut prefs = Settings { fullscreen: true, ..Default::default() };
+        let change = |ui: &mut Ui, prefs: &mut Settings, x, y| {
+            start(ui, x, y);
+            assert!(!settings(ui, gpu, prefs, ""));
+        };
+        change(&mut ui, &mut prefs, 175.0, -150.0);
+        assert!(prefs.magnification > 5.0 && prefs.zoom == 1.0);
+        change(&mut ui, &mut prefs, -420.0, 10.0);
+        assert_eq!(prefs.quality().reflections, 1);
+        change(&mut ui, &mut prefs, -330.0, 95.0);
+        assert!(!prefs.quality().sunbeams && prefs.quality().bloom);
+        change(&mut ui, &mut prefs, -550.0, 95.0);
+        assert!(!prefs.quality().sunbeams && !prefs.quality().bloom);
+        change(&mut ui, &mut prefs, -300.0, 260.0);
+        assert!(prefs.wildlife > 70);
+        change(&mut ui, &mut prefs, -100.0, 95.0);
+        assert!(!prefs.bob && prefs.hand_motion == 1.0);
+        change(&mut ui, &mut prefs, 100.0, 95.0);
+        change(&mut ui, &mut prefs, -420.0, 177.0);
+        assert!((0.4..0.6).contains(&prefs.hand_motion) && prefs.particles < 0.75);
+        let hand_motion = prefs.hand_motion;
+        assert_eq!((prefs.effects, prefs.ambience), (1.0, 1.0));
+        change(&mut ui, &mut prefs, -100.0, 177.0);
+        assert!((0.4..0.6).contains(&prefs.effects) && prefs.ambience == 1.0);
+        let effects = prefs.effects;
+        change(&mut ui, &mut prefs, 12.0, 177.0);
+        assert_eq!((prefs.effects, prefs.ambience, prefs.hand_motion), (effects, 0.0, hand_motion));
+        assert_eq!((prefs.volume, prefs.music), (0.8, 0.55));
+        change(&mut ui, &mut prefs, -12.0, 262.0);
+        change(&mut ui, &mut prefs, 12.0, 262.0);
+        assert_eq!((prefs.volume, prefs.music, prefs.effects, prefs.ambience), (1.0, 0.0, effects, 0.0));
+        change(&mut ui, &mut prefs, 420.0, 10.0);
+        assert!(prefs.frame_limit > 0);
+        change(&mut ui, &mut prefs, 545.0, -232.0);
+        assert!(prefs.auto_fps > 0 && prefs.scale == 1.0);
+        let target = prefs.auto_fps;
+        change(&mut ui, &mut prefs, 290.0, -232.0);
+        assert!(prefs.scale < 1.0 && prefs.auto_fps == target);
+        change(&mut ui, &mut prefs, 185.0, 348.0);
+        assert!(prefs.night_fill > 0.8 && prefs.brightness == 1.0);
+        change(&mut ui, &mut prefs, -28.0, 348.0);
+        assert!(prefs.brightness > 1.4);
         start(&mut ui, 282.0, 262.0);
         assert!(!settings(&mut ui, gpu, &mut prefs, ""));
         assert!(!prefs.show_fps);
         start(&mut ui, -400.0, 348.0);
         assert!(!settings(&mut ui, gpu, &mut prefs, ""));
-        assert!(prefs.show_fps && prefs.fullscreen);
+        assert_eq!(prefs, Settings { fullscreen: true, ..Settings::default() });
         start(&mut ui, 430.0, 348.0);
         assert!(settings(&mut ui, gpu, &mut prefs, ""));
     }

@@ -7,7 +7,7 @@ impl Particles {
     pub fn ambient(&mut self, w: &World, eye: DVec3, night: bool, dt: f32) {
         // A smaller volume keeps nearby foliage as lively with fewer probes.
         // Carry fractions so high refresh rates don't change the emission rate.
-        self.probes += dt.clamp(0.0, 0.1) * 240.0;
+        self.probes += dt.clamp(0.0, 0.1) * 240.0 * self.density;
         let tries = self.probes as usize;
         self.probes -= tries as f32;
         let realm = w.generator.dimension;
@@ -89,7 +89,7 @@ impl Particles {
 
     /// Rain or snow around the camera. Each drop is a function of time.
     pub fn weather(&self, stage: &mut Stage, w: &World, eye: DVec3, clock: f32, [rain, snow]: [f32; 2], face: Quat) {
-        let amount = rain.max(snow);
+        let amount = rain.max(snow) * self.density;
         if amount < 0.03 {
             return;
         }

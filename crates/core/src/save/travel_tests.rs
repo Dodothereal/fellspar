@@ -210,6 +210,22 @@ fn legacy(name: &str) -> Temp {
     dir
 }
 
+fn check_expansion(dir: &Path) {
+    let keys: Vec<String> = serde_json::from_slice(&fs::read(dir.join("blocks.json")).unwrap()).unwrap();
+    assert!(keys.iter().eq(reg().defs.iter().map(|b| &b.key)));
+}
+
+// Exercise the 0.2 wire format independently of the current writer.
+fn v02_header(dir: &Path) {
+    let path = dir.join("world.json");
+    let mut h: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    h["checkpoint"] = 42.into();
+    h["played"] = h.as_object_mut().unwrap().remove("played_at").unwrap();
+    fs::write(path, serde_json::to_vec(&h).unwrap()).unwrap();
+}
+
+mod upgrade;
+
 #[test]
 fn upgrade_preserves_a_playable_old_world_once_and_never_mutates_it() {
     let Temp(ref dir) = legacy("copy");
@@ -227,6 +243,9 @@ fn upgrade_preserves_a_playable_old_world_once_and_never_mutates_it() {
     assert!(Vault::open_world(dir).is_err());
     assert!(!backup.join("notes").exists());
     assert!(!backup.join("land/unfinished.part").exists());
+    for (name, contents) in &originals {
+        assert_eq!(&fs::read(dir.join(name)).unwrap(), contents);
+    }
     // Simulate closing before the first save succeeds.
     drop((guard, h, v));
     let (guard, h, v) = Vault::open_world(dir).unwrap();
@@ -234,6 +253,7 @@ fn upgrade_preserves_a_playable_old_world_once_and_never_mutates_it() {
     let mut sim = Vault::restore(h);
     sim.player.pack.slots[2] = crate::item::Stack::new(it::BARLEY_LOAF, 3);
     v.save("Upgrade", 2026, &mut sim).unwrap();
+    check_expansion(dir);
     drop((guard, v));
     let (_guard, h, _v) = Vault::open_world(dir).unwrap();
     assert!(!h.legacy());
@@ -246,6 +266,134 @@ fn upgrade_preserves_a_playable_old_world_once_and_never_mutates_it() {
     let h = Vault::header(&backup).unwrap();
     assert!(h.legacy());
     assert_eq!(h.player.pack.count(it::FELLSPAR), 17);
+}
+
+#[test]
+fn first_checkpoint_retries_the_dictionary_and_new_edits_together() {
+    let Temp(ref dir) = legacy("retry-upgrade");
+    let backup = dir.join("backup-v0.1.0");
+    let (guard, h, v) = Vault::open_world(dir).unwrap();
+    let mut sim = Vault::restore(h);
+    let pos = ColPos::of_block(-51, -12);
+    let mut col = generate(&sim.world.generator, pos);
+    let section = section_of(8).unwrap();
+    assert_ne!(v.try_apply(&mut col).unwrap() & (1 << section), 0);
+    let first = id::LIME_PLASTER;
+    let mut added: Vec<_> = (first..reg().defs.len() as u16).collect();
+    assert_eq!(first, 194);
+    assert!(added.len() >= 20);
+    added.push(with_meta(reg().stair_of(id::PARQUET).unwrap(), 5));
+    for (i, &block) in added.iter().enumerate() {
+        Arc::make_mut(&mut col.blocks[section]).set(i, block);
+    }
+    v.store(&col, 1 << section);
+    sim.player.pack.add(Stack::new(id::BOUND_BEAM, 6));
+
+    fs::create_dir(dir.join("blocks.part")).unwrap();
+    assert!(v.save("After", 2026, &mut sim).is_err());
+    for file in ["world.json", "blocks.json", "land/-1_-1.fsr"] {
+        assert_eq!(fs::read(dir.join(file)).unwrap(), fs::read(backup.join(file)).unwrap());
+    }
+    fs::remove_dir(dir.join("blocks.part")).unwrap();
+    let v = Arc::new(v);
+    v.autosave("After", 2026, &mut sim).unwrap().finish().unwrap();
+    check_expansion(dir);
+    v.save("Again", 2026, &mut sim).unwrap();
+    drop((guard, v));
+
+    let (_guard, h, v) = Vault::open_world(dir).unwrap();
+    let sim = Vault::restore(h);
+    assert_eq!(sim.player.pack.count(it::FELLSPAR), 17);
+    assert_eq!(sim.player.pack.count(id::BOUND_BEAM), 6);
+    let mut col = generate(&sim.world.generator, pos);
+    v.try_apply(&mut col).unwrap();
+    assert_eq!(col.get((-51 & 31) as usize, 8, (-12 & 31) as usize), id::STARSTEEL_PLATE);
+    for (i, &block) in added.iter().enumerate() {
+        assert_eq!(col.blocks[section].get(i), block);
+    }
+}
+
+#[test]
+fn changing_only_the_dictionary_requires_a_separate_backup() {
+    let Temp(ref dir) = legacy("changed-table");
+    let table = dir.join("blocks.json");
+    let original = fs::read(&table).unwrap();
+    let (guard, h, v) = Vault::open_world(dir).unwrap();
+    let mut keys: Vec<String> = serde_json::from_slice(&original).unwrap();
+    keys.push("retired_tile".into());
+    let changed = serde_json::to_vec(&keys).unwrap();
+    fs::write(&table, &changed).unwrap();
+    assert!(v.save("Changed", 2026, &mut Vault::restore(h)).is_err());
+    assert_eq!(fs::read(&table).unwrap(), changed);
+    drop((guard, v));
+
+    for _ in 0..2 { drop(Vault::open_world(dir).unwrap()); }
+    assert_eq!(fs::read(dir.join("backup-v0.1.0/blocks.json")).unwrap(), original);
+    assert_eq!(fs::read(dir.join("backup-v0.1.0-1/blocks.json")).unwrap(), changed);
+    assert!(!dir.join("backup-v0.1.0-2").exists());
+}
+
+#[test]
+fn version_0_2_recovers_its_journal_and_expands_each_visited_dimension() {
+    let Temp(ref dir) = legacy("v02");
+    let original = fs::read(dir.join("blocks.json")).unwrap();
+    let surface = Vault::restore(Vault::header(dir).unwrap());
+    // Build the two-realm fixture without opening the old 0.1 header for play.
+    fs::remove_file(dir.join("world.json")).unwrap();
+    let mut sim = surface.crossing(2026, Cinder).unwrap();
+    sim.landing = false;
+    let pos = ColPos::new(0, 0);
+    let mut col = generate(&sim.world.generator, pos);
+    col.blocks[6] = Arc::new(Blocks::Uniform(id::MARBLE));
+    let v = Vault::in_dimension(dir, Cinder).unwrap();
+    v.store(&col, 1 << 6);
+    v.save("Two realms", 2026, &mut sim).unwrap();
+    v02_header(dir);
+    // Both dimensions contain only edits expressible in the original 194 IDs.
+    fs::write(v.dir.join("blocks.json"), &original).unwrap();
+    // An interrupted 0.2 save has no dictionary field in its journal.
+    let region = v.path((0, 0));
+    fs::rename(&region, region.with_extension("previous")).unwrap();
+    fs::write(dir.join(".checkpoint.json"), br#"{"checkpoint":1,"dimension":"Cinder","regions":[[[0,0],true]]}"#).unwrap();
+    drop(v);
+
+    assert!(Vault::in_dimension(dir, Cinder).is_err());
+    assert!(!dir.join("backup-v0.2.0").exists());
+    let (guard, h, v) = Vault::open_world(dir).unwrap();
+    assert!(region.is_file() && !region.with_extension("previous").exists());
+    assert!(!dir.join(".checkpoint.json").exists());
+    assert!(!h.legacy());
+    assert_eq!(h.backup_version(), Some("0.2.0"));
+    let backup = dir.join("backup-v0.2.0");
+    assert_eq!(fs::read(backup.join("realms/cinder/land/0_0.fsr")).unwrap(), fs::read(&region).unwrap());
+    assert!(!backup.join(".checkpoint.json").exists());
+    let mut sim = Vault::restore(h);
+    assert_eq!(sim.dimension(), Cinder);
+    assert_eq!(fs::read(v.dir.join("blocks.json")).unwrap(), original);
+    assert_eq!(fs::read(dir.join("blocks.json")).unwrap(), original);
+    let mut col = generate(&sim.world.generator, pos);
+    assert_eq!(v.try_apply(&mut col).unwrap(), 1 << 6);
+    assert_eq!(col.blocks[6].get(0), id::MARBLE);
+    Arc::make_mut(&mut col.blocks[6]).set(1, id::WICKLIGHT);
+    v.store(&col, 1 << 6);
+    v.save("Expanded", 2026, &mut sim).unwrap();
+    check_expansion(&v.dir);
+    drop((guard, v));
+
+    let (_guard, h, v) = Vault::open_world(dir).unwrap();
+    assert_eq!(h.backup_version(), None);
+    let sim = Vault::restore(h);
+    let mut col = generate(&sim.world.generator, pos);
+    assert_eq!(v.try_apply(&mut col).unwrap(), 1 << 6);
+    assert_eq!(col.blocks[6].get(0), id::MARBLE);
+    assert_eq!(col.blocks[6].get(1), id::WICKLIGHT);
+    let home = sim.crossing(2026, Surface).unwrap();
+    let surface = v.other(Surface).unwrap();
+    check_expansion(dir);
+    let mut col = generate(&home.world.generator, ColPos::of_block(-51, -12));
+    surface.try_apply(&mut col).unwrap();
+    assert_eq!(col.get((-51 & 31) as usize, 8, (-12 & 31) as usize), id::STARSTEEL_PLATE);
+    assert!(!dir.join("backup-v0.1.0").exists());
 }
 
 #[test]

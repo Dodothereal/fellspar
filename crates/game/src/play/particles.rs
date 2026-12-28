@@ -48,17 +48,31 @@ pub struct Particles {
     list: Vec<Speck>,
     seed: u32,
     probes: f32,
+    density: f32,
 }
 
 const MOST: usize = 5000;
 
 impl Default for Particles {
     fn default() -> Self {
-        Particles { list: Vec::new(), seed: 0xACE1, probes: 0.0 }
+        Particles { list: Vec::new(), seed: 0xACE1, probes: 0.0, density: 1.0 }
     }
 }
 
 impl Particles {
+    pub fn set_density(&mut self, density: f32) {
+        self.density = density.clamp(0.0, 1.0);
+        if self.density == 0.0 {
+            self.list.clear();
+            self.probes = 0.0;
+        }
+    }
+
+    fn count(&self, n: usize) -> usize {
+        // A single ambient speck is already throttled by the probe rate.
+        ((n as f32 * self.density).ceil() as usize).min(MOST - self.len())
+    }
+
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -89,7 +103,7 @@ impl Particles {
             _ => 22,
         };
         let centre = DVec3::from_array(p.map(f64::from)) + 0.5;
-        for i in 0..count.min(MOST - self.len()) {
+        for i in 0..self.count(count) {
             let o = vec3(self.n(), self.n(), self.n());
             let v = o * (1.1 + self.f() * 1.3) + Vec3::Y * 1.6;
             let size = 0.045 + self.f() * 0.075;
@@ -102,7 +116,7 @@ impl Particles {
         let normal = Vec3::from_array(block::FACE_DIR[face].map(|v| v as f32));
         let layer = reg().face_tex(s, face) as u32;
         let centre = DVec3::from_array(p.map(f64::from)) + 0.5;
-        for _ in 0..n.min(MOST - self.len()) {
+        for _ in 0..self.count(n) {
             let mut o = vec3(self.n(), self.n(), self.n()) * 0.42;
             o[face / 2] = normal[face / 2] * 0.54;
             let v = normal * (1.2 + self.f()) + vec3(self.n(), self.f() * 1.1, self.n());
@@ -112,7 +126,7 @@ impl Particles {
     }
 
     pub fn dust(&mut self, at: DVec3, n: usize, spread: f32, c: u32) {
-        for _ in 0..n.min(MOST - self.len()) {
+        for _ in 0..self.count(n) {
             let vel = vec3(self.n(), self.f() * 0.6, self.n()) * spread;
             let o = vec3(self.n() * 0.3, self.f() * 0.2, self.n() * 0.3);
             let mut s = Speck::new(Form::Dust, at + o.as_dvec3(), vel, 0.35 + self.f() * 0.5, 0.12 + self.f() * 0.19);
@@ -129,7 +143,8 @@ impl Particles {
         // Dense sprays (waystone travel) open in a loose ring. A tangential
         // kick curls the fragments away from the eye as they rise.
         let ring = n >= 16;
-        for i in 0..n.min(MOST - self.len()) {
+        let n = self.count(n);
+        for i in 0..n {
             let mut s = if ring {
                 let angle = (i as f32 + self.f()) * TAU / n as f32;
                 let (x, z) = angle.sin_cos();
@@ -152,7 +167,7 @@ impl Particles {
     }
 
     pub fn splash(&mut self, at: DVec3, n: usize) {
-        for _ in 0..n.min(MOST - self.len()) {
+        for _ in 0..self.count(n) {
             let vel = vec3(self.n() * 2.2, 1.6 + self.f() * 3.4, self.n() * 2.2);
             let mut s = Speck::new(Form::Drop, at, vel, 0.4 + self.f() * 0.5, 0.03 + self.f() * 0.045);
             s.tint = rgb(if self.f() < 0.5 { 0x9DDEF2 } else { 0x68B9E0 });

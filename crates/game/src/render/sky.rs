@@ -38,7 +38,7 @@ fn arc(turn: f32, tilt: f32) -> Vec3 {
 }
 
 /// `time` counts days: the fraction is the hour (0 midnight, 0.5 noon).
-pub fn sky(time: f64, storm: f32) -> Sky {
+fn sky(time: f64, storm: f32, fill: f32) -> Sky {
     let hour = time.fract() as f32;
     let sun = arc(hour, 0.42);
     // The big moon keeps an eight-day phase, the small one drifts faster.
@@ -52,8 +52,13 @@ pub fn sky(time: f64, storm: f32) -> Sky {
     let dusk = ease(-0.20, 0.0, e) * (1.0 - ease(0.05, 0.42, e));
 
     let mix = |n: Vec3, k: Vec3, d: Vec3| n.lerp(d, day).lerp(k, dusk * 0.85);
-    let mut zenith = mix(lin(0x131C40), lin(0x2C3E86), lin(0x2277B4)) * (0.35 + 0.75 * day + 0.25 * dusk);
-    let mut horizon = mix(lin(0x3E507E), lin(0xE58A6C), lin(0xB9DDE6)) * (0.40 + 0.72 * day + 0.12 * dusk);
+    // The original deep night at zero, up to 0.2's brighter night for
+    // navigation. Only the sky supplies this light, so torches, direct
+    // moonlight, midday and sealed interiors retain their own exposure.
+    let dome = lin(0x070B22).lerp(lin(0x131C40), fill);
+    let rim = lin(0x17233F).lerp(lin(0x3E507E), fill);
+    let mut zenith = mix(dome, lin(0x2C3E86), lin(0x2277B4)) * (0.35 + 0.75 * day + 0.25 * dusk);
+    let mut horizon = mix(rim, lin(0xE58A6C), lin(0xB9DDE6)) * (0.40 + 0.72 * day + 0.12 * dusk);
     let glow = lin(0xFFF0CC).lerp(lin(0xFF8A3C), dusk) * (0.25 + 0.9 * day + 0.9 * dusk) * (1.0 - night);
 
     let sun_color = lin(0xFFF3DC).lerp(lin(0xFF9A55), (1.0 - ease(0.02, 0.38, e)).clamp(0.0, 1.0));
@@ -64,10 +69,10 @@ pub fn sky(time: f64, storm: f32) -> Sky {
     } else {
         (moon_a, lin(0xA9BEFF) * moon_power, if moon_power > 0.0 { 1.0 } else { 0.0 })
     };
-    // Keep silhouettes and ledges readable between moonsets without
-    // brightening sealed caves or washing out the pools of lantern light.
-    let mut up = mix(lin(0x536BA4) * 0.58, lin(0xB08AB0) * 0.85, lin(0xBCDDF2) * 1.02);
-    let mut down = mix(lin(0x394765) * 0.36, lin(0x8A5F5A) * 0.45, lin(0xB9A98F) * 0.62);
+    let overhead = (lin(0x2A3A72) * 0.20).lerp(lin(0x536BA4) * 0.58, fill);
+    let bounce = (lin(0x1C2444) * 0.16).lerp(lin(0x394765) * 0.36, fill);
+    let mut up = mix(overhead, lin(0xB08AB0) * 0.85, lin(0xBCDDF2) * 1.02);
+    let mut down = mix(bounce, lin(0x8A5F5A) * 0.45, lin(0xB9A98F) * 0.62);
 
     if storm > 0.0 {
         let grey = |c: Vec3, k: f32| {
@@ -85,13 +90,10 @@ pub fn sky(time: f64, storm: f32) -> Sky {
 
 /// The ember sea lights Cinderdeep from below, even at midnight. In
 /// Skyreach, light bounces back up from the clouds beneath the islands.
-pub fn in_dimension(dimension: Dimension, time: f64, storm: f32) -> Sky {
-    let mut s = sky(time, storm);
+pub fn in_dimension(dimension: Dimension, time: f64, storm: f32, night_fill: f32) -> Sky {
+    let mut s = sky(time, storm, if dimension == Dimension::Surface { night_fill } else { 1.0 });
     match dimension {
-        Dimension::Surface => {
-            // Keep individual grains and veins legible in full sun.
-            s.light *= 1.0 - 0.21 * s.day;
-        }
+        Dimension::Surface => {}
         Dimension::Cinder => {
             let dawn = s.day;
             s.zenith = lin(0x291332).lerp(lin(0x57243B), dawn);
@@ -122,10 +124,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn surface_uses_original_sun_and_night_light_and_can_lift_darkness() {
+        let at = |time, fill| in_dimension(Dimension::Surface, time, 0.0, fill);
+        let midnight = at(0.0, 0.0);
+        let lit = at(0.0, 1.0);
+        assert!(midnight.up.abs_diff_eq(lin(0x2A3A72) * 0.20, 1e-6));
+        assert!(midnight.zenith.abs_diff_eq(lin(0x070B22) * 0.35, 1e-6));
+        assert!(lit.up.abs_diff_eq(lin(0x536BA4) * 0.58, 1e-6));
+        assert_eq!(midnight.light, lit.light);
+        assert!(at(0.5, 0.0).light.abs_diff_eq(lin(0xFFF3DC) * 3.5, 1e-6));
+        assert!(at(0.5, 0.0).up.abs_diff_eq(at(0.5, 1.0).up, 1e-6));
+    }
+
+    #[test]
     fn light_never_jumps() {
-        let mut last = sky(0.0, 0.0);
+        let mut last = sky(0.0, 0.0, 0.0);
         for i in 1..=20_000 {
-            let s = sky(i as f64 / 10_000.0, 0.0);
+            let s = sky(i as f64 / 10_000.0, 0.0, 0.0);
             assert!((s.light - last.light).length() < 0.05, "light jumps at {i}");
             assert!((s.up - last.up).length() < 0.02 && (s.horizon - last.horizon).length() < 0.02);
             // The shadow source may only swap while it is dark.

@@ -43,7 +43,6 @@ struct Scratch {
     sun: Vec<u8>,
     glow: Vec<u16>,
     queue: Vec<u32>,
-    cells: Vec<u16>,
     shade: Vec<[i32; 2]>,
 }
 
@@ -52,7 +51,6 @@ thread_local! {
         sun: vec![0; D * D * HEIGHT],
         glow: vec![0; D * D * HEIGHT],
         queue: Vec::new(),
-        cells: vec![0; CS3],
         shade: vec![[0; 2]; D * D],
     });
 }
@@ -128,6 +126,46 @@ fn neighbors(i: usize) -> [usize; 6] {
     [i + 1, i - 1, i + D, i - D, above, below]
 }
 
+// Within the block-light flood, leave one guard bit above each colour.
+// A single subtraction can then compare all channels without borrowing.
+const RGB_GUARD: u16 = 0x4210;
+const RGB_ONE: u16 = RGB_GUARD >> 4;
+
+#[inline(always)]
+fn unpack_rgb(e: u16) -> u16 {
+    (e & 0xF0) >> 4 | (e & 0xF00) >> 3 | (e & 0xF000) >> 2
+}
+
+#[inline(always)]
+fn pack_rgb(v: u16) -> u16 {
+    (v & 15) << 4 | (v & 0x1E0) << 3 | (v & 0x3C00) << 2
+}
+
+/// One guard bit per channel in which `next` improves on `old`.
+#[inline(always)]
+fn improvements(old: u16, next: u16) -> u16 {
+    !((old | RGB_GUARD) - next) & RGB_GUARD
+}
+
+#[inline(always)]
+fn merge_rgb(old: u16, next: u16) -> u16 {
+    let mask = (improvements(old, next) >> 4) * 15;
+    (old & !mask) | (next & mask)
+}
+
+/// Adding 15 sets the guard exactly for nonzero channels.
+#[inline(always)]
+fn fade_rgb(v: u16) -> u16 {
+    v - (((v + RGB_ONE * 15) & RGB_GUARD) >> 4)
+}
+
+/// At least one channel must survive the remaining steps.
+#[inline(always)]
+fn can_reach(v: u16, steps: i32) -> bool {
+    debug_assert!((0..=15).contains(&steps));
+    improvements(steps as u16 * RGB_ONE, v) != 0
+}
+
 /// Compute light for the centre of nine columns, ordered z-major.
 pub fn light_column(cols: &[&Column; 9]) -> [Arc<Light>; SY] {
     SCRATCH.with(|s| light_in(cols, &mut s.borrow_mut()))
@@ -166,6 +204,21 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
     }
     let dim_air = |i: usize| shady && ((i >> 12) as i32) >= shade[i & 4095][0] && ((i >> 12) as i32) < shade[i & 4095][1];
 
+    // Aether often has hundreds of empty layers below the first island.
+    // Inside that air, direct sources repeat until a sky or shade boundary.
+    // Keep a full light radius below the first change. No brighter source
+    // above it can reach the last retained layer, so its horizontal solution
+    // also applies to every lower layer. Block light still runs everywhere.
+    let mut bottom = 0i32;
+    if shady {
+        let empty = (0..SY).take_while(|&s| cols.iter().all(|c| c.blocks[s].uniform() == Some(block::id::AIR))).count();
+        if empty > 0 {
+            let first = sky.iter().chain(shade.iter().flatten()).copied()
+                .filter(|&y| y > 0).fold((empty * CS) as i32, i32::min);
+            bottom = (first - SUN as i32).max(0);
+        }
+    }
+
     // Seed skylight where open cells border shaded ones.
     let sun = &mut sc.sun[..];
     let queue = &mut sc.queue;
@@ -189,7 +242,7 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
                     queue.push(i as u32);
                 }
             };
-            for y in start.max(0)..h.min(top) {
+            for y in start.max(bottom)..h.min(top) {
                 push(y, SUN as u8);
             }
             if !shady || reach(c) >= SHADE as i32 - 1 {
@@ -211,25 +264,30 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
             for n in sides {
                 let [a, b] = shade[n];
                 let end = b.min(h);
-                for y in a..end.min(lo) {
+                for y in a.max(bottom)..end.min(lo) {
                     push(y, SHADE as u8);
                 }
-                for y in a.max(hi)..end {
+                for y in a.max(hi).max(bottom)..end {
                     push(y, SHADE as u8);
                 }
             }
         }
     }
+    // Record touched centre sections as the waves pass through, avoiding
+    // a separate pass over both queues before packing the output.
+    const { assert!(SY <= u32::BITS as usize) };
+    let mut sunlit = 0u32;
     let mut at = 0;
     while at < queue.len() {
         let i = queue[at] as usize;
         at += 1;
+        sunlit |= ((reach(i) == 0) as u32) << (i >> 17);
         let l = sun[i];
         if l <= 1 {
             continue;
         }
         for n in neighbors(i) {
-            if sun[n] + 1 >= l || (n >> 12) as i32 >= sky[n & 4095] {
+            if sun[n] + 1 >= l || n < (bottom as usize) << 12 || (n >> 12) as i32 >= sky[n & 4095] {
                 continue;
             }
             let a = f.loss(n);
@@ -242,6 +300,10 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
                 queue.push(n as u32);
             }
         }
+    }
+    let repeated = bottom as usize / CS;
+    if sunlit >> repeated & 1 != 0 {
+        sunlit |= (1 << repeated) - 1;
     }
     let sun_end = queue.len();
 
@@ -257,60 +319,50 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
                 continue;
             }
             let i = ((y - Y_MIN) as usize) << 12 | (dz as usize) << 6 | dx as usize;
-            let e = r.emitted(c.get(x, y, z));
-            let peak = (e >> 4 & 15).max(e >> 8 & 15).max(e >> 12) as i32;
-            if e == 0 || peak <= reach(i) {
+            let distance = reach(i);
+            if distance >= 15 {
                 continue;
             }
-            let v = brighter(glow[i], e);
+            let e = unpack_rgb(r.emitted(c.get(x, y, z)));
+            if !can_reach(e, distance) {
+                continue;
+            }
+            let v = merge_rgb(glow[i], e);
             if v != glow[i] {
                 glow[i] = v;
                 queue.push(i as u32);
             }
         }
     }
+    let mut glowing = 0u32;
     let mut at = sun_end;
     while at < queue.len() {
         let i = queue[at] as usize;
         at += 1;
+        glowing |= ((reach(i) == 0) as u32) << (i >> 17);
         let l = glow[i];
-        let next = dim(l, 1);
+        let next = fade_rgb(l);
         if next == 0 {
             continue;
         }
         for n in neighbors(i) {
             let old = glow[n];
-            let combined = brighter(old, next);
-            if combined == old {
+            if improvements(old, next) == 0 {
                 continue;
             }
             let a = f.loss(n);
             if a >= 15 {
                 continue;
             }
-            let v = if a <= 1 { combined } else { brighter(old, dim(l, a)) };
-            if v == old {
-                continue;
-            }
-            let peak = (v >> 4 & 15).max(v >> 8 & 15).max(v >> 12) as i32;
-            if peak > reach(n) {
+            let v = if a <= 1 { merge_rgb(old, next) } else { merge_rgb(old, unpack_rgb(dim(pack_rgb(l), a))) };
+            if v != old && can_reach(v, reach(n)) {
                 glow[n] = v;
                 queue.push(n as u32);
             }
         }
     }
 
-    // Which sections of the centre column were touched?
-    let mut sunlit = [false; SY];
-    let mut glowing = [false; SY];
-    for (part, touched) in [(&queue[..sun_end], &mut sunlit), (&queue[sun_end..], &mut glowing)] {
-        for &q in part {
-            let i = q as usize;
-            if reach(i) == 0 {
-                touched[i >> 17] = true;
-            }
-        }
-    }
+    // Bounds of the direct sky and shade sources in the centre column.
     let (lo, hi) = centre.sky.iter().fold((i16::MAX, i16::MIN), |(l, h), &v| (l.min(v), h.max(v)));
     let (lo, hi) = (lo as i32 - Y_MIN, hi as i32 - Y_MIN);
     let (floor, roof) = centre.shade.iter()
@@ -321,49 +373,63 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
     let dark = Arc::new(Light::Uniform(0));
     let out = std::array::from_fn(|s| {
         let (y0, y1) = ((s * CS) as i32, (s * CS + CS) as i32);
-        if !glowing[s] && y0 >= hi {
+        let has_glow = glowing >> s & 1 != 0;
+        if !has_glow && y0 >= hi {
             return bright.clone();
         }
         let has_shade = y1 > floor && y0 < roof;
-        let underground = !has_shade && !sunlit[s] && y1 <= lo;
-        if !glowing[s] && underground {
+        let underground = !has_shade && sunlit >> s & 1 == 0 && y1 <= lo;
+        if !has_glow && underground {
             return dark.clone();
         }
-        // Fill coloured sections directly in their final buffer. Unless all
-        // cells have the same colour they need full-width storage.
-        let mut full = glowing[s].then(boxed::<u16, CS3>);
-        let cells = match &mut full {
-            Some(data) => &mut data[..],
-            None => &mut sc.cells[..],
-        };
+        // Pack straight into the final representation. Sun-only sections
+        // never read the colour field or require a full-width staging copy.
+        let mut data = if has_glow { Light::Full(boxed()) } else { Light::Sun(boxed()) };
         for y in 0..CS {
             let wy = y0 + y as i32;
             for z in 0..CS {
-                let from = ((wy as usize) << 12) | (z + 16) << 6 | 16;
-                let (su, gl) = (&sun[from..from + CS], &glow[from..from + CS]);
-                let h = &sky[(z + 16) * D + 16..(z + 16) * D + 48];
-                let row = &mut cells[vi(0, y, z)..vi(0, y, z) + CS];
-                if underground {
-                    row.copy_from_slice(gl);
-                    continue;
-                }
-                for x in 0..CS {
-                    row[x] = if wy >= h[x] { SUN } else { su[x] as u16 } | gl[x];
-                }
+                let start = (z + M) * D + M;
+                let from_sky = wy.max(bottom) as usize * D * D + start;
+                let su = &sun[from_sky..from_sky + CS];
+                let mut sky_row = [0u8; CS];
                 if has_shade {
-                    let start = from & 4095;
-                    for (cell, &[lo, hi]) in row.iter_mut().zip(&shade[start..start + CS]) {
-                        if wy >= lo && wy < hi {
-                            *cell = (*cell & !15) | (*cell & 15).max(SHADE);
+                    let ranges = &shade[start..start + CS];
+                    let h = &sky[start..start + CS];
+                    for x in 0..CS {
+                        let [lo, hi] = ranges[x];
+                        let dim = if (wy >= lo) & (wy < hi) { SHADE as u8 } else { 0 };
+                        sky_row[x] = if wy >= h[x] { SUN as u8 } else { dim.max(su[x]) };
+                    }
+                } else if !underground {
+                    let h = &sky[start..start + CS];
+                    for x in 0..CS {
+                        sky_row[x] = if wy >= h[x] { SUN as u8 } else { su[x] };
+                    }
+                }
+                let dst = vi(0, y, z);
+                match &mut data {
+                    Light::Full(full) => {
+                        let from = wy as usize * D * D + start;
+                        let gl = &glow[from..from + CS];
+                        let row = &mut full[dst..dst + CS];
+                        for x in 0..CS {
+                            row[x] = sky_row[x] as u16 | pack_rgb(gl[x]);
                         }
                     }
+                    Light::Sun(packed) => {
+                        let row = &mut packed[dst / 2..(dst + CS) / 2];
+                        for x in 0..CS / 2 {
+                            row[x] = sky_row[x * 2] | sky_row[x * 2 + 1] << 4;
+                        }
+                    }
+                    Light::Uniform(_) => unreachable!(),
                 }
             }
         }
-        Arc::new(match full {
-            Some(b) if b[0] > SUN && b.iter().all(|&l| l == b[0]) => Light::Uniform(b[0]),
-            Some(b) => Light::Full(b),
-            None => Light::from_cells(&sc.cells),
+        Arc::new(match data {
+            Light::Full(b) if b[0] > SUN && b.iter().all(|&l| l == b[0]) => Light::Uniform(b[0]),
+            Light::Sun(b) if b[0] >> 4 == b[0] & 15 && is_uniform(&b[..]) => Light::Uniform((b[0] & 15) as u16),
+            data => data,
         })
     });
 
@@ -516,6 +582,26 @@ mod tests {
         assert_eq!(brighter(0x1F0A, 0x2E1B), 0x2F1B);
     }
 
+    #[test]
+    fn flood_colours_match_packed_light() {
+        for rgb in 0..4096u16 {
+            let a = rgb << 4;
+            let v = unpack_rgb(a);
+            assert_eq!(pack_rgb(v), a);
+            assert_eq!(pack_rgb(fade_rgb(v)), dim(a, 1));
+            for d in 0..=15 {
+                assert_eq!(can_reach(v, d), (rgb & 15).max(rgb >> 4 & 15).max(rgb >> 8) > d as u16);
+            }
+            for other in 0..4096u16 {
+                let b = other << 4;
+                let w = unpack_rgb(b);
+                let expected = brighter(a, b);
+                assert_eq!(improvements(v, w) != 0, expected != a);
+                assert_eq!(pack_rgb(merge_rgb(v, w)), expected);
+            }
+        }
+    }
+
     /// Slow but obviously correct: relax until nothing changes.
     fn reference(cols: &[Column; 9]) -> impl Fn(i32, i32, i32) -> u16 {
         let r = reg();
@@ -621,6 +707,43 @@ mod tests {
         assert_eq!(light[s].get(vi(0, 0, 31)), SHADE - 1);
         assert_eq!(light[s].get(vi(16, 1, 16)), SHADE - 2);
         assert_eq!(light[s].get(vi(16, 6, 16)), SUN);
+    }
+
+    #[test]
+    fn repeated_air_matches_full_height_flood_after_edits() {
+        let mut c = generate(&Generator::new(1), ColPos::new(0, 0));
+        c.blocks.fill(Arc::new(Blocks::Uniform(id::AIR)));
+        c.glow = Arc::default();
+        c.sky = Arc::new([1; CS2]);
+        c.shade = Some(Arc::new([[Y_MIN as i16, 0]; CS2]));
+        let mut roof = boxed::<u8, CS3>();
+        roof[..CS2].fill(id::BASALT as u8);
+        c.blocks[section_of(0).unwrap()] = Arc::new(Blocks::Byte(roof));
+        let mut west = c.clone();
+        west.blocks.fill(Arc::new(Blocks::Uniform(id::AIR)));
+        west.sky = Arc::new([Y_MIN as i16; CS2]);
+        west.shade = None;
+        for y in [0, -49, Y_MIN + 2] {
+            if y < 0 {
+                Arc::make_mut(&mut c.blocks[section_of(y).unwrap()]).set(vi(0, (y & 31) as usize, 8), id::LANTERN_CYAN);
+                Arc::make_mut(&mut c.glow).push(pack_local(0, y, 8));
+            }
+            let mut patch = [&c; 9];
+            patch[3] = &west;
+            let got = light_column(&patch);
+            // Same air in expanded storage forces the full-height path.
+            let mut expanded = west.clone();
+            expanded.blocks[0] = Arc::new(Blocks::Byte(boxed()));
+            patch[3] = &expanded;
+            let want = light_column(&patch);
+            assert_eq!(got[0].get(vi(0, 0, 8)) & 15, SUN - 1);
+            assert_eq!(got[0].get(vi(4, 0, 8)) & 15, SHADE);
+            for s in 0..SY {
+                for i in 0..CS3 {
+                    assert_eq!(got[s].get(i), want[s].get(i), "edit {y}, section {s}, voxel {i}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -3,6 +3,34 @@
 use super::{HandPose, Player, Stack, Vec2, vec2};
 use std::f32::consts::PI;
 
+/// Z changes focal length. Moving through log magnification keeps the last
+/// part of a long zoom as smooth as the first, even on a quick reversal.
+#[derive(Default)]
+pub(super) struct Zoom {
+    travel: f32,
+}
+
+impl Zoom {
+    pub fn advance(&mut self, held: bool, dt: f32) {
+        let rate = if held { 1.0 / 0.165 } else { -1.0 / 0.13 };
+        self.travel = (self.travel + dt * rate).clamp(0.0, 1.0);
+    }
+
+    pub fn amount(&self) -> f32 {
+        self.travel * self.travel * (3.0 - 2.0 * self.travel)
+    }
+
+    /// Scale both the mouse travel and the tangent of the half angle.
+    pub fn scale(&self, magnification: f32) -> f32 {
+        if self.travel == 0.0 { 1.0 } else { magnification.powf(-self.amount()) }
+    }
+
+    pub fn fov(&self, base: f32, magnification: f32) -> f32 {
+        if self.travel == 0.0 { return base; }
+        2.0 * ((base * 0.5).tan() * self.scale(magnification)).atan()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Motion {
     steps: f32,
@@ -137,8 +165,11 @@ impl Hands {
         let using = self.swing == Some(0.0) || drawing;
         let mut lift_time = dt;
         if change && !using {
-            // Carry unused frame time across the fully-lowered point.
-            lift_time -= self.raise * 0.105;
+            // Selecting an item replaces the empty arm immediately. Only
+            // lower an outgoing item, carrying unused time past the swap.
+            if !self.held.is_empty() {
+                lift_time -= self.raise * 0.105;
+            }
             if lift_time < 0.0 {
                 self.raise = -lift_time / 0.105;
                 return false;
@@ -181,6 +212,31 @@ mod tests {
     use glam::DVec3;
 
     #[test]
+    fn zoom_has_consistent_magnification_and_reverses_without_snapping() {
+        for hz in [30, 60, 120, 144, 240] {
+            let dt = 1.0 / hz as f32;
+            let mut z = Zoom::default();
+            z.advance(true, dt);
+            assert!(z.scale(4.0) < 1.0 && z.scale(4.0) > 0.25);
+            for _ in 0..hz / 4 { z.advance(true, dt); }
+            for fov in [50f32, 74.0, 110.0] {
+                let base = fov.to_radians();
+                for power in [1.5, 3.5, 8.0] {
+                    let ratio = (0.5 * base).tan() / (0.5 * z.fov(base, power)).tan();
+                    assert!((ratio - power).abs() < 1e-5);
+                    assert!((ratio * z.scale(power) - 1.0).abs() < 1e-5);
+                }
+            }
+            z.advance(false, 0.065);
+            assert!((z.scale(4.0) - 0.5).abs() < 1e-5);
+            z.advance(true, 0.004);
+            assert!((0.45..0.5).contains(&z.scale(4.0)));
+            for _ in 0..hz / 4 { z.advance(false, dt); }
+            assert_eq!(z.fov(1.11, 8.0), 1.11);
+        }
+    }
+
+    #[test]
     fn step_phase_crosses_sprint_changes_and_wraps_without_a_pop() {
         let mut motion = Motion {
             weight: 1.0,
@@ -207,7 +263,7 @@ mod tests {
             let mut m = Motion::default();
             m.land(2.0);
             m.release(1.0);
-            let mut h = Hands::new(Stack::EMPTY);
+            let mut h = Hands::new(Stack::new(it::BOW, 1));
             let dt = 1.0 / hz as f32;
             for _ in 0..hz / 6 {
                 m.turn(vec2(-2.2, 0.5) * dt);
@@ -226,6 +282,29 @@ mod tests {
             assert!(pose.sway.distance(h.sway) < 1e-5);
             assert!((pose.follow - h.follow).abs() < 1e-5);
             assert!((pose.raise - h.raise).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn equipping_from_empty_starts_the_lift_on_the_first_frame() {
+        let pick = Stack::new(it::IRON_PICK, 1);
+        for hz in [30, 60, 120, 144, 240] {
+            let dt = 1.0 / hz as f32;
+            let mut h = Hands::new(Stack::EMPTY);
+            assert!(h.update(dt, pick, false));
+            assert_eq!(h.held, pick);
+            assert!((h.raise - dt / 0.125).abs() < 1e-5);
+            assert!(!h.update(0.125 - dt, pick, false));
+            assert!((h.raise - 1.0).abs() < 1e-5);
+
+            // Only an outgoing item needs to lower before the next lift.
+            let bow = Stack::new(it::BOW, 1);
+            assert!(!h.update(dt, bow, false));
+            assert_eq!(h.held, pick);
+            assert!(h.raise > 0.0 && h.raise < 1.0);
+            assert!(h.update(dt, bow, true));
+            assert_eq!(h.held, bow);
+            assert_eq!(h.raise, 1.0);
         }
     }
 

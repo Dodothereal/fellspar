@@ -40,14 +40,26 @@ impl Creature {
             return false;
         };
         let hunting = self.mood == Mood::Hunt;
-        let water_ok = hunting || self.kind == Kind::Stiltstrider || self.in_fluid;
         let r = reg();
+        let at = |y| col.col.get((c.x & 31) as usize, y, (c.z & 31) as usize);
         for depth in 0..=if hunting { 4 } else { 3 } {
-            let state = col.col.get((c.x & 31) as usize, c.y - depth, (c.z & 31) as usize);
+            let state = at(c.y - depth);
             if let Some(fluid) = fluid_in(state) {
-                return if fluid == id::EMBERFLOW { self.kind == Kind::Cinderhound } else { water_ok };
+                if fluid == id::EMBERFLOW {
+                    return self.kind == Kind::Cinderhound;
+                }
+                if !hunting && self.kind == Kind::Stiltstrider {
+                    // Enter the shallows, but don't stride off the shelf.
+                    return r.solid(at(c.y - depth - 1));
+                }
+                return hunting || self.in_fluid;
             }
             if r.solid(state) {
+                // A one-block step is a useful hop. Steering into a higher
+                // wall just makes a panicking animal jump in place.
+                if depth == 0 && !self.kind.traits().hostile {
+                    return !r.solid(at(c.y + 1));
+                }
                 return true;
             }
         }
@@ -55,9 +67,9 @@ impl Creature {
     }
 
     pub(super) fn steer(&mut self, w: &World, dir: DVec3, pace: f64, hop: f64) -> DVec3 {
-        // A fleeing tuftling recomputes its heading from the threat even
-        // in midair. Keep guiding it until the escape hop has landed.
-        let fleeing_hop = self.kind == Kind::Tuftling && matches!(self.mood, Mood::Panic { .. });
+        // A fleeing animal aims away from the threat even in midair.
+        // Keep guiding it until its escape hop has landed.
+        let fleeing_hop = matches!(self.kind, Kind::Tuftling | Kind::Bramblehart) && matches!(self.mood, Mood::Panic { .. });
         if dir == DVec3::ZERO || (!self.contact.floor && !fleeing_hop) {
             return dir;
         }
@@ -71,8 +83,12 @@ impl Creature {
                 if let Mood::Roam { heading } = self.mood {
                     self.mood = Mood::Roam { heading: heading + 1.6 + self.roll() };
                 } else if matches!(self.mood, Mood::Panic { .. }) {
-                    // Flee along the edge without cancelling the panic.
+                    // Prefer the turn away from the blocked axis. Always
+                    // trying the same side can steer back into an oblique
+                    // wall or over a cliff as the animal gathers speed.
                     let side = DVec3::new(-dir.z, 0.0, dir.x);
+                    let axis = if self.safe_ground(w, self.pos + dir.with_z(0.0) * ahead) { 2 } else { 0 };
+                    let side = if side[axis] * dir[axis] > 0.0 { -side } else { side };
                     for escape in [side, -side] {
                         if self.safe_ground(w, self.pos + escape * look) {
                             return escape;

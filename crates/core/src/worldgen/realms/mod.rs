@@ -6,6 +6,8 @@ mod aether;
 mod cinder;
 mod monuments;
 
+pub(super) use cinder::STRATA_BASE;
+
 use super::flora::{self, Canvas};
 use super::surface::{Biome, Surface};
 use super::{Dimension, Generator};
@@ -52,11 +54,12 @@ impl Profile {
         self.bridge.map_or(self.top, |b| b.deck(0))
     }
 
-    pub fn paint(self, g: &Generator, x: i32, z: i32, step: i32, mut put: impl FnMut(i32, u16)) {
+    #[inline]
+    pub fn paint(self, g: &Generator, x: i32, z: i32, step: i32, put: impl FnMut(i32, u16)) {
         if g.dimension == Dimension::Cinder {
-            cinder::paint(self, g.seed, x, z, step, &mut put);
+            cinder::paint(self, g.seed, x, z, step, put);
         } else {
-            aether::paint(self, g.seed, x, z, step, &mut put);
+            aether::paint(self, g.seed, x, z, step, put);
         }
     }
 }

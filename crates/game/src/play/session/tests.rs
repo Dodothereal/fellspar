@@ -8,6 +8,101 @@ fn settings() -> Settings {
 }
 
 #[test]
+fn arrows_leave_the_bow_aligned_and_clear_the_eye_before_appearing() {
+    let mut p = Player::new(DVec3::new(0.5, 120.0, 0.5), Mode::Shape);
+    p.pack.slots[p.held] = Stack::new(it::BOW, 1);
+    let mut s = Session::assemble(Sim::new(World::new(2026), p), None, "Bow".into(), 2026, &settings(), false);
+    for (yaw, pitch) in [(0.0, 0.0), (1.35, -0.5), (-2.85, 1.2)] {
+        s.sim.player.yaw = yaw;
+        s.sim.player.pitch = pitch;
+        s.sim.loose(1.0);
+        let c = s.sim.creatures.last().unwrap();
+        let direction = c.vel.normalize().as_vec3();
+        let rotation = Quat::from_rotation_y(-c.last_yaw) * Quat::from_rotation_x(c.pitch);
+        assert!((rotation * Vec3::NEG_Z).distance(direction) < 1e-5);
+        assert_eq!(c.last_yaw, c.yaw);
+        let start = (c.pos - s.sim.player.eye()).as_vec3();
+        for zoom in [1.0_f32, 3.5, 8.0] {
+            let mut stage = Stage { lens_scale2: zoom.recip().powi(2), ..Default::default() };
+            s.draw_creature(&mut stage, c, start, 0.0, false);
+            assert!(stage.list.is_empty());
+            for distance in [0.7, 1.0, 1.5, 2.4, 6.0, 16.0] {
+                stage.list.clear();
+                s.draw_creature(&mut stage, c, start + direction * (distance - 0.4), 1.0, false);
+                assert_eq!(stage.list.len(), 4);
+                // At the widest part of either feather, the shot covers only
+                // a small fraction of the field even at maximum magnification.
+                for part in &stage.list {
+                    for i in 0..8 {
+                        let v = vec3((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32) - 0.5;
+                        let corner = Vec3::from_array(part.rows.map(|r| r.dot(v.extend(1.0))));
+                        let local = rotation.inverse() * corner;
+                        assert!(local.z < -0.5);
+                        assert!(local.truncate().length() * zoom < -local.z * 0.08);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn arrows_settle_smoothly_after_a_close_hit_even_while_zoomed() {
+    let p = Player::new(DVec3::ZERO, Mode::Shape);
+    let s = Session::assemble(Sim::new(World::new(2026), p), None, "Bow".into(), 2026, &settings(), false);
+    let mut arrow = Creature::new(Kind::Arrow, DVec3::ZERO, 123);
+    arrow.friendly = true;
+    arrow.contact.floor = true;
+    for (zoom, distance) in [(1.0_f32, 1.6), (8.0, 5.0)] {
+        let rel = vec3(0.0, -0.08, -distance);
+        let mut stage = Stage { lens_scale2: zoom.recip().powi(2), ..Default::default() };
+        let mut size = |tick: i32, alpha| {
+            stage.list.clear();
+            arrow.age = tick as f32 * DT as f32;
+            s.draw_creature(&mut stage, &arrow, rel, alpha, false);
+            assert!(!stage.list.is_empty());
+            stage.at.x_axis.length()
+        };
+        let mut last = size(0, 1.0);
+        assert!(last < 0.7);
+        for tick in 1..=4 {
+            for frame in 0..=4 {
+                let now = size(tick, frame as f32 * 0.25);
+                assert!((-1e-5..0.1).contains(&(now - last)));
+                last = now;
+            }
+        }
+        assert!((1.0 - last).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn a_zoomed_bow_follows_the_string_through_release_then_lowers() {
+    let mut p = Player::new(DVec3::new(0.5, 120.0, 0.5), Mode::Shape);
+    p.pack.slots[p.held] = Stack::new(it::BOW, 1);
+    let sim = Sim::new(World::new(2026), p);
+    let mut s = Session::assemble(sim, None, "Bow".into(), 2026, &settings(), false);
+    s.zoom(true, 0.2, 3.5);
+    let draw = |s: &Session| {
+        let mut stage = Stage::default();
+        s.draw_hand(&mut stage, &Scene::default(), 1.0);
+        (stage.list.len(), stage.hand_aim)
+    };
+    assert_eq!(draw(&s), (0, 0.0));
+    assert!(s.bow(true, true, 0.9));
+    assert_eq!(draw(&s).1, 1.0);
+    s.bow(false, false, 0.01);
+    assert_eq!(s.sim.draw, 0.0);
+    s.motion.update(0.035, &s.sim.player, true, false);
+    let (boxes, aim) = draw(&s);
+    assert!(boxes > 0 && aim == 1.0);
+    s.motion.update(0.135, &s.sim.player, true, false);
+    assert!((0.01..0.99).contains(&draw(&s).1));
+    s.motion.update(0.08, &s.sim.player, true, false);
+    assert_eq!(draw(&s), (0, 0.0));
+}
+
+#[test]
 fn failed_crossing_preserves_the_world_and_an_interrupted_return_rechecks_the_floor() {
     let dir = std::env::temp_dir().join(format!("fellspar-transit-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -71,9 +166,8 @@ fn unreadable_destination_cannot_strand_the_player_in_a_different_dimension() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
-fn a_destroyed_island_cannot_leave_the_player_in_a_rescue_loop() {
-    let mut world = World::in_dimension(2026, Dimension::Aether);
+fn empty_column(dimension: Dimension) -> World {
+    let mut world = World::in_dimension(2026, dimension);
     let pos = ColPos::new(0, 0);
     let col = Column {
         pos, blocks: std::array::from_fn(|_| Arc::new(Blocks::Uniform(id::AIR))),
@@ -82,6 +176,108 @@ fn a_destroyed_island_cannot_leave_the_player_in_a_rescue_loop() {
     };
     let light = std::array::from_fn(|_| Arc::new(Light::Uniform(15)));
     world.columns.insert(pos, Loaded { col: Arc::new(col), light: Some(Arc::new(light)), rev: 0, edited: 0, unsaved: false, shown: 0 });
+    world
+}
+
+fn drawn_hand(s: &Session) -> Option<u16> {
+    let mut stage = Stage::default();
+    s.draw_hand(&mut stage, &Scene::default(), 1.0);
+    assert_eq!(stage.list.is_empty(), stage.grip.is_none());
+    stage.grip.map(|(id, _)| id)
+}
+
+#[test]
+fn quick_slot_changes_hide_the_fist_even_before_the_next_update() {
+    let set = settings();
+    let mut p = Player::new(DVec3::new(16.5, 136.0, 16.5), Mode::Wander);
+    p.pack.slots[1] = Stack::new(it::IRON_PICK, 1);
+    p.pack.slots[2] = Stack::new(it::STARSTEEL_PICK, 1);
+    let sim = Sim::new(empty_column(Dimension::Surface), p);
+    let mut s = Session::assemble(sim, None, "Slots".into(), 2026, &set, false);
+    let frame = |s: &mut Session| s.update(0.01, Intent::default(), &mut None, &set);
+    assert_eq!(drawn_hand(&s), Some(0));
+    s.sim.player.held = 1;
+    assert_eq!(drawn_hand(&s), None);
+    frame(&mut s);
+    assert_eq!(drawn_hand(&s), Some(it::IRON_PICK));
+
+    // Reverse while the pick is still rising, then switch mid-punch.
+    s.sim.player.held = 0;
+    s.strike(0.01, true);
+    frame(&mut s);
+    assert_eq!(drawn_hand(&s), Some(0));
+    assert!(s.hands.swing.is_some());
+    s.sim.player.held = 2;
+    assert_eq!(drawn_hand(&s), None);
+    frame(&mut s);
+    assert_eq!(drawn_hand(&s), Some(it::STARSTEEL_PICK));
+    assert_eq!(s.hands.swing, None);
+
+    s.sim.player.held = 1;
+    s.strike(0.01, true);
+    frame(&mut s);
+    assert_eq!(drawn_hand(&s), Some(it::IRON_PICK));
+    assert!(s.hands.swing.is_some_and(|t| t > 0.0));
+}
+
+#[test]
+fn last_bite_finishes_then_a_pickup_replaces_the_fist_on_the_same_tick() {
+    let set = settings();
+    let mut p = Player::new(DVec3::new(16.5, 136.0, 16.5), Mode::Wander);
+    p.hunger = 10.0;
+    p.pack.slots[0] = Stack::new(it::BARLEY_LOAF, 1);
+    let mut sim = Sim::new(empty_column(Dimension::Surface), p);
+    sim.rules.spawns = false;
+    let mut s = Session::assemble(sim, None, "Pickup".into(), 2026, &set, false);
+    let tick = |s: &mut Session| s.update(DT, Intent::default(), &mut None, &set);
+    s.sim.interact();
+    assert!(s.sim.player.holding().is_empty());
+    tick(&mut s);
+    assert!(s.hands.consume.is_some());
+    assert_eq!(drawn_hand(&s), Some(it::BARLEY_LOAF));
+    for _ in 0..(0.7 / DT) as usize { tick(&mut s); }
+    assert!(s.hands.consume.is_none());
+    assert_eq!(drawn_hand(&s), Some(0));
+
+    let pick = Stack::new(it::IRON_PICK, 1);
+    let mut drop = Creature::drop(pick, s.sim.player.pos + DVec3::Y * 0.8, DVec3::ZERO, 42);
+    drop.age = 1.0;
+    s.sim.creatures.push(drop);
+    tick(&mut s);
+    assert_eq!(s.sim.player.holding(), pick);
+    assert_eq!(drawn_hand(&s), Some(pick.id));
+}
+
+#[test]
+fn a_fast_pick_keeps_moving_between_short_digs_and_stops_in_air() {
+    let mut world = empty_column(Dimension::Surface);
+    for z in 12..=15 { world.set(16, 137, z, id::FELLSTONE); }
+    let mut p = Player::new(DVec3::new(16.5, 136.0, 16.5), Mode::Wander);
+    p.yaw = 0.0;
+    p.pitch = 0.0;
+    p.contact.floor = true;
+    p.pack.slots[0] = Stack::new(it::STARSTEEL_PICK, 1);
+    let mut s = Session::assemble(Sim::new(world, p), None, "Pick".into(), 2026, &settings(), false);
+    let (mut strokes, mut broken) = (0, 0);
+    let dt = 1.0 / 120.0;
+    for i in 0..165 {
+        s.strike(dt, i == 0);
+        for event in &s.sim.events {
+            assert!(!matches!(event, Event::Dug { .. }), "fixture must mine faster than the chip interval");
+            if matches!(event, Event::Broke { .. }) { broken += 1; }
+        }
+        s.hear(&mut None);
+        if s.hands.swing == Some(0.0) { strokes += 1; }
+        s.hands.update(dt, s.sim.player.holding(), false);
+    }
+    assert_eq!(broken, 4);
+    assert!((3..=4).contains(&strokes), "got {strokes} strokes");
+    assert_eq!(s.hands.swing, None);
+}
+
+#[test]
+fn a_destroyed_island_cannot_leave_the_player_in_a_rescue_loop() {
+    let world = empty_column(Dimension::Aether);
     let home = DVec3::new(16.5, 136.0, 16.5);
     let sim = Sim::new(world, Player::new(home, Mode::Wander));
     let mut s = Session::assemble(sim, None, "Void".into(), 2026, &settings(), false);
@@ -188,4 +384,21 @@ fn first_open_of_a_legacy_save_preserves_the_original_through_travel() {
     }
     assert!(!dir.join("backup-v0.1.0-1").exists());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn birds_above_the_lens_remain_visible_to_the_lake() {
+    let eye = DVec3::new(0.5, 1.5, 0.5);
+    let p = Player::new(eye - DVec3::Y * 1.62, Mode::Shape);
+    let mut sim = Sim::new(World::new(2026), p);
+    sim.creatures.push(Creature::new(Kind::Sailwing, eye + DVec3::new(0.0, 8.5, -24.0), 57));
+    let mut set = settings();
+    let s = Session::assemble(sim, None, "Bird".into(), 2026, &set, false);
+    let scene = Scene { eye, pitch: -30.0_f32.to_radians(), ..Default::default() };
+    let mut stage = Stage::default();
+    s.populate(&mut stage, &scene, 16.0 / 9.0, false, &set);
+    assert!(stage.world_end > 0);
+    set.reflections = 1;
+    s.populate(&mut stage, &scene, 16.0 / 9.0, false, &set);
+    assert_eq!(stage.world_end, 0);
 }

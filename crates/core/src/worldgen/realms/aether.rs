@@ -165,6 +165,7 @@ pub(super) fn tree(seed: u32, x: i32, z: i32, p: Profile, hash: u32) -> Option<T
     })
 }
 
+#[inline]
 pub(super) fn paint(p: Profile, seed: u32, x: i32, z: i32, step: i32, mut put: impl FnMut(i32, u16)) {
     if p.top > p.bottom {
         let h = mix(x, 101, z, seed);

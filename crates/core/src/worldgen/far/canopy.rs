@@ -20,14 +20,79 @@ fn species(t: Tree) -> Option<(u16, u16)> {
     })
 }
 
-/// A grove seen beyond the range of individual stems. Its colour should
-/// depend on biome and grove density, not replace every patch of open land.
-pub(super) fn cover(b: Biome, grove: f32, x: i32, z: i32, seed: u32) -> Option<u16> {
-    (0..3).find_map(|i| {
-        let t = flora::choose(b, grove, mix(x, 57 + i, z, seed))?;
-        let (_, leaf) = species(t)?;
-        (t != Tree::Shroom).then_some(leaf)
-    })
+fn radius(t: Tree) -> f32 {
+    match t {
+        Tree::Lantern | Tree::DuskElder => 5.5,
+        Tree::Dusk => 4.1,
+        Tree::Fen => 4.6,
+        Tree::Rime | Tree::Cinder => 3.3,
+        Tree::Shroom => 2.6,
+        Tree::Boulder | Tree::Spire => 0.0,
+    }
+}
+
+/// A bounded sample of the same jittered five-block origin lattice as
+/// flora::origins. Use the four cells nearest the centre of the footprint.
+/// A 4096-block tile mustn't enumerate all 670,000 candidate trees.
+pub(super) fn cover(b: Biome, grove: f32, x: i32, z: i32, seed: u32, island: bool) -> Option<(u16, bool)> {
+    const CELL: i32 = 5;
+    let cells = |v: i32| {
+        let first = (v - CELL / 2 - 1).div_euclid(CELL);
+        first..=first + 1
+    };
+    for gz in cells(z) {
+        for gx in cells(x) {
+            let h = mix(gx, 31, gz, seed);
+            let u = gx * CELL + (h >> 4) as i32 % CELL;
+            let v = gz * CELL + (h >> 12) as i32 % CELL;
+            let key = mix(u, 57, v, seed);
+            let Some(mut t) = flora::choose(b, grove, key) else { continue };
+            let above = island && key & 1 == 0;
+            if above {
+                t = if key & 2 == 0 { Tree::Lantern } else { Tree::Dusk };
+            }
+            let radius = radius(t);
+            let (dx, dz) = ((u - x) as f32 + 0.5, (v - z) as f32 + 0.5);
+            if dx * dx + dz * dz <= radius * radius {
+                return Some((species(t)?.1, above));
+            }
+        }
+    }
+    None
+}
+
+/// The first draws in flora::grow set height, lean and crown width.
+/// Reuse those decisions without rasterising every leaf of every branch.
+fn draw(h: &mut u32) -> u32 {
+    *h ^= *h << 13;
+    *h ^= *h >> 17;
+    *h ^= *h << 5;
+    *h
+}
+
+/// Match the two draws at the start of flora::grow's Rime branch.
+pub(super) fn rime(x: u8, z: u8, base: i32, hash: u32) -> super::RimeTree {
+    let mut h = hash | 1;
+    let height = 11 + ((draw(&mut h) >> 8) % 9) as u8;
+    let stem = 2 + ((draw(&mut h) >> 8) & 1) as u8;
+    super::RimeTree { x, z, base: base as i16, height, stem }
+}
+
+/// Check the final layers, including ruins and refined island undersides.
+/// Keep the ground beneath each trunk intact when meshing it separately.
+pub(super) fn check_support(f: &mut super::FarColumn) {
+    if f.rime.is_empty() { return; }
+    let dy = 1 << f.layer_level;
+    let reg = reg();
+    f.rime.retain(|t| {
+        let y = (t.base as i32 >> f.layer_level) - f.sy0 * 32;
+        let end = y + (t.height as i32 + dy - 1) / dy;
+        if y < 0 || end > f.sections as i32 * 32 { return false; }
+        let cell = |v: u8| (v as usize >> f.level) + 1;
+        let k = cell(t.x) + FW * cell(t.z);
+        let at = |i: i32| f.blocks[i as usize * FW2 + k] as u16;
+        reg.solid(at(y)) && !is_tree(at(y)) && (y + 1..=end).all(|i| at(i) == id::AIR)
+    });
 }
 
 impl FarCanvas<'_> {
@@ -42,15 +107,16 @@ impl FarCanvas<'_> {
             }
             return;
         };
-        // Match the first height draw from flora::grow for the straight
-        // trees. The root-bearing fen tree has more draws before its height.
         let mut h = hash | 1;
-        h ^= h << 13;
-        h ^= h >> 17;
-        h ^= h << 5;
-        let pick = |n| (h >> 8) as i32 % n;
+        if t == Tree::Fen {
+            for _ in 0..8 {
+                draw(&mut h);
+            }
+        }
+        let first = draw(&mut h);
+        let pick = |n| (first >> 8) as i32 % n;
         let height = match t {
-            Tree::Lantern => 8 + pick(4),
+            Tree::Lantern => 9 + pick(4),
             Tree::Dusk => 11 + pick(6),
             Tree::DuskElder => 20 + pick(8),
             Tree::Cinder => 8 + pick(4),
@@ -62,7 +128,18 @@ impl FarCanvas<'_> {
         let cx = (x >> self.level) - self.ox;
         let cz = (z >> self.level) - self.oz;
         let cy = base - self.oy;
-        let height = ((height + step / 2) / step).max(if self.level < 3 { 2 } else { 1 });
+        let mut fx = (x & (step - 1)) as f32 + 0.5 - step as f32 * 0.5;
+        let mut fz = (z & (step - 1)) as f32 + 0.5 - step as f32 * 0.5;
+        if t == Tree::Lantern {
+            let lean = 3.0 * ((height - 4) as f32 / (height - 3) as f32).powi(2);
+            let mut bend = || ((crate::noise::unit(draw(&mut h)) - 0.5) * lean).round();
+            fx += bend();
+            fz += bend();
+        } else if t == Tree::DuskElder {
+            fx += 0.5;
+            fz += 0.5;
+        }
+        let height = ((height + (step - 1) / 2) / step).max(if self.level < 3 { 2 } else { 1 });
         if cy < 1 || cy + height >= self.ny {
             return;
         }
@@ -86,30 +163,33 @@ impl FarCanvas<'_> {
                 self.blocks[i] = b as u8;
             }
         };
-        if centre {
-            for y in 0..stem {
-                put(cx, y, cz, wood);
-            }
-        }
         if self.level == 3 {
-            if centre {
-                for y in stem..height {
+            // Only the crown resolves here. Filling the base with the stem
+            // makes an eight-block-wide log in dense stands. Suppress small
+            // crowns near corners that would cover an entire empty clearing.
+            let radius = radius(t) + 0.5;
+            if centre && fx * fx + fz * fz <= radius * radius {
+                for y in 0..height {
                     put(cx, y, cz, leaf);
                 }
             }
             return;
         }
-        let fx = (x & (step - 1)) as f32 + 0.5 - step as f32 * 0.5;
-        let fz = (z & (step - 1)) as f32 + 0.5 - step as f32 * 0.5;
+        if centre {
+            for y in 0..stem {
+                put(cx, y, cz, wood);
+            }
+        }
+        let size = crate::noise::unit(draw(&mut h));
         for y in stem..height {
             let a = (y - stem) as f32 / (height - stem - 1).max(1) as f32;
             let width = match t {
                 Tree::Lantern => 5.7 - 2.4 * a,
-                Tree::Shroom => 2.6,
-                Tree::DuskElder => 5.8 - 3.5 * a * a,
-                Tree::Dusk => 3.9 - 2.3 * a * a,
-                Tree::Cinder => 3.6 - 1.9 * a * a,
-                Tree::Rime => (3.9 - 3.5 * a) * if y & 1 == 0 { 0.77 } else { 1.0 },
+                Tree::Shroom => 2.2 + ((h >> 8) & 1) as f32,
+                Tree::DuskElder => 5.5 - 2.2 * a * a,
+                Tree::Dusk => 4.1 - 2.2 * a * a,
+                Tree::Cinder => 2.9 + 0.9 * size - 1.5 * a * a,
+                Tree::Rime => (3.6 - 3.2 * a) * if y & 1 == 0 { 0.72 } else { 1.0 },
                 Tree::Fen => 4.7 - 0.9 * a,
                 _ => unreachable!(),
             };

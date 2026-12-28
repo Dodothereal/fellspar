@@ -12,7 +12,9 @@ use rayon::prelude::*;
 mod combat;
 mod crowd;
 mod flow;
+mod habitat;
 mod steering;
+mod wildlife;
 pub use crowd::Crowd;
 pub use flow::FlowField;
 
@@ -48,6 +50,15 @@ pub enum Kind {
     Barb,
     /// Loose block on its way down.
     Falling,
+    // Keep new kinds at the end so existing saves keep their discriminants.
+    /// Watchful woodland deer, 1.15 at the shoulder and 1.9 at the head.
+    Bramblehart,
+    /// Small, solitary hunter of the snowfields.
+    Frostfox,
+    /// Broad-winged bird that circles above the canopy.
+    Sailwing,
+    /// Flat swimmer that glides in long arcs over the seabed.
+    Ribbonray,
 }
 
 pub struct Traits {
@@ -65,7 +76,7 @@ pub struct Traits {
 }
 
 impl Kind {
-    pub const LIVING: [Kind; 10] = [
+    pub const LIVING: [Kind; 14] = [
         Kind::Mossback,
         Kind::Tuftling,
         Kind::Stiltstrider,
@@ -76,6 +87,10 @@ impl Kind {
         Kind::Thornling,
         Kind::Cinderhound,
         Kind::Colossus,
+        Kind::Bramblehart,
+        Kind::Frostfox,
+        Kind::Sailwing,
+        Kind::Ribbonray,
     ];
 
     pub fn traits(self) -> &'static Traits {
@@ -87,7 +102,7 @@ impl Kind {
             t.voice = 9.0;
             t
         }
-        static T: [Traits; 14] = [
+        static T: [Traits; 18] = [
             t("Mossback", 0.72, 1.35, 16.0, 1.5, 0.0),
             t("Tuftling", 0.27, 0.55, 4.0, 2.6, 0.0),
             t("Stiltstrider", 0.38, 2.5, 14.0, 2.3, 0.0),
@@ -102,16 +117,20 @@ impl Kind {
             t("Arrow", 0.08, 0.16, 1.0, 0.0, 4.5),
             t("Barb", 0.08, 0.16, 1.0, 0.0, 2.5),
             t("Falling block", 0.48, 0.96, 1.0, 0.0, 2.0),
+            t("Bramblehart", 0.50, 2.45, 14.0, 3.8, 0.0),
+            Traits { voice: 24.0, ..t("Frostfox", 0.35, 0.82, 7.0, 3.3, 0.0) },
+            Traits { flies: true, voice: 19.0, ..t("Sailwing", 0.32, 0.58, 5.0, 5.2, 0.0) },
+            Traits { swims: true, voice: 32.0, ..t("Ribbonray", 0.55, 0.38, 6.0, 2.1, 0.0) },
         ];
         &T[self as usize]
     }
 
     pub fn is_living(self) -> bool {
-        (self as u8) < Kind::Drop as u8
+        !matches!(self, Kind::Drop | Kind::Arrow | Kind::Barb | Kind::Falling)
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Mood {
     Idle,
     Roam { heading: f32 },
@@ -140,6 +159,11 @@ pub struct Creature {
     pub mood: Mood,
     /// Seconds until the mood is reconsidered.
     pub mull: f32,
+    /// Time left watching a visible visitor before returning to forage.
+    pub alert: f32,
+    /// Blend from a relaxed stance to watching a visitor. Unlike the
+    /// perception timer this never jumps when sight is refreshed.
+    pub attention: f32,
     /// Seconds until it can strike again.
     pub cooldown: f32,
     pub age: f32,
@@ -149,6 +173,8 @@ pub struct Creature {
     pub in_fluid: bool,
     /// Drops: what is lying here. Falling blocks: the block, in `id`.
     pub item: Stack,
+    /// Placed with /call. The natural population budget leaves these alone.
+    pub summoned: bool,
     /// A stack from a fallen player, tracked until picked up or destroyed.
     pub lost: bool,
     pub seed: u32,
@@ -198,14 +224,17 @@ impl Creature {
             pitch: 0.0,
             health: kind.traits().health,
             hurt: 0.0,
-            mood: Mood::Idle,
+            mood: if kind.traits().flies || kind.traits().swims { Mood::Roam { heading: yaw } } else { Mood::Idle },
             mull: unit(seed.rotate_left(7)) * 3.0,
+            alert: 0.0,
+            attention: 0.0,
             cooldown: 0.0,
             age: 0.0,
             stride: 0.0,
             contact: Contact::default(),
             in_fluid: false,
             item: Stack::EMPTY,
+            summoned: false,
             lost: false,
             seed: seed | 1,
             dead: false,
@@ -238,6 +267,7 @@ impl Creature {
         } else if !self.kind.traits().hostile {
             self.mood = Mood::Panic { from };
             self.mull = 4.0;
+            self.alert = 0.0;
         } else {
             self.mood = Mood::Hunt;
             self.mull = 12.0;
@@ -270,6 +300,13 @@ impl Creature {
             }
             Kind::Glimmerfin => give(self, it::RAW_FIN, 1, 1),
             Kind::Lanternmoth => give(self, it::LUMEN_DUST, 1, 2),
+            Kind::Bramblehart => {
+                give(self, it::RAW_HAUNCH, 1, 3);
+                give(self, it::HIDE, 1, 2);
+            }
+            Kind::Frostfox => give(self, it::HIDE, 1, 2),
+            Kind::Sailwing => give(self, it::DOWN, 2, 4),
+            Kind::Ribbonray => give(self, it::RAW_FIN, 1, 3),
             Kind::Gloam => give(self, it::GLOAM_WISP, 0, 2),
             Kind::Shardback => {
                 give(self, it::CARAPACE, 0, 2);
@@ -422,10 +459,14 @@ impl Creature {
                 self.mull = self.mull.max(2.0);
             }
         }
-        if self.mull <= 0.0 {
-            let r = self.roll();
-            let restless = if matches!(self.kind, Kind::Glimmerfin | Kind::Lanternmoth) { 0.95 } else { 0.55 };
-            self.mood = if r < restless { Mood::Roam { heading: self.roll() * std::f32::consts::TAU } } else { Mood::Idle };
+        if !t.hostile {
+            self.attention = self.attention_at(s.dt as f32);
+            self.wildlife(s, me, crowd, phase, dist2);
+            if self.alert > 0.0 {
+                self.face(flat, s.dt);
+            }
+        } else if self.mull <= 0.0 {
+            self.mood = if self.roll() < 0.55 { Mood::Roam { heading: self.roll() * std::f32::consts::TAU } } else { Mood::Idle };
             self.mull = 2.0 + self.roll() * 5.0;
         }
         if self.roll() < s.dt as f32 / t.voice {
@@ -467,12 +508,11 @@ impl Creature {
         }
 
         // Direction.
-        let heading = |h: f32| DVec3::new((h as f64).sin(), 0.0, -(h as f64).cos());
         let mut pace = t.speed;
         let mut dir = match self.mood {
             Mood::Idle => DVec3::ZERO,
             Mood::Roam { heading: h } => {
-                pace *= 0.6;
+                pace *= if t.hostile { 0.6 } else { self.roam(s, h) };
                 heading(h)
             }
             Mood::Panic { from } => {
@@ -482,36 +522,19 @@ impl Creature {
             Mood::Hunt => self.hunt(s, flat, dist2, deeds),
         };
 
-        if t.flies || t.swims {
-            let bob = (self.age * 1.3 + self.seed as f32 % 7.0).sin() as f64;
-            let mut goal = dir * pace + DVec3::Y * bob * 0.5;
-            if t.swims {
-                if wet.is_none() {
-                    goal = DVec3::new(self.vel.x, self.vel.y - 18.0 * s.dt, self.vel.z);
-                } else {
-                    let up = self.pos + DVec3::Y * 0.8;
-                    let ahead = self.pos + dir * 0.9;
-                    let water = |p: DVec3| crate::mesh::fluid_in(w.get(p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32)) == Some(id::WATER);
-                    if !water(up) {
-                        goal.y = goal.y.min(-0.5);
-                    }
-                    if !water(ahead) {
-                        self.mood = Mood::Roam { heading: self.yaw + 2.2 };
-                        goal = -dir * pace * 0.4;
-                    }
-                }
-            } else {
-                // Moths hover above whatever is below them.
-                let c = self.pos.floor().as_ivec3();
-                let low = (1..=3).any(|d| reg().solid(w.get(c.x, c.y - d, c.z)));
-                goal.y += if low { 0.9 } else { -0.7 };
-                if self.contact.wall {
-                    self.mood = Mood::Roam { heading: self.yaw + 1.9 };
-                }
-            }
-            self.vel += (goal - self.vel) * (3.0 * s.dt).min(1.0) + shove * s.dt * 6.0;
+        if t.swims {
+            self.swim(s, dir, pace, wet, shove);
+        } else if t.flies {
+            self.flight(s, dir, pace, shove);
         } else {
-            let hop = if self.contact.wall { 8.4 } else if self.kind == Kind::Tuftling { 5.2 } else { 0.0 };
+            let swim = wet.filter(|&(f, depth)| {
+                !t.hostile && f == id::WATER && (self.kind != Kind::Stiltstrider || depth > 1.0)
+            });
+            if let Some((_, depth)) = swim {
+                dir = self.seek_bank(w, dir, phase, depth);
+                pace = t.speed;
+            }
+            let hop = if self.contact.wall { 8.4 } else if swim.is_some() { 0.0 } else { self.hop() };
             dir = self.steer(w, dir, pace, hop);
             let grip = if self.contact.floor { 11.0 } else { 2.4 };
             let want = dir * pace * if wet.is_some() { 0.55 } else { 1.0 };
@@ -520,6 +543,9 @@ impl Creature {
             if let Some((_, depth)) = wet {
                 self.vel.y += (if depth > t.body.height * 0.55 { 11.0 } else { -8.0 }) * s.dt;
                 self.vel.y *= 1.0 - 2.0 * s.dt;
+                if swim.is_some() && self.contact.wall && depth < t.body.height && dir != DVec3::ZERO {
+                    self.vel.y = self.vel.y.max(7.5);
+                }
             } else {
                 self.vel.y -= LAND_GRAVITY * s.dt;
             }
@@ -550,6 +576,16 @@ impl Creature {
         }
 
         let face = if self.mood == Mood::Hunt && dist2 < 8.0 * 8.0 { flat } else { self.vel.with_y(0.0) };
+        if self.alert <= 0.0 {
+            self.face(face, s.dt);
+        }
+        let grounded = self.contact.floor && self.vel.y <= 0.0;
+        let (p, c) = t.body.slide(w, self.pos, self.vel * s.dt, grounded, buf);
+        self.stride += (p - self.pos).with_y(0.0).length() as f32;
+        self.settle(p, c, s.dt);
+    }
+
+    fn face(&mut self, face: DVec3, dt: f64) {
         if face.length_squared() > 0.04 {
             let goal = angle(face.x as f32, -face.z as f32);
             // The shorter way round, without a division.
@@ -560,13 +596,21 @@ impl Creature {
             while d < -std::f32::consts::PI {
                 d += std::f32::consts::TAU;
             }
-            self.yaw += d * (8.0 * s.dt as f32).min(1.0);
+            self.yaw += d * (8.0 * dt as f32).min(1.0);
+            // A soaring bird may circle for hours. Remove whole revolutions
+            // from both ends of the render interpolation together.
+            if self.yaw.abs() > std::f32::consts::TAU {
+                let turn = std::f32::consts::TAU.copysign(self.yaw);
+                self.yaw -= turn;
+                self.last_yaw -= turn;
+            }
         }
-        let grounded = self.contact.floor && self.vel.y <= 0.0;
-        let (p, c) = t.body.slide(w, self.pos, self.vel * s.dt, grounded, buf);
-        self.stride += (p - self.pos).with_y(0.0).length() as f32;
-        self.settle(p, c, s.dt);
     }
+}
+
+fn heading(yaw: f32) -> DVec3 {
+    let (sin, cos) = (yaw as f64).sin_cos();
+    DVec3::new(sin, 0.0, -cos)
 }
 
 /// Angle of a direction, accurate to a thousandth of a radian.
@@ -616,7 +660,7 @@ pub fn step_all(all: &mut Vec<Creature>, s: &Scene) -> Vec<Deed> {
 pub fn who_lives_here(b: Biome, y: i32, sky: u16, light: u16, night: bool, water: bool, roll: u32) -> Option<Kind> {
     let r = roll & 0xFF;
     if water {
-        return (sky > 3 && y < 0).then_some(Kind::Glimmerfin);
+        return (sky > 3 || (b.is_water() && y < 0)).then_some(if r < 82 { Kind::Ribbonray } else { Kind::Glimmerfin });
     }
     if sky < 4 {
         if light > 6 {
@@ -637,16 +681,31 @@ pub fn who_lives_here(b: Biome, y: i32, sky: u16, light: u16, night: bool, water
             _ => Kind::Gloam,
         });
     }
-    if night {
-        return None;
-    }
     Some(match b {
-        Biome::Sunmead | Biome::Emberfall => if r < 120 { Kind::Mossback } else { Kind::Tuftling },
-        Biome::Highlands => if r < 70 { Kind::Mossback } else { Kind::Tuftling },
-        Biome::Duskwood => if r < 90 { Kind::Lanternmoth } else { Kind::Mossback },
-        Biome::Mirefen | Biome::Beach | Biome::River => Kind::Stiltstrider,
-        Biome::Frostfell => Kind::Tuftling,
-        _ => return None,
+        Biome::Sunmead | Biome::Emberfall | Biome::Highlands => match r {
+            0..=83 => Kind::Bramblehart,
+            84..=158 => Kind::Mossback,
+            159..=219 => Kind::Tuftling,
+            _ => Kind::Sailwing,
+        },
+        Biome::Duskwood => match r {
+            0..=76 => Kind::Lanternmoth,
+            77..=169 => Kind::Bramblehart,
+            170..=217 => Kind::Mossback,
+            _ => Kind::Frostfox,
+        },
+        Biome::Mirefen => if r < 165 { Kind::Stiltstrider } else { Kind::Lanternmoth },
+        Biome::Beach | Biome::River | Biome::Abyss | Biome::Shelf | Biome::Shoals => {
+            if r < 160 { Kind::Stiltstrider } else { Kind::Sailwing }
+        }
+        Biome::Frostfell | Biome::Whitecrown | Biome::Crags => match r {
+            0..=123 => Kind::Frostfox,
+            124..=199 => Kind::Tuftling,
+            _ => Kind::Sailwing,
+        },
+        Biome::OchreDunes | Biome::Saltpans | Biome::Stairlands => {
+            if r < 134 { Kind::Tuftling } else { Kind::Sailwing }
+        }
     })
 }
 
@@ -657,6 +716,9 @@ pub fn birth_seed(p: DVec3, tick: u64) -> u32 {
 
 #[cfg(test)]
 mod regression;
+
+#[cfg(test)]
+mod wildlife_tests;
 
 #[cfg(test)]
 mod tests {

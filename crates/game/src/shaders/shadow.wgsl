@@ -13,8 +13,12 @@ struct VOut {
 
 @vertex
 fn vs_shadow(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-    let c = unpack(vid);
-    var p = C.matrix * vec4<f32>(c.rel, 1.0);
+    // Crossed foliage goes through vs_shadow_cut with its UVs and wind.
+    let v = pull_vertex(vid);
+    // Scale is a power of two. Keep this exact multiply and camera offset
+    // together so Metal cannot fold the offset into the projection.
+    let rel = align_fluid(v, fma(block_corner(v), vec3<f32>(v.scale), v.origin));
+    var p = C.matrix * vec4<f32>(rel, 1.0);
     // Casters behind the near plane still cast.
     p.z = max(p.z, 0.0);
     return p;

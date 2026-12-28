@@ -13,7 +13,7 @@ use crate::recipe::LOGS;
 mod canopy;
 mod relief;
 
-/// Coarsest supported level: 128-block voxels, 4096-block columns.
+/// Coarsest supported level: 128-block footprints, 4096-block columns.
 pub const MAX_LEVEL: u32 = 7;
 /// Column width including one voxel of padding on each side.
 pub const FW: usize = CS + 2;
@@ -88,10 +88,35 @@ impl Skyline {
     }
 }
 
+/// Preserve the height of shallow riverbeds, tree crowns and suspended
+/// shelves when their footprint is wider than they are tall. Above L3 use
+/// half-height layers packed into the existing eighth-voxel coordinates.
+/// The horizontal sample grid and renderer section sizes stay the same.
+/// This is the default grid. For the actual storage grid, read
+/// [`FarColumn::layer_level`] after island refinement.
+pub const fn vertical_level(level: u32) -> u32 {
+    if level >= 4 { level - 1 } else { level }
+}
+
+/// The footprint of a Rime tree is narrower than a single L3 cell.
+/// X and Z are local world blocks, the base is an absolute altitude.
+#[derive(Clone, Copy, Debug)]
+pub struct RimeTree {
+    pub x: u8,
+    pub z: u8,
+    pub base: i16,
+    pub height: u8,
+    pub stem: u8,
+}
+
 /// A padded stack of coarse voxels ready for meshing.
 pub struct FarColumn {
+    /// Fine silhouettes drawn separately from the solid ground below.
+    pub rime: Vec<RimeTree>,
     pub level: u32,
-    /// Section indices covered, in units of 32 coarse voxels.
+    /// Each layer is `1 << layer_level` world blocks tall.
+    pub layer_level: u32,
+    /// Storage sections covered, in units of 32 layers.
     pub sy0: i32,
     pub sections: usize,
     /// Solid ground everywhere up to this height, in blocks.
@@ -160,11 +185,12 @@ impl Canvas for FarCanvas<'_> {
 #[inline(always)]
 fn coarse_height(h: f32, step: f32) -> i32 {
     let v = (h / step + 0.5).floor() as i32;
-    if h < -0.3 { v.min(-1) } else { v.max(0) }
+    if h < 0.0 { v.min(-1) } else { v.max(0) }
 }
 
+/// Horizontal padding in a single FW by FW layer.
 #[inline]
-fn edge(i: usize) -> bool {
+pub(crate) fn edge(i: usize) -> bool {
     i.is_multiple_of(FW) || i % FW == FW - 1 || i / FW == 0 || i / FW == FW - 1
 }
 
@@ -174,7 +200,8 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
         return realm_far(g, level, cx, cz, changes);
     }
     let step = 1i32 << level;
-    let fstep = step as f32;
+    let dy = 1 << vertical_level(level);
+    let layer_height = dy as f32;
     // Extra samples so trees rooted outside still reach in.
     let pad = match level {
         1 => 4usize,
@@ -186,110 +213,152 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
     let wx = |i: i32| (cx as i64 * 32 + i as i64) as f64 * step as f64 + half;
     let wz = |i: i32| (cz as i64 * 32 + i as i64) as f64 * step as f64 + half;
     let s = surface(g.seed, wx(-(pad as i32)), wz(-(pad as i32)), step as f64, n);
+    let heights = relief::cliffs(g.seed, &s, pad);
     // Keep edit heights separate so they cannot bend adjacent natural terrain.
     let mut built: Vec<(i32, u8)> = Vec::new();
     if let Some(o) = changes {
         let o = o.read().unwrap();
         if !o.is_empty() {
-            let mut last: (ColPos, Option<&std::sync::Arc<Skyline>>) = (ColPos::new(i32::MIN, 0), None);
-            for i in 0..n * n {
-                let (x, z) = ((s.x0 + (i % n) as f64 * s.step).floor() as i32, (s.z0 + (i / n) as f64 * s.step).floor() as i32);
-                let p = ColPos::of_block(x, z);
-                if last.0 != p {
-                    last = (p, o.get(&p));
-                }
-                let Some(k) = last.1 else { continue };
-                let j = ((z & 31) << 5 | (x & 31)) as usize;
-                if k.top[j] != UNCHANGED {
-                    if built.is_empty() {
-                        built = vec![(0, 0); n * n];
+            for iz in 0..n {
+                let z = (s.z0 + iz as f64 * s.step).floor() as i32;
+                let mut last = (i32::MIN, None);
+                for ix in 0..n {
+                    let x = (s.x0 + ix as f64 * s.step).floor() as i32;
+                    let p = ColPos::of_block(x, z);
+                    if last.0 != p.x {
+                        last = (p.x, o.get(&p));
                     }
-                    built[i] = (coarse_height(k.top[j] as f32, fstep), k.block[j]);
+                    let Some(k) = last.1 else { continue };
+                    let j = ((z & 31) << 5 | (x & 31)) as usize;
+                    if k.top[j] != UNCHANGED {
+                        if built.is_empty() {
+                            built = vec![(0, 0); n * n];
+                        }
+                        built[s.at(ix, iz)] = (coarse_height(k.top[j] as f32, layer_height), k.block[j]);
+                    }
                 }
             }
         }
     }
-    let at = |x: i32, z: i32| s.at((x + pad as i32) as usize, (z + pad as i32) as usize);
+    let at = |x: usize, z: usize| s.at(x + pad - 1, z + pad - 1);
 
     let edit = |i: usize| built.get(i).copied().filter(|b| b.1 != 0);
+    let freezes = |ground: i32, i: usize| ground < SEA && s.heat[i] < -0.215;
 
     // Keep actual ground, island and player-built heights independent. In
     // particular, building on an island must not fill the air beneath it.
     let mut ih = [0i32; FW2];
-    let (mut lo, mut hi) = (i32::MAX, SEA);
-    let mut wall = i32::MAX;
+    relief::project_interior(&s, &heights, pad, layer_height, &mut ih);
+    let mut frozen_rim = [0u64; FW];
+    let mut sky_top = SEA;
     let mut sky = Vec::new();
     if s.has_isles {
         sky.resize(FW2, (0, 0));
     }
-    for z in 0..FW {
-        for x in 0..FW {
-            let i = at(x as i32 - 1, z as i32 - 1);
-            let c = z * FW + x;
-            let mut t = relief::ground(&s, i);
-            if edge(c) {
-                // Leave the rim exposed without allocating sections all the
-                // way to sea level on high plateaus. Account for the local
-                // drop as well as the change of grid at steep cliffs.
-                let rim = at(x.clamp(1, CS) as i32 - 1, z.clamp(1, CS) as i32 - 1);
-                let inside = relief::ground(&s, rim);
-                t = t.min(inside) - SKIRT - (t - inside).abs().min(8);
-            } else {
-                if let Some((bottom, top)) = relief::island(&s, i, t) {
+    // Use the unedited interior when lowering the rim. Each corner
+    // belongs to the top or bottom row, so the sides omit them.
+    let rim = || {
+        let rows = (0..FW).flat_map(|x| [(x, 0), (x, FW - 1)]);
+        let sides = (1..=CS).flat_map(|z| [(0, z), (FW - 1, z)]);
+        rows.chain(sides)
+    };
+    for (x, z) in rim() {
+        let c = z * FW + x;
+        let i = at(x, z);
+        let t = relief::ground(&s, &heights, i, layer_height);
+        // L1 smooths light across this border. A missing island in
+        // the halo makes the lake below it shine at every tile seam.
+        // The mesher removes this padding after computing skylight.
+        if level == 1 && let Some((bottom, top)) = relief::island(&s, i, t, layer_height) {
+            sky[c] = (bottom, top);
+            sky_top = sky_top.max(top);
+        }
+        // Only an actual lake can freeze. The skirt below a cold,
+        // dry bank also fills with water once the rim is lowered.
+        if freezes(t, i) {
+            frozen_rim[z] |= 1 << x;
+        }
+        // Leave the rim exposed without allocating sections all the
+        // way to sea level on high plateaus. Account for the local
+        // drop as well as the change of grid at steep cliffs.
+        let inside = ih[z.clamp(1, CS) * FW + x.clamp(1, CS)];
+        ih[c] = t.min(inside) - SKIRT - (t - inside).abs().min(8);
+    }
+
+    let mut wall = i32::MAX;
+    for z in 1..=CS {
+        if s.has_isles || !built.is_empty() {
+            for x in 1..=CS {
+                let i = at(x, z);
+                let c = z * FW + x;
+                let t = ih[c];
+                if let Some((bottom, top)) = relief::island(&s, i, t, layer_height) {
                     sky[c] = (bottom, top);
-                    hi = hi.max(top);
+                    sky_top = sky_top.max(top);
                 }
                 if let Some((top, _)) = edit(i) {
                     // A built-on rim must survive even if it would otherwise
                     // be too thin to resolve at this level.
-                    if s.has_isles && sky[c].1 == 0 && s.isle_top[i] > s.isle_bottom[i] && (top * step) as f32 > s.isle_bottom[i] {
-                        let roof = (s.isle_top[i] / fstep).round() as i32;
+                    if s.has_isles && sky[c].1 == 0 && s.isle_top[i] > s.isle_bottom[i] && (top * dy) as f32 > s.isle_bottom[i] {
+                        let roof = (s.isle_top[i] / layer_height).round() as i32;
                         sky[c] = ((roof - 1).max(t + 1), roof);
                     }
-                    hi = hi.max(top);
-                    t = t.min(top);
+                    sky_top = sky_top.max(top);
+                    ih[c] = t.min(top);
                 }
-                wall = wall.min(t);
             }
-            ih[c] = t;
-            lo = lo.min(t);
-            hi = hi.max(t);
         }
+        let row = &ih[z * FW + 1..=z * FW + CS];
+        wall = wall.min(*row.iter().min().unwrap());
     }
+    let lo = *ih.iter().min().unwrap();
+    let ground_top = SEA.max(*ih.iter().max().unwrap());
     let trees = level <= 3;
-    let top = hi + if trees { (30 >> level) + 1 } else { 1 };
+    let top = sky_top.max(ground_top) + if trees { (30 >> level) + 1 } else { 1 };
     let sy0 = (lo - 1).div_euclid(32);
     let sections = ((top + 1).div_euclid(32) - sy0 + 1) as usize;
     let ny = sections * CS + 2;
     let y0 = sy0 * 32 - 1;
     let mut blocks = vec![0u8; ny * FW2];
 
-    // Everything below the lowest visible voxel is solid.
-    let solid = ((lo - y0).max(0) as usize).min(ny);
+    // Fill the uninterrupted rock, then classify the mixed layers in
+    // storage order. Only ice, islands and surface materials need patches.
+    let solid = (lo - y0) as usize;
     blocks[..solid * FW2].fill(id::FELLSTONE as u8);
-    for z in 0..FW {
-        for x in 0..FW {
-            let c = z * FW + x;
-            let k = at(x as i32 - 1, z as i32 - 1);
-            let t = ih[c];
-            for y in lo..t {
+    let layers = blocks.as_chunks_mut::<FW2>().0;
+    for y in lo..ground_top {
+        let layer = &mut layers[(y - y0) as usize];
+        let outside = if y < SEA { id::WATER } else { id::AIR };
+        for i in 0..FW2 {
+            layer[i] = if y < ih[i] { id::FELLSTONE } else { outside } as u8;
+        }
+    }
+    for (x, z) in rim() {
+        let c = z * FW + x;
+        if frozen_rim[z] & (1 << x) != 0 {
+            blocks[(SEA - 1 - y0) as usize * FW2 + c] = id::ICE as u8;
+        }
+        if let Some(&(bottom, top)) = sky.get(c) {
+            for y in bottom..top {
                 blocks[(y - y0) as usize * FW2 + c] = id::FELLSTONE as u8;
             }
-            if edge(c) {
-                for y in t..SEA {
-                    blocks[(y - y0) as usize * FW2 + c] = id::WATER as u8;
-                }
-                continue;
-            }
+        }
+    }
+    let inv_step = 1.0 / step as f32;
+    let xs: [i32; CS] = std::array::from_fn(|x| wx(x as i32).floor() as i32);
+    for z in 0..CS {
+        let pz = wz(z as i32).floor() as i32;
+        for (x, &px) in xs.iter().enumerate() {
+            let c = (z + 1) * FW + x + 1;
+            let k = s.at(x + pad, z + pad);
+            let t = ih[c];
             let b = Biome::from_u8(s.biome[k]);
-            let (kx, kz) = (k % n, k / n);
             let dx = s.h[k + 1] - s.h[k - 1];
             let dz = s.h[k + n] - s.h[k - n];
-            let rise = dx.abs().max(dz.abs()) / fstep;
-            let (px, pz) = ((s.x0 + kx as f64 * s.step).floor() as i32, (s.z0 + kz as f64 * s.step).floor() as i32);
+            let rise = dx.abs().max(dz.abs()) * inv_step;
             let h = mix(px, 5, pz, g.seed);
             let steep = rise > cliff_at(b) || s.rough[k] > 7.0 && rise > 1.6;
-            let (mut cap, fill, depth) = skin(g, b, s.h[k].floor(), steep, blotch(s.patch[k], h));
+            let (mut cap, fill, depth) = skin(g, b, heights[k].floor(), steep, blotch(s.patch[k], h));
             if t < SEA && (id::SUN_SWARD..=id::SNOW_SWARD).contains(&cap) {
                 cap = fill;
             }
@@ -300,24 +369,35 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
                 }
             };
             let made = edit(k);
-            // At distances where trees are sub-voxel, keep their colour
-            // on broad surfaces only. A 32-block cliff is never all leaves.
+            // A sub-layer crown cannot turn the face of a tall cliff
+            // into foliage. Skip the grove search on exposed sides.
+            let sheltered = || {
+                (x == 0 || ih[c - 1] >= t) && (x + 1 == CS || ih[c + 1] >= t)
+                    && (z == 0 || ih[c - FW] >= t) && (z + 1 == CS || ih[c + FW] >= t)
+            };
+            // Project a grove onto the land it actually grows on. Keep
+            // soil and crown separate while a layer is still tree-sized.
             if !trees
                 && made.is_none()
                 && !steep
-                && s.h[k] > 1.0
+                && s.h[k] >= 0.0
                 && s.rough[k] == 0.0
-                && [c - 1, c + 1, c - FW, c + FW].iter().all(|&j| edge(j) || ih[j] >= t)
-                && let Some(leaf) = canopy::cover(b, s.grove[k], px, pz, g.seed)
+                && (dy <= 16 || sheltered())
+                && let Some((leaf, above)) = canopy::cover(b, s.grove[k], px, pz, g.seed, s.has_isles && s.isle_top[k] > s.isle_bottom[k])
             {
-                cap = leaf;
+                if dy <= 16 {
+                    if !above {
+                        put(t, leaf);
+                    } else if sky[c].1 > sky[c].0 {
+                        put(sky[c].1, leaf);
+                    }
+                } else if !above {
+                    cap = leaf;
+                }
             }
             put(t - 1, cap);
-            relief::subsurface(g, &s, k, t, fill, depth + (h >> 28 & 1) as i32, &mut put);
-            for y in t..SEA {
-                put(y, id::WATER);
-            }
-            if t < SEA && s.heat[k] < -0.215 {
+            relief::subsurface(g, &s, k, t, dy, (fill, depth + (h >> 28 & 1) as i32), &mut put);
+            if freezes(t, k) {
                 put(SEA - 1, id::ICE);
             }
             let mut ground = t;
@@ -327,7 +407,7 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
             {
                 ground = top.min(made.map_or(top, |(y, _)| y));
                 for y in bottom..ground {
-                    put(y, relief::island_rock(g.seed, px, pz, y, bottom, ground, step));
+                    put(y, relief::island_rock(g.seed, px, pz, y, bottom, ground, dy));
                 }
             }
             if let Some((top, block)) = made {
@@ -338,33 +418,52 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
         }
     }
 
+    let mut rime = Vec::new();
     if trees {
         let mut c = FarCanvas { blocks: &mut blocks, level, ox: cx * 32 - 1, oy: y0, oz: cz * 32 - 1, ny: ny as i32, foliage: Vec::new() };
-        flora::origins(g.seed, &s, |x, z, i, t, h| {
-            if edit(i).is_some() {
-                return;
-            }
-            let base = relief::ground(&s, i);
-            if s.has_isles && s.isle_top[i] > s.isle_bottom[i] && h & 1 == 0 {
-                if let Some((_, top)) = relief::island(&s, i, base) {
-                    c.tree(if h & 2 == 0 { Tree::Lantern } else { Tree::Dusk }, x, top, z, h);
+        // The entire origin lattice, including the halo, can be underwater.
+        if s.h.iter().any(|&h| h >= 0.0) {
+            flora::origins(g.seed, &s, |x, z, i, t, h| {
+                if edit(i).is_some() {
+                    return;
                 }
-            } else {
-                c.tree(t, x, base, z, h);
-            }
-        });
+                let base = relief::ground(&s, &heights, i, layer_height);
+                if s.has_isles && s.isle_top[i] > s.isle_bottom[i] && h & 1 == 0 {
+                    if let Some((_, top)) = relief::island(&s, i, base, layer_height) {
+                        c.tree(if h & 2 == 0 { Tree::Lantern } else { Tree::Dusk }, x, top, z, h);
+                    }
+                } else if t == Tree::Rime && built.is_empty() {
+                    // A tile owns its roots. Trim overhangs at its boundary
+                    // so switching a neighbour's level cannot double a crown.
+                    if x >> (level + 5) == cx && z >> (level + 5) == cz {
+                        let local = |v: i32| (v & (32 * step - 1)) as u8;
+                        rime.push(canopy::rime(local(x), local(z), base * step, h));
+                    }
+                } else {
+                    c.tree(t, x, base, z, h);
+                }
+            });
+        }
         if level == 1 {
             super::ruins::stamp(g, &s, &mut c);
         }
         c.ground_stamps();
     }
-    FarColumn { level, sy0, sections, wall: wall * step, blocks }
+    let mut column = FarColumn { rime, level, layer_level: vertical_level(level), sy0, sections, wall: wall * dy, blocks };
+    // User-built models and their supports must retain the original grid.
+    if s.has_isles && matches!(level, 2 | 3) && built.is_empty() {
+        relief::refine_islands(&mut column, &s, pad, &sky);
+    }
+    canopy::check_support(&mut column);
+    column
 }
 
 /// Retain the undersides of sky islands and the empty arches below bridges.
 /// A height-only column with the usual solid skirt would fill the whole void.
 fn realm_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overlay>) -> FarColumn {
     let step = 1 << level;
+    let ly = vertical_level(level);
+    let dy = 1 << ly;
     let (ox, oz) = (cx * 32 - 1, cz * 32 - 1);
     let at = |i: usize| ((ox + (i % FW) as i32) * step + step / 2, (oz + (i / FW) as i32) * step + step / 2);
     let volcanic = g.dimension == Dimension::Cinder;
@@ -381,7 +480,7 @@ fn realm_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overl
                 if line.top[j] != UNCHANGED {
                     let y = line.top[j] as i32;
                     if y != Y_MIN {
-                        sy0 = sy0.min((y - 1) >> (level + 5));
+                        sy0 = sy0.min((y - 1) >> (ly + 5));
                     }
                     high = high.max(y);
                     built.push((i, y, line.block[j]));
@@ -390,11 +489,11 @@ fn realm_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overl
         }
     }
     let y0 = sy0 * 32 - 1;
-    let sections = ((high >> level) / 32 + 1 - sy0) as usize;
+    let sections = ((high >> ly) / 32 + 1 - sy0) as usize;
     let ny = sections * CS + 2;
     let mut blocks = vec![0u8; ny * FW2];
     if volcanic {
-        blocks[..(((-16 >> level) - y0) as usize) * FW2].fill(id::BASALT as u8);
+        blocks[..(((-16 >> ly) - y0) as usize) * FW2].fill(id::BASALT as u8);
     }
     for i in 0..FW2 {
         // The rim above sea level is deliberately empty for the mesher.
@@ -402,7 +501,7 @@ fn realm_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overl
         // there is no need to evaluate a whole profile for this padding.
         if edge(i) {
             if volcanic {
-                for y in (-16 >> level)..SEA {
+                for y in (-16 >> ly)..SEA {
                     blocks[(y - y0) as usize * FW2 + i] = id::BASALT as u8;
                 }
             }
@@ -413,10 +512,10 @@ fn realm_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overl
         // Keep the viaduct separate from the rock. Ceil rounding every dry
         // shelf can otherwise lift a low volcanic coast by an entire voxel.
         if volcanic && level >= 2 && p.top > 0 && p.top == p.height() {
-            p.top = ((p.top + step / 2) / step).max(1) * step;
+            p.top = ((p.top + dy / 2) / dy).max(1) * dy;
         }
-        p.paint(g, x, z, step, |y, b| {
-            let j = (y >> level) - y0;
+        p.paint(g, x, z, dy, |y, b| {
+            let j = (y >> ly) - y0;
             if (0..ny as i32 - 1).contains(&j) {
                 let cell = j as usize * FW2 + i;
                 blocks[cell] = b as u8;
@@ -424,7 +523,7 @@ fn realm_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overl
                     // A very thin sky rim seen from below must still read as
                     // rock. Keep snow and orchard colour on the deeper lobes.
                     if !volcanic && j > 1 && blocks[cell - FW2] == 0 {
-                        if p.top - p.bottom >= step / 2 {
+                        if p.top - p.bottom >= dy / 2 {
                             blocks[cell - FW2] = id::FELLSTONE as u8;
                         } else {
                             blocks[cell] = id::CHALK as u8;
@@ -455,9 +554,9 @@ fn realm_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overl
     for (i, top, block) in built {
         let (x, z) = at(i);
         let ground = realms::sample(g, x, z).height();
-        let t = if top == Y_MIN { 0 } else { ((top - 1) >> level) - y0 };
+        let t = if top == Y_MIN { 0 } else { ((top - 1) >> ly) - y0 };
         // A platform over open sky has no supporting wall.
-        let bottom = if ground == Y_MIN { t } else { ((ground >> level) - y0).min(t) };
+        let bottom = if ground == Y_MIN { t } else { ((ground >> ly) - y0).min(t) };
         for j in bottom.max(1)..=t {
             c.blocks[j as usize * FW2 + i] = block;
         }
@@ -466,7 +565,7 @@ fn realm_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overl
         }
     }
     c.ground_stamps();
-    FarColumn { level, sy0, sections, wall: if volcanic { -16 } else { Y_MIN }, blocks }
+    FarColumn { rime: Vec::new(), level, layer_level: ly, sy0, sections, wall: if volcanic { -16 } else { Y_MIN }, blocks }
 }
 
 #[cfg(test)]
