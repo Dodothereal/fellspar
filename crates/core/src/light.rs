@@ -424,7 +424,8 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
         }
         // Pack straight into the final representation. Sun-only sections
         // never read the colour field or require a full-width staging copy.
-        let mut data = if has_glow { Light::Full(boxed()) } else { Light::Sun(boxed()) };
+        let mut mixed = has_glow.then(MixedBuilder::new);
+        let mut packed = (!has_glow).then(boxed::<u8, { CS3 / 2 }>);
         for y in 0..CS {
             let wy = y0 + y as i32;
             for z in 0..CS {
@@ -447,30 +448,31 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
                     }
                 }
                 let dst = vi(0, y, z);
-                match &mut data {
-                    Light::Full(full) => {
-                        let from = wy as usize * D * D + start;
-                        let gl = &glow[from..from + CS];
-                        let row = &mut full[dst..dst + CS];
-                        for x in 0..CS {
-                            row[x] = sky_row[x] as u16 | pack_rgb(gl[x]);
-                        }
+                if let Some(mixed) = &mut mixed {
+                    let from = wy as usize * D * D + start;
+                    let gl = &glow[from..from + CS];
+                    let mut row = [0u16; CS];
+                    for x in 0..CS {
+                        row[x] = sky_row[x] as u16 | pack_rgb(gl[x]);
                     }
-                    Light::Sun(packed) => {
-                        let row = &mut packed[dst / 2..(dst + CS) / 2];
-                        for x in 0..CS / 2 {
-                            row[x] = sky_row[x * 2] | sky_row[x * 2 + 1] << 4;
-                        }
+                    mixed.push(&row);
+                } else {
+                    let row = &mut packed.as_mut().unwrap()[dst / 2..(dst + CS) / 2];
+                    for x in 0..CS / 2 {
+                        row[x] = sky_row[x * 2] | sky_row[x * 2 + 1] << 4;
                     }
-                    Light::Uniform(_) | Light::Mixed(_) => unreachable!(),
                 }
             }
         }
-        let light = Arc::new(match data {
-            Light::Full(b) if b[0] > SUN && b.iter().all(|&l| l == b[0]) => Light::Uniform(b[0]),
-            Light::Full(b) => Light::from_full(b),
-            Light::Sun(b) if b[0] >> 4 == b[0] & 15 && is_uniform(&b[..]) => Light::Uniform((b[0] & 15) as u16),
-            data => data,
+        let light = Arc::new(if let Some(mixed) = mixed {
+            mixed.finish()
+        } else {
+            let b = packed.unwrap();
+            if b[0] >> 4 == b[0] & 15 && is_uniform(&b[..]) {
+                Light::Uniform((b[0] & 15) as u16)
+            } else {
+                Light::Sun(b)
+            }
         });
         if repeats {
             bottom_light = Some(light.clone());

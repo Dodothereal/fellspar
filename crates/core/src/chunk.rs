@@ -258,6 +258,52 @@ impl MixedLight {
     }
 }
 
+/// Build an immutable mixed light section while its computed rows are
+/// still hot. The common sparse case never allocates a dense colour field.
+pub(crate) struct MixedBuilder {
+    rows: Box<[u16; CS2]>,
+    words: Vec<u16>,
+    next: usize,
+}
+
+impl MixedBuilder {
+    pub fn new() -> Self {
+        Self { rows: boxed(), words: Vec::with_capacity(CS3 / 2), next: 0 }
+    }
+
+    #[inline]
+    pub fn push(&mut self, row: &[u16; CS]) {
+        let at = self.words.len() as u16;
+        if row.iter().fold(0u16, |a, v| a | v) > 15 {
+            self.rows[self.next] = at | MixedLight::COLOR;
+            self.words.extend_from_slice(row);
+        } else {
+            self.rows[self.next] = at;
+            self.words.extend(row.as_chunks::<4>().0.iter().map(|p| p[0] | p[1] << 4 | p[2] << 8 | p[3] << 12));
+        }
+        self.next += 1;
+    }
+
+    pub fn finish(self) -> Light {
+        debug_assert_eq!(self.next, CS2);
+        let packed = MixedLight { rows: self.rows, words: self.words.into_boxed_slice() };
+        if packed.heap_bytes() <= CS3 * 2 - 8192 {
+            return Light::Mixed(Box::new(packed));
+        }
+        // Dense coloured sections are uncommon. Keep direct access where
+        // the smaller representation would save too little to justify it.
+        let mut full: Box<[u16; CS3]> = boxed();
+        for (row, dst) in full.as_chunks_mut::<CS>().0.iter_mut().enumerate() {
+            packed.copy_row(row * CS, dst);
+        }
+        if full[0] > 15 && full.iter().all(|&l| l == full[0]) {
+            Light::Uniform(full[0])
+        } else {
+            Light::Full(full)
+        }
+    }
+}
+
 impl Light {
     #[inline(always)]
     pub fn get(&self, i: usize) -> u16 {
@@ -516,6 +562,15 @@ mod tests {
             if i / CS % 11 == 3 { sun | ((i % 255 + 1) as u16) << 4 } else { sun }
         }).collect();
         let shared = std::sync::Arc::new(Light::from_cells(&src));
+        let build = |src: &[u16]| {
+            let mut rows = MixedBuilder::new();
+            for row in src.as_chunks::<CS>().0 { rows.push(row); }
+            rows.finish()
+        };
+        let direct = build(&src);
+        assert!(matches!(&direct, Light::Mixed(_)));
+        assert_eq!(direct.heap_bytes(), shared.heap_bytes());
+        assert!((0..CS3).all(|i| direct.get(i) == src[i]));
         assert!(matches!(&*shared, Light::Mixed(_)));
         assert!(shared.heap_bytes() < CS3);
         assert!((0..CS3).all(|i| shared.get(i) == src[i]));
@@ -537,6 +592,9 @@ mod tests {
         }
         let dense: Vec<_> = (0..CS3).map(|i| 0xff00 | (i % 16) as u16).collect();
         assert!(matches!(Light::from_cells(&dense), Light::Full(_)));
+        let direct = build(&dense);
+        assert!(matches!(&direct, Light::Full(_)));
+        assert!((0..CS3).all(|i| direct.get(i) == dense[i]));
     }
 
     #[test]
