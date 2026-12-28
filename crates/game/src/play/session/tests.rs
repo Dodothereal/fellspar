@@ -431,3 +431,56 @@ fn reopening_edited_realm_rebuilds_saved_horizon_from_disk() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+// QA-only: append this IDENTICAL ignored fixture to play/session/tests.rs in V2 and V3.
+#[test]
+#[ignore = "controlled native save-open benchmark using disposable fixtures"]
+fn qa_saved_settlement_open() {
+    use std::{collections::BTreeSet, time::{Duration, Instant}};
+    let Some(root) = std::env::var_os("FELLSPAR_QA_SAVE_ROOT") else {
+        eprintln!("Needs a marked disposable settlement fixture to time; skipped."); return;
+    };
+    let root = std::path::PathBuf::from(root);
+    assert_eq!(std::fs::read_to_string(root.join("QA_ONLY")).unwrap(), "Fellspar synthetic saved settlement\n");
+    let realm = std::env::var("FELLSPAR_QA_REALM").unwrap();
+    let dimension = Dimension::ALL.into_iter().find(|d| d.name() == realm).unwrap();
+    let path = root.join(dimension.name());
+    let set = Settings::default();
+    let start = Instant::now();
+    let mut game = Session::open(&path, &set).unwrap();
+    let opened = start.elapsed();
+    assert_eq!(game.name, "V3 disposable settlement");
+    assert_eq!(game.sim.dimension(), dimension);
+    let at = game.sim.player.pos;
+    // The production Session::stream_at loop forwards at most 16 index results
+    // per update. Intercept that same loop here solely to know exactly when
+    // all 256 changed columns have been delivered; stream_at still drives the
+    // regular streamer, loaded columns, terrain updates and any arrival check.
+    let index = game.built.take().unwrap();
+    let mut delivered = BTreeSet::new();
+    let mut indexed = None;
+    let mut arrival = None;
+    loop {
+        for (p, k) in index.try_iter().take(16) {
+            assert!(delivered.insert((p.x,p.z)));
+            assert!(k.block.contains(&(id::FELT_RED as u8)));
+            game.stream.show_changes(p, k);
+        }
+        if delivered.len() == 256 && indexed.is_none() { indexed = Some(start.elapsed()); }
+        game.stream_at(at);
+        game.stream.events.clear(); // No renderer: drain CPU mesh handoffs as a live consumer would.
+        assert!(game.stream.read_error.is_none());
+        if arrival.is_none() && [-4,4].iter().all(|&x| [-4,4].iter().all(|&z|
+            game.sim.world.ready(at.x.floor() as i32+x, at.z.floor() as i32+z))) {
+            arrival = Some(start.elapsed());
+        }
+        if indexed.is_some() && game.stream.settled() { break; }
+        assert!(start.elapsed() < Duration::from_secs(30), "settlement never finished");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let complete = start.elapsed();
+    let ms = |d: Duration| d.as_secs_f64()*1000.;
+    assert_eq!(delivered.len(),256);
+    println!("session_open realm={} open_ms={:.3} spawn_neighborhood_ready_ms={:.3} all_outlines_delivered_ms={:.3} all_terrain_settled_ms={:.3} outlines={}",
+             dimension.name(),ms(opened),ms(arrival.unwrap()),ms(indexed.unwrap()),ms(complete),delivered.len());
+}
