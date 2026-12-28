@@ -1,5 +1,20 @@
 # Fellspar 0.3 on Apple M2
 
+## From 0.3.1 to 0.3.2
+
+Version 0.3.2 holds the same land in 29% less main memory. It spends a little frame time on sharper surfaces seen at an angle and on reflections that follow the player beside water. Fast flight is unchanged.
+
+| Measurement | 0.3.1 | 0.3.2 | Change |
+| --- | ---: | ---: | ---: |
+| Land in main memory (MB) | 305.3 | 217.8 | -28.7% |
+| Four full-quality views (FPS) | 205.5 | 202.8 | -1.3% |
+| Flying at 120 blocks/s (FPS) | 186.0 | 185.8 | -0.1% |
+| Surface walk (FPS) | 226.8 | 220.4 | -2.8% |
+| Cinderdeep walk (FPS) | 174.4 | 172.0 | -1.4% |
+| Skyreach walk (FPS) | 233.4 | 228.1 | -2.3% |
+
+Each value is the mean of two runs in the order 0.3.1, 0.3.2, 0.3.2, 0.3.1 on the same M2 at 1920 × 1080 offscreen. The 0.3.1 runs use the executable from its published Mac ZIP. The first three rows come from `bench --quick --only frames` and the walks from `bench --only play`. Two runs per version cannot show how much results vary between sessions.
+
 ## Diving in 0.3.1
 
 Turning on **Sunbeams** added 0.23 to 0.42 ms per underwater frame across these four views. It enables a light pass at one quarter of the width and height, plus moving patterns on submerged surfaces. The pass is skipped above water, at night and at depths of 64 blocks or more. The first row shows how much timings can vary even when the pass is skipped.
