@@ -402,11 +402,20 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
         .fold((HEIGHT as i32, 0), |(l, h), r| (l.min(r[0] as i32 - Y_MIN), h.max(r[1] as i32 - Y_MIN)));
     let bright = Arc::new(Light::Uniform(SUN));
     let dark = Arc::new(Light::Uniform(0));
+    // Below the retained sky plane all Y layers have the same direct
+    // sources and propagated sunlight. Share their immutable sections
+    // instead of packing the same 32,768 nibbles per section. Coloured
+    // light is not repeated, and edits use Arc::make_mut as usual.
+    let mut bottom_light: Option<Arc<Light>> = None;
     let out = std::array::from_fn(|s| {
         let (y0, y1) = ((s * CS) as i32, (s * CS + CS) as i32);
         let has_glow = glowing >> s & 1 != 0;
         if !has_glow && y0 >= hi {
             return bright.clone();
+        }
+        let repeats = !has_glow && s < repeated;
+        if repeats && let Some(l) = &bottom_light {
+            return l.clone();
         }
         let has_shade = y1 > floor && y0 < roof;
         let underground = !has_shade && sunlit >> s & 1 == 0 && y1 <= lo;
@@ -457,11 +466,15 @@ fn light_in(cols: &[&Column; 9], sc: &mut Scratch) -> [Arc<Light>; SY] {
                 }
             }
         }
-        Arc::new(match data {
+        let light = Arc::new(match data {
             Light::Full(b) if b[0] > SUN && b.iter().all(|&l| l == b[0]) => Light::Uniform(b[0]),
             Light::Sun(b) if b[0] >> 4 == b[0] & 15 && is_uniform(&b[..]) => Light::Uniform((b[0] & 15) as u16),
             data => data,
-        })
+        });
+        if repeats {
+            bottom_light = Some(light.clone());
+        }
+        light
     });
 
     for &q in &queue[..sun_end] {
@@ -795,6 +808,12 @@ mod tests {
             expanded.blocks[0] = Arc::new(Blocks::Byte(boxed()));
             patch[3] = &expanded;
             let want = light_column(&patch);
+            if y == 0 {
+                assert!(Arc::ptr_eq(&got[0], &got[1]));
+                let mut edited = got[0].clone();
+                Arc::make_mut(&mut edited).set(vi(4, 0, 8), 0xF123);
+                assert_eq!(got[1].get(vi(4, 0, 8)), SHADE);
+            }
             assert_eq!(got[0].get(vi(0, 0, 8)) & 15, SUN - 1);
             assert_eq!(got[0].get(vi(4, 0, 8)) & 15, SHADE);
             for s in 0..SY {

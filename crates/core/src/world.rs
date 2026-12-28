@@ -218,7 +218,19 @@ impl World {
     pub fn heap_bytes(&self) -> usize {
         self.columns
             .values()
-            .map(|c| c.col.heap_bytes() + c.light.as_ref().map_or(0, |l| l.iter().map(|s| s.heap_bytes()).sum()))
+            .map(|c| {
+                let light = c.light.as_ref().map_or(0, |stack| {
+                    stack.iter().enumerate().map(|(i, section)| {
+                        let bytes = section.heap_bytes();
+                        // Repeated skylight may share one allocation across
+                        // several heights, even after an edit splits a run.
+                        if bytes != 0 && Arc::strong_count(section) > 1
+                            && stack[..i].iter().any(|other| Arc::ptr_eq(section, other))
+                        { 0 } else { bytes }
+                    }).sum()
+                });
+                c.col.heap_bytes() + light
+            })
             .sum()
     }
 }
