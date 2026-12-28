@@ -324,7 +324,7 @@ pub struct Renderer {
     target_layouts: TargetLayouts,
     opaque: ScenePipelines,
     cutout: ScenePipelines,
-    blend: wgpu::RenderPipeline,
+    blend: [wgpu::RenderPipeline; 2],
     contact: wgpu::RenderPipeline,
     reflect_land: wgpu::RenderPipeline,
     window_land: wgpu::RenderPipeline,
@@ -435,9 +435,15 @@ impl Renderer {
         let ground = include_str!("../shaders/terrain.wgsl").replace("HALF", number);
         let terrain_mod = gpu.shader("terrain", &[enable, common, &quad, &ground]);
         let shadow_mod = gpu.shader("shadow", &[common, &quad, include_str!("../shaders/shadow.wgsl")]);
-        let water = include_str!("../shaders/water.wgsl").replace("ICE_LAYER", &(Tex::Ice as u32).to_string());
+        let water_common = include_str!("../shaders/water_common.wgsl");
+        let water = include_str!("../shaders/water.wgsl");
+        let water_tir = include_str!("../shaders/water_tir.wgsl");
+        let water_blend = include_str!("../shaders/water_blend.wgsl").replace("ICE_LAYER", &(Tex::Ice as u32).to_string());
         let sky = include_str!("../shaders/sky.wgsl");
-        let water_mod = gpu.shader("water", &[common, &quad, sky, &water, include_str!("../shaders/contacts.wgsl")]);
+        let water_mod = gpu.shader("water", &[common, &quad, sky, water_common, water, &water_blend, include_str!("../shaders/contacts.wgsl")]);
+        // Keep the original module for above-water and ember scenes. The
+        // alternative only avoids refraction when immersion rules out transmission.
+        let water_below = gpu.shader("submerged blend", &[common, &quad, sky, water_common, water_tir, &water_blend, include_str!("../shaders/contacts.wgsl")]);
         let sky_mod = gpu.shader("sky", &[common, sky]);
         let mirror = include_str!("../shaders/reflection.wgsl").replace("HALF", number);
         let mirror_mod = gpu.shader("reflections", &[enable, common, &quad, sky, &mirror]);
@@ -497,16 +503,16 @@ impl Renderer {
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
         })]);
-        let blend = make(Pipe {
+        let blend = [&water_mod, &water_below].map(|module| make(Pipe {
             label: "blend",
-            module: &water_mod,
+            module,
             groups: &[Some(&frame_layout), Some(&land_layout), Some(&water_layout)],
             vs: "vs_blend",
             fs: Some("fs_blend"),
             targets: &[color_target(gpu.scene_format(), Some(premul))],
             depth: Some((C::GreaterEqual, false, none)),
             cull: None,
-        });
+        }));
         let sky_pipe = scene_pipelines(&gpu, |targets| make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), targets, depth: Some((C::GreaterEqual, false, none)), cull: None }));
         let reflect_land = make(Pipe { label: "shore", module: &mirror_mod, groups: &world, vs: "vs_reflect", fs: Some("fs_reflect"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
         let window_land = make(Pipe { label: "Snell window", module: &mirror_mod, groups: &world, vs: "vs_window", fs: Some("fs_window"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
@@ -869,7 +875,7 @@ impl Renderer {
 
         self.spent[1] = began.elapsed().as_secs_f32() * 1e3;
         let began = std::time::Instant::now();
-        let frame = self.encode(&lists, &redraw, residents, tracking, shafts, out);
+        let frame = self.encode(&lists, &redraw, residents, tracking, shafts, scene.submerged == 1, out);
         self.redraws = redraw;
         self.spent[2] = began.elapsed().as_secs_f32() * 1e3;
         self.frame = self.frame.wrapping_add(1);
@@ -877,7 +883,7 @@ impl Renderer {
         frame
     }
 
-    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, shafts: bool, out: &wgpu::TextureView) -> Frame {
+    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, shafts: bool, below: bool, out: &wgpu::TextureView) -> Frame {
         let g = &self.gpu;
         let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let set = self.timing.as_ref().filter(|t| self.measure && t.busy.lock().unwrap().is_none()).map(|t| &t.set);
@@ -1022,7 +1028,7 @@ impl Renderer {
             if lists.blend.count > 0 {
                 p.set_bind_group(2, &t.water_bind, &[]);
                 p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
-                p.set_pipeline(&self.blend);
+                p.set_pipeline(&self.blend[below as usize]);
                 quads(&mut p, lists.blend);
             }
         }
