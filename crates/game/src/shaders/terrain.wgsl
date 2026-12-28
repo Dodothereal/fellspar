@@ -202,14 +202,39 @@ fn surface(i: Pixel, col: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f3
 // Near and far sections share the same pipeline. Resolve detail per pixel.
 @fragment
 fn fs_opaque(v: VOut) -> OpaqueOutput {
-    let i = pixel(v.pos, v.light, v.ao, v.id);
+    var i = pixel(v.pos, v.light, v.ao, v.id);
     // Differentiate before per-cell mirroring so block seams stay sharp.
-    let dx = dpdx(i.uv);
-    let dy = dpdy(i.uv);
-    let footprint = sqrt(max(dot(dx, dx), dot(dy, dy)));
-    // Keep cutouts, distant leaf closures and magnified pixels in their
-    // original filtering path. Only strongly oblique opaque tiles opt in.
-    let filtered = i.mat.y != 2.0 && oblique(dx, dy, footprint);
+    var dx = dpdx(i.uv);
+    var dy = dpdy(i.uv);
+    var footprint = sqrt(max(dot(dx, dx), dot(dy, dy)));
+    // For opaque axis-aligned blocks, the world-space face is a plane.
+    // Recover its exact eighth-block depth then differentiate the ray/plane
+    // intersection. Unlike helper-lane differences, these gradients are
+    // independent of triangles, tile scheduling and neighboring faces.
+    // Sloping fluid surfaces and canopies retain their existing filters.
+    var filtered = false;
+    if SUPPORT_OBLIQUE_FILTER && i.mat.y != 2.0 && i.layer != LAYER_EMBER && i.face < 6u && footprint > 1.0 / 64.0 {
+        let axis = i.face >> 1u;
+        let ray = F.r0.xyz + F.rx.xyz * v.pos.x + F.ry.xyz * v.pos.y;
+        if abs(ray[axis]) > 1e-6 {
+            let plane = round((i.rel[axis] + F.cam_frac[axis]) * 8.0) * 0.125 - F.cam_frac[axis];
+            let depth = plane / ray[axis];
+            let rel = ray * depth;
+            let drx = (F.rx.xyz - ray * (F.rx[axis] / ray[axis])) * depth;
+            let dry = (F.ry.xyz - ray * (F.ry[axis] / ray[axis])) * depth;
+            let tx = select(select(drx.xy * vec2<f32>(1.0, -1.0), drx.xz, axis == 1u), drx.zy * vec2<f32>(1.0, -1.0), axis == 0u) * i.mat.x;
+            let ty = select(select(dry.xy * vec2<f32>(1.0, -1.0), dry.xz, axis == 1u), dry.zy * vec2<f32>(1.0, -1.0), axis == 0u) * i.mat.x;
+            let major = sqrt(max(dot(tx, tx), dot(ty, ty)));
+            filtered = oblique(tx, ty, major);
+            if filtered {
+                let b = rel + F.cam_frac.xyz + vec3<f32>(F.cam_block.xyz & vec3<i32>(63));
+                i.uv = select(select(b.xy * vec2<f32>(1.0, -1.0), b.xz, axis == 1u), b.zy * vec2<f32>(1.0, -1.0), axis == 0u) * i.mat.x;
+                dx = tx;
+                dy = ty;
+                footprint = major;
+            }
+        }
+    }
     var h = 0.5;
     var flip = vec2<f32>(1.0);
     var col: vec4<f32>;
