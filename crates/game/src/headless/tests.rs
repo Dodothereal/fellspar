@@ -195,3 +195,5 @@ fn ground_shade_stops_at_ledges_and_fades_above_the_floor() {
     assert!(ground > 500 && leap > 0 && leap < ground / 2);
     assert_eq!(high, 0);
 }
+
+mod blur_oracle;

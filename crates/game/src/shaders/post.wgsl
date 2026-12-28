@@ -85,9 +85,17 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     // The marker for moving world geometry sits outside both the hand's
     // depth interval (0, 1] and the background (0). Keep the old tags
     // readable even if the last moving object left the screen this frame.
-    let moving = (F.frame_index.w >> 8u) != 0u && textureLoad(layer_tex, px, 0).r > 0.5;
-    let grip = select(0.0, max(0.0, (depth - 0.92) * 12.5), has_hand && !moving);
-    let tag = select(grip, 2.0, moving);
+    // Water is not the opaque surface behind it. The renderer writes a
+    // separate semantic marker only where a water fragment actually passes
+    // depth. Keep water history distinct from terrain, hands and wildlife.
+    var marker = 0.0;
+    if (F.frame_index.w >> 8u) != 0u || (F.frame_index.w & 64u) != 0u {
+        marker = textureLoad(layer_tex, px, 0).r;
+    }
+    let moving = marker > 0.5;
+    let water = (F.frame_index.w & 64u) != 0u && marker > 0.1 && marker < 0.5;
+    let grip = select(0.0, max(0.0, (depth - 0.92) * 12.5), has_hand && !moving && !water);
+    let tag = select(select(grip, 2.0, moving), 3.0, water);
     if F.frame_index.y == 0u { return vec4<f32>(cur, tag); }
 
     let x0 = max(px.x - 1, 0);
@@ -95,6 +103,7 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     let x1 = min(px.x + 1, hi.x);
     let y1 = min(px.y + 1, hi.y);
     var blend = 0.07;
+    var speed = 0.0;
     var valid = true;
     var prev: vec4<f32>;
     if F.jitter.w > 0.5 && grip == 0.0 {
@@ -123,7 +132,7 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
             valid = false;
         } else {
             prev = history(here, tag > 0.0);
-            let speed = length((here - i.uv) * F.viewport.xy);
+            speed = length((here - i.uv) * F.viewport.xy);
             if grip > 0.0 {
                 let expected = q.z / q.w;
                 valid = prev.a > 0.0 && abs(prev.a - expected) < max(0.001, 0.035 * expected);
@@ -133,10 +142,17 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
             }
         }
     }
-    if moving {
+    if water {
+        // Refraction, surface ripples and the reflected scene have different
+        // motion; treating all of them as the opaque depth behind the water
+        // gives lagging highlights. Keep useful temporal AA, but shorten
+        // its response to actual eye movement and reject a non-water history.
+        valid = valid && prev.a > 2.75;
+        blend = mix(select(0.32, 0.16, F.jitter.z > 0.5), 0.55, clamp(speed * 0.10, 0.0, 1.0));
+    } else if moving {
         // Keep a short history on moving plumage and fur, only when
-        // the centre tap still covers the subject.
-        valid = valid && prev.a > 1.95;
+        // the centre tap still covers the subject (not a water surface).
+        valid = valid && prev.a > 1.95 && prev.a < 2.25;
         blend = 0.45;
     } else if tag == 0.0 && prev.a > 0.0 {
         valid = false;
@@ -178,6 +194,11 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     let off = old - m1;
     let k = max(max(abs(off.x) / ext.x, abs(off.y) / ext.y), max(abs(off.z) / ext.z, 1.0));
     old = m1 + off / k;
+    if water {
+        // A newly revealed reflection can escape the current neighbourhood.
+        // Respond to that change rather than smearing old colours over it.
+        blend = max(blend, mix(0.16, 0.72, clamp((k - 1.0) * 0.55, 0.0, 1.0)));
+    }
     return vec4<f32>(unsquash(mix(rgb(old), c, blend)), tag);
 }
 
