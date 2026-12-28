@@ -362,41 +362,117 @@ pub struct Grid3 {
     pub n: [usize; 3],
 }
 
+// Batch the same x/z positions through several heights. Cave samples have
+// 4–8 blocks between them, but their gradients change on much larger lattice
+// cells. Each corner keeps the x and z products separately: combining them
+// first would change the floating-point order (and therefore old worlds).
+#[derive(Clone, Copy, Default)]
+struct Corner3 {
+    x: [f32; LANES],
+    gy: [f32; LANES],
+    z: [f32; LANES],
+}
+
+impl Corner3 {
+    #[inline(always)]
+    fn dot(&self, lane: usize, dy: f32) -> f32 {
+        (self.x[lane] + self.gy[lane] * dy + self.z[lane]) * (1.0 / 1024.0)
+    }
+}
+
+/// Four corner gradients across the x/z footprint of a batch, at one y.
+#[derive(Default)]
+struct LatticePlane([Corner3; 4]);
+
+struct GridStrip {
+    x: [u32; LANES],
+    z: [u32; LANES],
+    dx: [f32; LANES],
+    dz: [f32; LANES],
+    u: [f32; LANES],
+    w: [f32; LANES],
+}
+
+impl LatticePlane {
+    fn fill(&mut self, seed: u32, y: u32, strip: &GridStrip) {
+        for (c, corner) in self.0.iter_mut().enumerate() {
+            let (east, south) = ((c & 1) as u32, (c >> 1) as u32);
+            for i in 0..LANES {
+                let h = hash3(strip.x[i].wrapping_add(east), y, strip.z[i].wrapping_add(south), seed);
+                let gx = ((h & 0x7ff) as i32 - 0x400) as f32;
+                let gy = ((h >> 11 & 0x7ff) as i32 - 0x400) as f32;
+                let gz = ((h >> 22) as i32 - 0x200) as f32 * 2.0;
+                corner.x[i] = gx * (strip.dx[i] - east as f32);
+                corner.gy[i] = gy;
+                corner.z[i] = gz * (strip.dz[i] - south as f32);
+            }
+        }
+    }
+}
+
 /// Accumulate fractal 3D noise. `wavelength` may differ per axis to squash caves.
 pub fn grid3(seed: u32, g: &Grid3, wavelength: [f64; 3], octaves: u32, gain: f32, out: &mut [f32]) {
     let [nx, ny, nz] = g.n;
     let plane = nx * nz;
     let total = plane * ny;
     out[..total].fill(0.0);
+    if total == 0 {
+        return;
+    }
     let mut k = 1.0f64;
     let mut amp = 1.0f32;
     let mut norm = 0.0f32;
-    // Offsets for one horizontal plane, padded to whole batches.
-    let mut px = [0.0f32; 256];
-    let mut pz = [0.0f32; 256];
-    debug_assert!(plane <= 256);
     for o in 0..octaves {
-        let s = seed.wrapping_add(o.wrapping_mul(0x6C07_8965));
+        let seed = seed.wrapping_add(o.wrapping_mul(0x6C07_8965));
         let f = [k / wavelength[0], k / wavelength[1], k / wavelength[2]];
         let (cx, ox) = split(g.origin[0] * f[0]);
         let (cz, oz) = split(g.origin[2] * f[2]);
         let (sx, sz) = ((g.step[0] * f[0]) as f32, (g.step[2] * f[2]) as f32);
-        for iz in 0..nz {
-            for ix in 0..nx {
-                px[iz * nx + ix] = ox + ix as f32 * sx;
-                pz[iz * nx + ix] = oz + iz as f32 * sz;
+        for base in (0..plane).step_by(LANES) {
+            let mut strip = GridStrip { x: [0; LANES], z: [0; LANES], dx: [0.0; LANES], dz: [0.0; LANES], u: [0.0; LANES], w: [0.0; LANES] };
+            let n = (plane - base).min(LANES);
+            for i in 0..n {
+                let px = ox + ((base + i) % nx) as f32 * sx;
+                let pz = oz + ((base + i) / nx) as f32 * sz;
+                let (fx, fz) = (px.floor(), pz.floor());
+                strip.x[i] = cx.wrapping_add(fx as i32) as u32;
+                strip.z[i] = cz.wrapping_add(fz as i32) as u32;
+                strip.dx[i] = px - fx;
+                strip.dz[i] = pz - fz;
+                strip.u[i] = fade(strip.dx[i]);
+                strip.w[i] = fade(strip.dz[i]);
             }
-        }
-        for iy in 0..ny {
-            let (cy, oy) = split((g.origin[1] + iy as f64 * g.step[1]) * f[1]);
-            let dst = &mut out[iy * plane..(iy + 1) * plane];
-            // Read the padded coordinate batches directly, including the
-            // final partial batch. Only its valid lanes reach the output.
-            for ((dst, xs), zs) in dst.chunks_mut(LANES).zip(px.as_chunks().0).zip(pz.as_chunks().0) {
-                let mut v = [0.0f32; LANES];
-                perlin3(s, [cx, cy, cz], xs, &[oy; LANES], zs, &mut v);
-                for (d, n) in dst.iter_mut().zip(v) {
-                    *d += n * amp;
+            let (mut a, mut b) = (LatticePlane::default(), LatticePlane::default());
+            let (mut lo, mut hi) = (&mut a, &mut b);
+            let mut prev = None;
+            for iy in 0..ny {
+                let (cy, oy) = split((g.origin[1] + iy as f64 * g.step[1]) * f[1]);
+                let fy = oy.floor(); // An f32 offset may round up to exactly 1.
+                let y = cy.wrapping_add(fy as i32) as u32;
+                let dy = oy - fy;
+                if prev != Some(y) {
+                    if prev == Some(y.wrapping_sub(1)) {
+                        std::mem::swap(&mut lo, &mut hi);
+                    } else {
+                        lo.fill(seed, y, &strip);
+                    }
+                    hi.fill(seed, y.wrapping_add(1), &strip);
+                    prev = Some(y);
+                }
+                let v = fade(dy);
+                let dst = &mut out[iy * plane + base..][..n];
+                let mut values = [0.0; LANES];
+                for (i, value) in values.iter_mut().enumerate() {
+                    let u = strip.u[i];
+                    let layer = |z: usize| {
+                        let l = lerp(lo.0[z].dot(i, dy), lo.0[z + 1].dot(i, dy), u);
+                        let h = lerp(hi.0[z].dot(i, dy - 1.0), hi.0[z + 1].dot(i, dy - 1.0), u);
+                        lerp(l, h, v)
+                    };
+                    *value = lerp(layer(0), layer(2), strip.w[i]) * AMP3;
+                }
+                for (d, value) in dst.iter_mut().zip(values) {
+                    *d += value * amp;
                 }
             }
         }
@@ -466,6 +542,49 @@ mod tests {
             f.grid(2026, &g, Some((&zero, &zero)), &mut direct);
             for (i, (a, b)) in cached.iter().zip(&direct).enumerate() {
                 assert_eq!(a.to_bits(), b.to_bits(), "{g:?}, sample {i}");
+            }
+        }
+    }
+
+
+    #[test]
+    fn cached_3d_gradients_match_legacy_voxels_bit_for_bit() {
+        for seed in [0, 2026, u32::MAX] {
+            for (origin, step, n, wl) in [
+                ([0.0,-192.0,0.0],[4.0;3],[9,75,9],[78.0,47.0,78.0]),
+                ([-1e-8;3],[8.0;3],[5,26,5],[64.0,19.5,35.0]),
+                ([-20_000_000.5,191.75,55.25],[96.0,270.0,128.0],[4,7,5],[44.0,30.0,44.0]),
+                ([9.5,-8.25,1.0],[1.0;3],[1,1,1],[9.0;3]),
+            ] {
+                let grid = Grid3 { origin, step, n };
+                let mut actual = vec![0.0; n.iter().product()];
+                grid3(seed, &grid, wl, 3, 0.42, &mut actual);
+                let mut expected = vec![0.0f32; actual.len()];
+                let (mut freq, mut amp, mut norm) = (1.0, 1.0, 0.0);
+                for octave in 0u32..3 {
+                    let seed = seed.wrapping_add(octave.wrapping_mul(0x6C07_8965));
+                    let f = wl.map(|w| freq / w);
+                    let (cx, ox) = split(origin[0] * f[0]);
+                    let (cz, oz) = split(origin[2] * f[2]);
+                    for y in 0..n[1] {
+                        let (cy, oy) = split((origin[1] + y as f64 * step[1]) * f[1]);
+                        for z in 0..n[2] {
+                            for x in 0..n[0] {
+                                let px = ox + x as f32 * (step[0] * f[0]) as f32;
+                                let pz = oz + z as f32 * (step[2] * f[2]) as f32;
+                                let mut values = [0.0; LANES];
+                                perlin3(seed, [cx, cy, cz], &[px; LANES], &[oy; LANES], &[pz; LANES], &mut values);
+                                expected[(y * n[2] + z) * n[0] + x] += values[0] * amp;
+                            }
+                        }
+                    }
+                    norm += amp;
+                    amp *= 0.42;
+                    freq *= 2.03;
+                }
+                for (i, (&value, expected)) in actual.iter().zip(expected).enumerate() {
+                    assert_eq!(value.to_bits(), (expected * (1.0 / norm)).to_bits(), "seed {seed}, {grid:?}, sample {i}");
+                }
             }
         }
     }
