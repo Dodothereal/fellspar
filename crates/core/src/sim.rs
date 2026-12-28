@@ -156,6 +156,23 @@ pub struct SimStats {
     pub micros: u32,
 }
 
+/// No mutation occurs during this query. Interior positions can share one
+/// column borrow for the centre, six faces and eight slope neighbours.
+fn resonance_near(w: &World, p: Pos) -> bool {
+    let (lx,lz) = (p.0 as usize & (CS-1), p.2 as usize & (CS-1));
+    let local = if (1..CS-1).contains(&lx) && (1..CS-1).contains(&lz) { w.column(p.0,p.2) } else { None };
+    let get = |x:i32,y:i32,z:i32| {
+        if let Some(c) = local {
+            id_of(c.col.get((lx as i32+x) as usize,p.1+y,(lz as i32+z) as usize))
+        } else {
+            id_of(w.get(p.0+x,p.1+y,p.2+z))
+        }
+    };
+    block::resonant(get(0,0,0))
+        || FACE_DIR.iter().any(|d| block::resonant(get(d[0],d[1],d[2])))
+        || [(1,0),(-1,0),(0,1),(0,-1)].iter().any(|&(x,z)| [-1,1].iter().any(|&y| get(x,y,z)==id::FILAMENT))
+}
+
 impl Sim {
     pub fn new(world: World, player: Player) -> Sim {
         let seed = world.generator.seed ^ 0xD1CE;
@@ -297,12 +314,7 @@ impl Sim {
                     self.schedule(q, 5);
                 }
             }
-            let near = |w: &World| {
-                block::resonant(id_of(w.get(p.0, p.1, p.2)))
-                    || FACE_DIR.iter().any(|d| block::resonant(id_of(w.get(p.0 + d[0], p.1 + d[1], p.2 + d[2]))))
-                    || [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(x, z)| [-1, 1].iter().any(|&y| id_of(w.get(p.0 + x, p.1 + y, p.2 + z)) == id::FILAMENT))
-            };
-            if near(&self.world) {
+            if resonance_near(&self.world, p) {
                 resonance::update(&mut self.world, p, &mut fx);
             }
         }
@@ -325,11 +337,18 @@ impl Sim {
 
     /// Drop things that lost what they stood on.
     fn support(&mut self, p: Pos, s: State) {
-        if s == 0 || !self.world.ready(p.0, p.2) {
-            return;
-        }
+        if s == 0 { return; }
         let r = reg();
         let d = r.def(s);
+        let i = id_of(s);
+        // The huge majority of changed neighbours are ordinary terrain,
+        // solid construction or fluid; none of those has a support rule.
+        // Return before even looking up their column or the block below.
+        if !d.falls && !d.needs_floor
+            && !matches!(d.shape, Shape::Model(Model::Ladder | Model::Wick | Model::Door))
+            && !matches!(i, id::WAYSTONE | id::WAYSTONE_TOP | id::MIREPAD)
+        { return; }
+        if !self.world.ready(p.0, p.2) { return; }
         let below = self.world.get(p.0, p.1 - 1, p.2);
         if d.falls && !r.solid(below) && !matches!(r.def(below).shape, Shape::Leaves) {
             self.world.set(p.0, p.1, p.2, id::AIR);
@@ -337,7 +356,6 @@ impl Sim {
             self.creatures.push(c);
             return;
         }
-        let i = id_of(s);
         let holds = if d.needs_floor {
             match i {
                 id::HANGING_VINE => id_of(self.world.get(p.0, p.1 + 1, p.2)) == i || r.solid(self.world.get(p.0, p.1 + 1, p.2)),
@@ -438,7 +456,7 @@ impl Sim {
                 self.release_treadle(p, s);
                 continue;
             }
-            if resonance::tick_around(&mut self.world, p, &mut fx, |q, state| {
+            if block::resonant(id_of(s)) && resonance::tick_around(&mut self.world, p, &mut fx, |q, state| {
                 obstructed(&self.player, &self.creatures, q, state)
             }) {
                 continue;
@@ -1958,3 +1976,6 @@ mod tests {
 
 #[cfg(test)]
 mod growth_tests;
+
+#[cfg(test)]
+mod runtime_v4_tests;
