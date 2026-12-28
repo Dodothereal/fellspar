@@ -101,3 +101,96 @@ fn rendered_belt_and_survival_feedback() {
         assert!(render(&s, false, 0.0, "") == background);
     }
 }
+
+/// Compare the real Metal pixels, not just subjectively similar screenshots.
+/// The reference paints the original horizontal pixel runs through the same
+/// clip and blend functions, using a semitransparent and a bright backdrop.
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn survival_stamps_are_pixel_exact() {
+    use crate::play::hud::pips;
+    let (gpu, _) = Gpu::new(None).expect("GPU");
+    let fmt = TextureFormat::Rgba8UnormSrgb;
+    let renderer = Renderer::new(gpu, fmt, 64, 64, Quality::default());
+    let gpu = &renderer.gpu;
+    let mut ui = Ui::new(gpu, fmt, &renderer.albedo);
+    let mut session = Session::backdrop(2026, &Settings::default());
+    let p = &mut session.sim.player;
+    p.mode = Mode::Wander;
+    for (w, h, zoom) in [(321, 211, 0.71), (791, 491, 1.13), (1280, 720, 1.33), (1920, 1080, 1.0)] {
+        let target = gpu.target("stamp parity", w, h, fmt, TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC);
+        for case in 0..6 {
+            let time = case as f32 * 0.137;
+            p.health = [20.0, 7.0, 4.0, 3.2, 0.5, 0.0][case];
+            p.hunger = [20.0, 16.8, 2.0, 1.0, 0.5, 0.0][case];
+            p.hurt = if case == 2 { 0.59 } else { 0.0 };
+            p.gear[1] = if case == 0 { Stack::EMPTY } else { Stack::new(it::IRON_COAT, 1) };
+            p.eyes_in = (case > 0).then_some(id::WATER);
+            p.breath = MAX_BREATH * (1.0 - case as f32 / 5.0);
+            let mut draw = |reference| {
+                ui.reference_stamps = reference;
+                ui.begin(vec2(w as f32, h as f32), zoom, time);
+                // The translucent background accentuates blending errors.
+                ui.rect(Rect::new(0.0, 0.0, ui.size.x, ui.size.y), Ink::rgb(0x664A7E));
+                ui.rect(Rect::new(0.0, 0.0, ui.size.x * 0.5, ui.size.y), Ink::rgb(0xB4DB45).a(0.51));
+                let tray = Rect::new(95.43, 216.33, 723.76, 80.16);
+                let u = (w as f32 / 1100.0).clamp(0.71, 2.0) / ui.scale;
+                let old = ui.push_clip(Rect::new(tray.x + 5.61, tray.y - 33.25 * u, tray.w - 8.19, 51.27 * u));
+                pips::draw(&mut ui, gpu, p, tray, u, time);
+                ui.pop_clip(old);
+                let quads = ui.queued_quads();
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                ui.finish(gpu, &mut enc, &view(&target));
+                gpu.queue.submit([enc.finish()]);
+                (read_pixels(gpu, &target), quads)
+            };
+            let (reference, before) = draw(true);
+            let (candidate, after) = draw(false);
+            if let Some(i) = reference.iter().zip(&candidate).position(|(a,b)| a != b) {
+                panic!("{w}x{h} zoom {zoom} case {case}: pixel ({},{}) channel {}: {} vs {}", i/4 % w as usize, i/4/w as usize, i%4, reference[i], candidate[i]);
+            }
+            if case == 0 && w >= 1280 {
+                assert!(after * 8 < before, "{w}: expected >8x fewer HUD instances, got {after} vs {before}");
+            }
+            println!("stamp parity {w}x{h} zoom {zoom} case {case}: {before}->{after} quads, identical RGBA");
+        }
+    }
+}
+
+#[test]
+#[ignore = "wall clock; requires isolated wgpu/Metal benchmark run"]
+fn measure_survival_stamp_preparation() {
+    let (gpu, _) = Gpu::new(None).expect("GPU");
+    let fmt = TextureFormat::Rgba8UnormSrgb;
+    let renderer = Renderer::new(gpu, fmt, 64, 64, Quality::default());
+    let gpu = &renderer.gpu;
+    let mut ui = Ui::new(gpu, fmt, &renderer.albedo);
+    let mut s = Session::backdrop(2026, &Settings::default());
+    s.sim.player.mode = Mode::Wander;
+    s.sim.player.gear[1] = Stack::new(it::IRON_COAT, 1);
+    s.sim.player.eyes_in = Some(id::WATER);
+    s.sim.player.breath = MAX_BREATH * 0.45;
+    let p = &s.sim.player;
+    let mut sample = |reference:bool| {
+        ui.reference_stamps = reference;
+        let mut frames = Vec::new();
+        let mut count = 0;
+        for i in 0..=1024 {
+            ui.begin(vec2(1920.0,1080.0), 1.0, i as f32/120.0);
+            let start = std::time::Instant::now();
+            let top = belt::draw(&mut ui, gpu, p, i as f32/120.0);
+            std::hint::black_box(top);
+            let elapsed = start.elapsed().as_nanos();
+            count = ui.queued_quads();
+            if i > 0 { frames.push(elapsed); }
+        }
+        frames.sort_unstable();
+        (frames[512] as f64/1000., frames[1013] as f64/1000., count)
+    };
+    for pass in 0..4 {
+        for reference in if pass % 2 == 0 { [true, false] } else { [false, true] } {
+            let (p50, p99, quads) = sample(reference);
+            println!("HUD-CPU {} {} p50_us={:.3} p99_us={:.3} quads={}",pass,if reference {"baseline"} else {"stamps"},p50,p99,quads);
+        }
+    }
+}

@@ -52,7 +52,7 @@ pub(super) fn draw(ui: &mut Ui, gpu: &Gpu, p: &Player, time: f32) -> f32 {
     }
     // The overlap sits in front of neighbouring item shadows.
     selector(ui, active, u);
-    if p.mode == Mode::Wander { pips::draw(ui, p, r, u, time) } else { r.y - 4.0 * u }
+    if p.mode == Mode::Wander { pips::draw(ui, gpu, p, r, u, time) } else { r.y - 4.0 * u }
 }
 
 fn frame(ui: &mut Ui, r: Rect, width: f32, color: Ink) {

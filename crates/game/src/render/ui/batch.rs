@@ -61,15 +61,22 @@ impl Batch {
     }
 
     pub fn pixels(&mut self, origin: Vec2, size: Vec2, colour: Ink, clip: PixelClip, glyph: Option<Vec2>) {
+        let (kind, uv) = glyph.map_or((7, Vec2::ZERO), |xy| (1, xy));
+        self.clipped(origin, size, colour, clip, kind, uv);
+    }
+
+    pub fn stamp(&mut self, origin: Vec2, size: Vec2, clip: PixelClip, uv: Vec2) {
+        self.clipped(origin, size, Ink(!0), clip, 8, uv);
+    }
+
+    #[inline]
+    fn clipped(&mut self, origin: Vec2, size: Vec2, colour: Ink, clip: PixelClip, kind: u32, uv: Vec2) {
         let start = origin.max(clip.lo);
         let end = (origin + size).min(clip.hi);
         if start.x >= end.x || start.y >= end.y || colour.0 >> 24 == 0 || self.quads.len() == MAX_ITEMS {
             return;
         }
-        let (kind, data) = match glyph {
-            Some(xy) => (1, (xy + (start - origin)).as_uvec2().to_array()),
-            None => (7, [0; 2]),
-        };
+        let data = if kind == 7 { [0; 2] } else { (uv + (start - origin)).as_uvec2().to_array() };
         self.quads.push(Quad { origin: start.to_array(), size: (end - start).to_array(), top: colour.0, kind, data });
     }
 }

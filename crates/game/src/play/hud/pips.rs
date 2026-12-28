@@ -2,7 +2,7 @@
 //! each pip empties, and the clipped edge always faces the centre of the belt.
 
 use super::{IVORY, LINE};
-use crate::render::ui::{Ink, Rect, Ui};
+use crate::render::{gpu::Gpu, ui::{Ink, Rect, StampKey, Ui}};
 use fellspar_core::block::id;
 use fellspar_core::player::{MAX_BREATH, MAX_HEALTH, MAX_HUNGER, Player};
 use glam::{Vec2, vec2};
@@ -109,8 +109,7 @@ const EMPTY: Palette = [
     Ink::rgb(0x302621), Ink::rgb(0x645649), Ink::rgb(0x493E36),
 ];
 
-fn pip(ui: &mut Ui, at: Vec2, u: f32, rows: &Pattern, shades: &Palette, fill: f32) {
-    let end = (fill.clamp(0.0, 1.0) * 14.0).round() as usize;
+fn runs(at: Vec2, u: f32, rows: &Pattern, shades: &Palette, end: usize, emit: &mut dyn FnMut(Rect, Ink)) {
     for (y, row) in rows.iter().enumerate() {
         let color = |x: usize| match row[x] {
             b'.' => Ink(0),
@@ -129,7 +128,7 @@ fn pip(ui: &mut Ui, at: Vec2, u: f32, rows: &Pattern, shades: &Palette, fill: f3
             }
             if c != Ink(0) {
                 let r = Rect::new(at.x + start as f32 * u, at.y + y as f32 * u, (x - start) as f32 * u, u);
-                ui.rect(r, c);
+                emit(r, c);
             }
         }
     }
@@ -139,7 +138,14 @@ fn halves(value: f32, max: f32) -> f32 {
     (value.clamp(0.0, max) * (20.0 / max)).ceil() * 0.5
 }
 
-pub(super) fn draw(ui: &mut Ui, p: &Player, tray: Rect, u: f32, time: f32) -> f32 {
+fn pip(ui: &mut Ui, gpu: &Gpu, slot: usize, at: Vec2, u: f32, shape: usize, shades: &Palette, fill: f32) {
+    let rows = [&HEART, &ROAST, &BITTEN, &COAT, &BUBBLE][shape];
+    let end = (fill.clamp(0.0, 1.0) * 14.0).round() as usize;
+    let key = StampKey { at, unit: u, variant: (shape * 16 + end) as u16, palette: *shades };
+    ui.pixel_stamp(gpu, slot, key, |emit| runs(at, u, rows, shades, end, emit));
+}
+
+pub(super) fn draw(ui: &mut Ui, gpu: &Gpu, p: &Player, tray: Rect, u: f32, time: f32) -> f32 {
     let hearts = halves(p.health, MAX_HEALTH);
     let meals = halves(p.hunger, MAX_HUNGER);
     let guard = p.guard() * 10.0;
@@ -160,19 +166,19 @@ pub(super) fn draw(ui: &mut Ui, p: &Player, tray: Rect, u: f32, time: f32) -> f3
         let left = tray.x + step * 15.0 * u;
         let right = tray.x + tray.w - (14.0 + step * 15.0) * u;
         let jump = if hit > 0.55 || (pulse > 0.60 && step < hearts) { u } else { 0.0 };
-        pip(ui, vec2(left, y - jump), u, &HEART, &red, hearts - step);
+        pip(ui, gpu, i * 4, vec2(left, y - jump), u, 0, &red, hearts - step);
         let shake = if p.hunger <= MAX_HUNGER * 0.25 && (time * 6.0 - step * 0.8).sin() > 0.78 { u } else { 0.0 };
         let portion = meals - step;
-        let roast = if portion == 0.5 { &BITTEN } else { &ROAST };
-        pip(ui, vec2(right, y - shake), u, roast, &GLAZE, portion.ceil());
+        let roast = if portion == 0.5 { 2 } else { 1 };
+        pip(ui, gpu, i * 4 + 1, vec2(right, y - shake), u, roast, &GLAZE, portion.ceil());
         if guard > 0.0 {
-            pip(ui, vec2(left, above), u, &COAT, &STEEL, guard - step);
+            pip(ui, gpu, i * 4 + 2, vec2(left, above), u, 3, &STEEL, guard - step);
         }
         if air {
             let remaining = breath - step;
             let pop = if remaining > 0.0 && remaining < 0.25 { u } else { 0.0 };
             let glass = if remaining > 0.0 { &bubbles } else { &spent };
-            pip(ui, vec2(right, above - pop), u, &BUBBLE, glass, 1.0);
+            pip(ui, gpu, i * 4 + 3, vec2(right, above - pop), u, 4, glass, 1.0);
         }
     }
     if guard > 0.0 || air { above } else { y }
