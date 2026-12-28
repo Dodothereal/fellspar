@@ -1,6 +1,7 @@
 use super::*;
 use fellspar_core::chunk::{Blocks, CS2, Column, Light, Y_MIN};
 use fellspar_core::world::Loaded;
+use fellspar_core::worldgen::column::generate;
 use std::fs;
 
 fn settings() -> Settings {
@@ -401,4 +402,32 @@ fn birds_above_the_lens_remain_visible_to_the_lake() {
     set.reflections = 1;
     s.populate(&mut stage, &scene, 16.0 / 9.0, false, None, &set);
     assert_eq!(stage.world_end, 0);
+}
+
+#[test]
+fn reopening_edited_realm_rebuilds_saved_horizon_from_disk() {
+    use fellspar_core::chunk::{vi, section_of, Y_MAX};
+    let dir = std::env::temp_dir().join(format!("fellspar-index-land-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let set = settings();
+    for dimension in [Dimension::Surface, Dimension::Cinder, Dimension::Aether] {
+        let path = dir.join(dimension.name());
+        let vault = Vault::in_dimension(&path, dimension).unwrap();
+        let world = World::in_dimension(2026, dimension);
+        let p = ColPos::new(9, -11);
+        let mut c = generate(&world.generator, p);
+        let y = Y_MAX - 2;
+        let s = section_of(y).unwrap();
+        Arc::make_mut(&mut c.blocks[s]).set(vi(2, (y & 31) as usize, 5), id::FELT_RED);
+        vault.store(&c, 1 << s);
+        let mut sim = Sim::new(world, Player::new(DVec3::new(0.5, 120.0, 0.5), Mode::Shape));
+        vault.save("Horizon", 2026, &mut sim).unwrap();
+        drop(vault);
+
+        let game = Session::open(&path, &set).unwrap();
+        let (indexed, line) = game.built.as_ref().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(indexed, p);
+        assert_eq!((line.top[5 * 32 + 2], line.block[5 * 32 + 2]), ((y + 1) as i16, id::FELT_RED as u8));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

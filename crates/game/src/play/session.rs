@@ -21,7 +21,6 @@ use fellspar_core::tex::Tex;
 use fellspar_core::world::World;
 use fellspar_core::chunk::ColPos;
 use fellspar_core::worldgen::{Dimension, Generator};
-use fellspar_core::worldgen::column::generate;
 use fellspar_core::worldgen::far::Skyline;
 use fellspar_core::worldgen::surface::{Biome, surface};
 use glam::{DVec3, Mat4, Quat, Vec2, Vec3, Vec4, vec2, vec3};
@@ -217,9 +216,7 @@ impl Session {
             let mut list = vault.edited_columns();
             list.sort_by_key(|p| ((p.x - at.x) as i64).pow(2) + ((p.z - at.z) as i64).pow(2));
             for p in list {
-                let mut c = generate(&g, p);
-                if vault.try_apply(&mut c).is_err() { continue; }
-                if let Some(k) = Skyline::of(&g, &c) {
+                if let Ok(Some(k)) = Skyline::from_saved(&g, p, |c| vault.try_apply(c)) {
                     // The world was closed: stop quietly.
                     if send.send((p, k)).is_err() {
                         return;
