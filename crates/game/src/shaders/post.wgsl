@@ -37,7 +37,7 @@ fn squash(c: vec3<f32>) -> vec3<f32> { return c / (1.0 + lum(c)); }
 fn unsquash(c: vec3<f32>) -> vec3<f32> { return c / max(1.0 - lum(c), 1e-4); }
 
 // Sharper than bilinear history lookup, five taps.
-fn history(uv: vec2<f32>, subject: bool) -> vec4<f32> {
+fn history(uv: vec2<f32>, subject: bool, water: bool) -> vec4<f32> {
     let size = F.viewport.xy;
     let p = uv * size;
     let c = floor(p - 0.5) + 0.5;
@@ -64,7 +64,12 @@ fn history(uv: vec2<f32>, subject: bool) -> vec4<f32> {
     // Keep the depth tag free of the cubic filter's negative lobes.
     // Reject a landscape sample if any tap touched a hand or animal.
     let outer = max(max(left.a, right.a), max(up.a, down.a));
-    let tag = select(max(center.a, outer), center.a, subject);
+    let ordinary_tag = select(max(center.a, outer), center.a, subject);
+    // Water is the highest semantic tag. All five filtered RGBA taps
+    // (including the outer lobes) must cover water; even a centre on
+    // water cannot safely mix the colour of an old hand or dry bank.
+    let water_tag = min(center.a, min(min(left.a, right.a), min(up.a, down.a)));
+    let tag = select(ordinary_tag, water_tag, water);
     return vec4<f32>(max(s.rgb / s.w, vec3<f32>(0.0)), tag);
 }
 
@@ -130,7 +135,7 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
         if q.w <= 0.0 || any(here < vec2<f32>(0.0)) || any(here > vec2<f32>(1.0)) {
             valid = false;
         } else {
-            prev = history(here, tag > 0.0);
+            prev = history(here, tag > 0.0, water);
             let speed = length((here - i.uv) * F.viewport.xy);
             if grip > 0.0 {
                 let expected = q.z / q.w;
@@ -146,7 +151,7 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
         // hand or creature behind it. Retain the proven original temporal
         // weighting within water itself: a more aggressive response
         // creates new shimmer even with a perfectly current mirror.
-        valid = valid && prev.a > 2.75;
+        valid = valid && prev.a >= 3.0;
     } else if moving {
         // Keep a short history on moving plumage and fur, only when
         // the centre tap still covers the subject (not a water surface).
