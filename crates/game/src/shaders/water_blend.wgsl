@@ -1,5 +1,4 @@
-@fragment
-fn fs_blend(i: WOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+fn blend_color(i: WOut, front: bool) -> vec4<f32> {
     let rel = rel_of(i.pos);
     let layer = i.id & 1023u;
     let face = i.id >> 10u;
@@ -34,4 +33,24 @@ fn fs_blend(i: WOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let view = normalize(rel);
     let a = clamp(col.a + sq(sq(1.0 - abs(dot(view, s.normal)))) * 0.35, 0.0, 1.0);
     return vec4<f32>(c * a, a);
+}
+
+@fragment
+fn fs_blend(i: WOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return blend_color(i, front);
+}
+
+// A reflective/refractive surface cannot use the opaque floor's motion.
+// Mark real water, while glass and ice leave the underlying semantic mask
+// alone. Premultiplied blending makes alpha=0 preserve the previous byte.
+struct BlendTracked {
+    @location(0) color: vec4<f32>,
+    @location(1) marker: vec4<f32>,
+}
+
+@fragment
+fn fs_blend_track(i: WOut, @builtin(front_facing) front: bool) -> BlendTracked {
+    let c = blend_color(i, front);
+    let water = (i.id & 1023u) == LAYER_WATER;
+    return BlendTracked(c, select(vec4<f32>(0.0), vec4<f32>(0.25, 0.0, 0.0, 1.0), water));
 }

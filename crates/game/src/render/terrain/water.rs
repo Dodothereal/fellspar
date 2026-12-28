@@ -36,6 +36,7 @@ impl Level {
 pub(super) enum Pool {
     #[default]
     Dry,
+    Sides,
     Flat(Level),
     Layers(Box<[Level]>),
 }
@@ -46,9 +47,12 @@ impl Pool {
     pub fn from_mesh(mesh: &SectionMesh, node: Node, sy: i32) -> Self {
         let scale = (1 << node.level) as f32 * 0.125;
         let mut first = Level::default();
+        let mut water = false;
         let mut rest = Vec::<Level>::new();
         for q in &mesh.quads[mesh.start[G_BLEND] as usize..] {
-            if q.face() != 2 || q.tex() != Tex::Water as u32 { continue; }
+            if q.tex() != Tex::Water as u32 { continue; }
+            water = true;
+            if q.face() != 2 { continue; }
             let [x, y, z] = q.origin();
             let height = (sy * node.size()) as f32 + y as f32 * scale
                 - if node.level > 0 { 0.125 } else { 0.0 };
@@ -72,15 +76,17 @@ impl Pool {
             level.min = level.min.min(min);
             level.max = level.max.max(max);
         }
-        if first.area == 0.0 { return Self::Dry; }
+        if first.area == 0.0 { return if water { Self::Sides } else { Self::Dry }; }
         if rest.is_empty() { return Self::Flat(first); }
         rest.push(first);
         Self::Layers(rest.into_boxed_slice())
     }
 
+    pub(super) fn has_water(&self) -> bool { !matches!(self, Self::Dry) }
+
     fn levels(&self) -> &[Level] {
         match self {
-            Self::Dry => &[],
+            Self::Dry | Self::Sides => &[],
             Self::Flat(level) => std::slice::from_ref(level),
             Self::Layers(levels) => levels,
         }

@@ -325,8 +325,8 @@ pub struct Renderer {
     target_layouts: TargetLayouts,
     opaque: ScenePipelines,
     cutout: ScenePipelines,
-    blend: [wgpu::RenderPipeline; 2],
-    contact: wgpu::RenderPipeline,
+    blend: [[wgpu::RenderPipeline; 2]; 2],
+    contact: [wgpu::RenderPipeline; 2],
     reflect_land: wgpu::RenderPipeline,
     window_land: wgpu::RenderPipeline,
     reflect_sky: wgpu::RenderPipeline,
@@ -494,30 +494,35 @@ impl Renderer {
         let back = Some(wgpu::Face::Back);
         let opaque = scene_pipelines(&gpu, |targets| make(Pipe { label: "opaque", module: &terrain_mod, groups: &world, vs: "vs_main", fs: Some("fs_opaque"), targets, depth: Some((C::GreaterEqual, true, none)), cull: back }));
         let cutout = scene_pipelines(&gpu, |targets| make(Pipe { label: "cutout", module: &terrain_mod, groups: &world, vs: "vs_cut", fs: Some("fs_cutout"), targets, depth: Some((C::GreaterEqual, true, none)), cull: None }));
-        let contact = make_with_input(Pipe {
+        let blend_targets = [color_target(gpu.scene_format(), Some(premul)),
+            color_target(Fmt::R8Unorm, Some(premul))];
+        let contact_targets = [blend_targets[0].clone(), Some(wgpu::ColorTargetState {
+            format: Fmt::R8Unorm, blend: None, write_mask: wgpu::ColorWrites::NONE,
+        })];
+        let contact = [false, true].map(|track| make_with_input(Pipe {
             label: "ground contacts",
             module: &water_mod,
             groups: &[Some(&frame_layout), Some(&land_layout), Some(&contact_layout)],
             vs: "vs_contact",
             fs: Some("fs_contact"),
-            targets: &[color_target(gpu.scene_format(), Some(premul))],
+            targets: &contact_targets[..1 + track as usize],
             depth: Some((C::LessEqual, false, none)),
             cull: Some(wgpu::Face::Front),
         }, &[Some(wgpu::VertexBufferLayout {
             array_stride: size_of::<actors::Contact>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-        })]);
-        let blend = [&water_mod, &water_below].map(|module| make(Pipe {
-            label: "blend",
+        })]));
+        let blend = [&water_mod, &water_below].map(|module| [false, true].map(|track| make(Pipe {
+            label: if track { "blend with water motion tag" } else { "blend" },
             module,
             groups: &[Some(&frame_layout), Some(&land_layout), Some(&water_layout)],
             vs: "vs_blend",
-            fs: Some("fs_blend"),
-            targets: &[color_target(gpu.scene_format(), Some(premul))],
+            fs: Some(if track { "fs_blend_track" } else { "fs_blend" }),
+            targets: &blend_targets[..1 + track as usize],
             depth: Some((C::GreaterEqual, false, none)),
             cull: None,
-        }));
+        })));
         let sky_pipe = scene_pipelines(&gpu, |targets| make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), targets, depth: Some((C::GreaterEqual, false, none)), cull: None }));
         let reflect_land = make(Pipe { label: "shore", module: &mirror_mod, groups: &world, vs: "vs_reflect", fs: Some("fs_reflect"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
         let window_land = make(Pipe { label: "Snell window", module: &mirror_mod, groups: &world, vs: "vs_window", fs: Some("fs_window"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
@@ -854,8 +859,8 @@ impl Renderer {
         let mut hand = HandData { proj: perspective(62f32.to_radians(), w as f32 / h as f32, 0.05), to_world: look.inverse() }.framed(stage.hand_aim);
         data.hand_reproject = hand.track(jit, stage, &mut self.last_grip);
         if stage.grip.is_some() { data.frame_index[3] |= 8; }
-        let tracking = self.quality.taa && stage.world_end > 0;
-        if tracking { data.frame_index[3] |= stage.world_end << 8; }
+        let actor_tracking = self.quality.taa && stage.world_end > 0;
+        if actor_tracking { data.frame_index[3] |= stage.world_end << 8; }
         self.actors.upload(&self.gpu, stage, &hand);
 
         // Shadows cover a wider lens, including the guard band for mirror
@@ -885,6 +890,9 @@ impl Renderer {
         let shafts = self.quality.sunbeams && scene.submerged == 1 && scene.immersion < 64.0
             && sky.sun.y > 0.0 && sky.light.length_squared() > 0.001 && data.light_color.w > 0.0;
         if shafts { data.frame_index[3] |= 32; }
+        let water_tracking = self.quality.taa && lists.has_water;
+        if water_tracking { data.frame_index[3] |= 64; }
+        let tracking = actor_tracking || water_tracking;
         self.gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&data));
         if self.land_generation != self.terrain.generation {
             self.land_generation = self.terrain.generation;
@@ -893,7 +901,7 @@ impl Renderer {
 
         self.spent[1] = began.elapsed().as_secs_f32() * 1e3;
         let began = std::time::Instant::now();
-        let frame = self.encode(&lists, &redraw, residents, tracking, shafts, scene.submerged == 1, out);
+        let frame = self.encode(&lists, &redraw, residents, tracking, water_tracking, shafts, scene.submerged == 1, out);
         self.redraws = redraw;
         self.spent[2] = began.elapsed().as_secs_f32() * 1e3;
         self.frame = self.frame.wrapping_add(1);
@@ -901,7 +909,7 @@ impl Renderer {
         frame
     }
 
-    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, shafts: bool, below: bool, out: &wgpu::TextureView) -> Frame {
+    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, water_tracking: bool, shafts: bool, below: bool, out: &wgpu::TextureView) -> Frame {
         let g = &self.gpu;
         let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let set = self.timing.as_ref().filter(|t| self.measure && t.busy.lock().unwrap().is_none()).map(|t| &t.set);
@@ -1026,9 +1034,11 @@ impl Renderer {
         }
         let blend = lists.blend.count > 0 || self.actors.contact_count > 0;
         if blend {
+            let colors = [color(&t.hdr_view, wgpu::LoadOp::Load),
+                color(&t.moving, wgpu::LoadOp::Load)];
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blend"),
-                color_attachments: &[color(&t.hdr_view, wgpu::LoadOp::Load)],
+                color_attachments: &colors[..1 + water_tracking as usize],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &t.depth, depth_ops: None, stencil_ops: None }),
                 timestamp_writes: rstamp(Some(6), Some(7)),
                 occlusion_query_set: None,
@@ -1040,13 +1050,13 @@ impl Renderer {
                 // A dry scene discards its background texture. Don't bind
                 // it here and force a full-size initialization just for feet.
                 p.set_bind_group(2, &t.contact_bind, &[]);
-                p.set_pipeline(&self.contact);
+                p.set_pipeline(&self.contact[water_tracking as usize]);
                 self.actors.draw_contacts(&mut p);
             }
             if lists.blend.count > 0 {
                 p.set_bind_group(2, &t.water_bind, &[]);
                 p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
-                p.set_pipeline(&self.blend[below as usize]);
+                p.set_pipeline(&self.blend[below as usize][water_tracking as usize]);
                 quads(&mut p, lists.blend);
             }
         }
