@@ -90,45 +90,77 @@ impl Particles {
     /// Rain or snow around the camera. Each drop is a function of time.
     pub fn weather(&self, stage: &mut Stage, w: &World, eye: DVec3, clock: f32, [rain, snow]: [f32; 2], face: Quat) {
         let amount = rain.max(snow) * self.density;
-        if amount < 0.03 {
-            return;
-        }
+        if amount < 0.03 { return; }
         let flakes = snow > rain;
         let count = (amount * if flakes { 900.0 } else { 800.0 }) as i32;
         let layer = skin_layer(if flakes { Skin::Puff } else { Skin::Plain });
         let forward = face * Vec3::NEG_Z;
         let old_light = stage.light;
         stage.light = Vec4::X;
-        // Drops stay put in the world as the camera moves past them.
-        let wrap = |v: f64, f: f32| {
-            let base = f as f64 * 34.0;
-            base + ((v - base) / 34.0).round() * 34.0
-        };
-        for i in 0..count {
-            let h = mix(i, 11, 0, 0x5EA5);
-            let f = unit(h.rotate_left(5));
-            let speed = if flakes { 1.6 + f * 0.9 } else { 17.0 + f * 5.0 };
+        // All flakes in a frame share the same camera-facing basis.
+        let basis = if flakes { Mat4::from_quat(face) } else { Mat4::IDENTITY };
+        let wrap = |v: f64, base: f64| base + ((v - base) / 34.0).round() * 34.0;
+        let mut emit = |i: usize, seed: &WeatherSeed| {
             let drift = if flakes { (clock * 0.7 + i as f32).sin() as f64 * 0.8 } else { 0.0 };
-            let x = wrap(eye.x, unit(h)) + drift;
-            let z = wrap(eye.z, unit(h.rotate_left(11))) + drift * 0.6;
-            let fall = (clock * speed + unit(h.rotate_left(19)) * 34.0) as f64;
-            let y = eye.y + 13.0 - (fall + eye.y).rem_euclid(26.0);
+            let x = wrap(eye.x, seed.x) + drift;
+            let z = wrap(eye.z, seed.z) + drift * 0.6;
+            let speed = if flakes { seed.snow_speed } else { seed.rain_speed };
+            let fall = (clock * speed + seed.height) as f64;
+            let y = eye.y + 13.0 - wrap_height(fall + eye.y);
             let rel = (DVec3::new(x, y, z) - eye).as_vec3();
             let depth = rel.dot(forward);
             if depth <= 0.35 || y < w.sky_at(x.floor() as i32, z.floor() as i32) as f64 {
-                continue;
+                return;
             }
+            stage.at = basis;
+            stage.at.w_axis = rel.extend(1.0);
             if flakes {
-                stage.at = Mat4::from_rotation_translation(face, rel);
-                let size = (0.035 + f * 0.035).min((depth - 0.35) * 0.015);
+                let size = seed.snow_size.min((depth - 0.35) * 0.015);
                 stage.card(Vec3::ZERO, glam::Vec2::splat(size), layer, rgb(0xE2EFFF));
             } else {
-                stage.at = Mat4::from_translation(rel);
                 let size = vec3(0.012, 0.62, 0.012) * ((depth - 0.35) * 0.22).min(1.0);
                 stage.push(Vec3::ZERO, size, all_faces(layer), rgb(0xA8C8DC), Vec4::ZERO, 0);
             }
-        }
+        };
+        let seeds = weather_seeds();
+        for (i, seed) in seeds.iter().take(count.max(0) as usize).enumerate() { emit(i, seed); }
+        // A modified save can carry a storm strength above the normal range.
+        // Generate the uncommon tail exactly as before rather than capping it.
+        for i in seeds.len() as i32..count { emit(i as usize, &weather_seed(i)); }
         stage.at = Mat4::IDENTITY;
         stage.light = old_light;
     }
+}
+
+struct WeatherSeed {
+    x: f64, z: f64, height: f32, snow_speed: f32, rain_speed: f32, snow_size: f32,
+}
+
+fn weather_seeds() -> &'static [WeatherSeed; 900] {
+    static SEEDS: std::sync::OnceLock<Box<[WeatherSeed; 900]>> = std::sync::OnceLock::new();
+    SEEDS.get_or_init(|| Box::new(std::array::from_fn(|i| weather_seed(i as i32))))
+}
+
+fn weather_seed(i: i32) -> WeatherSeed {
+    let h = mix(i, 11, 0, 0x5EA5);
+    let f = unit(h.rotate_left(5));
+    WeatherSeed {
+        x: unit(h) as f64 * 34.0, z: unit(h.rotate_left(11)) as f64 * 34.0,
+        height: unit(h.rotate_left(19)) * 34.0, snow_speed: 1.6 + f * 0.9,
+        rain_speed: 17.0 + f * 5.0, snow_size: 0.035 + f * 0.035,
+    }
+}
+
+/// Exact x.rem_euclid(26.0) without a libm remainder call in ordinary worlds.
+/// The integral product is exact below 2^48 and subtraction is exact by
+/// Sterbenz; guard a quotient rounded over a multiple before fixing the sign.
+#[inline]
+pub(super) fn wrap_height(x: f64) -> f64 {
+    if x.abs() >= (1u64 << 48) as f64 || !x.is_finite() { return x.rem_euclid(26.0); }
+    let mut r = x - (x / 26.0).trunc() * 26.0;
+    if x > 0.0 && r < 0.0 { r += 26.0; }
+    if x < 0.0 && r > 0.0 { r -= 26.0; }
+    // Preserve the sign of -0 % 26 and of exact negative multiples.
+    if r == 0.0 { return 0.0f64.copysign(x); }
+    if r < 0.0 { r + 26.0 } else { r }
 }
