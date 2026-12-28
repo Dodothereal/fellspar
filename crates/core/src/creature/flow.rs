@@ -3,12 +3,16 @@
 
 use super::{DVec3, World, id, reg};
 use crate::block::{Model, Shape, State, id_of};
-use crate::chunk::{Blocks, CS, CS2, section_of, vi};
+use crate::chunk::{Blocks, CS, CS2, ColPos, Column, section_of, vi};
 use std::collections::VecDeque;
+use std::sync::{Arc, Weak};
 
 const SIDE: i32 = 64;
 const HEIGHT: i32 = 24;
 const AREA: usize = (SIDE * SIDE) as usize;
+// A 64-block window spans two or three columns depending on alignment.
+const SPAN: usize = (SIDE as usize - 1).div_ceil(CS) + 1;
+const INPUTS: usize = SPAN * SPAN;
 const UNREACHED: u8 = 255;
 const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
@@ -75,13 +79,14 @@ impl Profile {
 pub struct FlowField {
     origin: [i32; 3],
     routes: Vec<u8>,
+    inputs: Option<[Option<Weak<Column>>; INPUTS]>,
     columns: Vec<Profile>,
     queue: VecDeque<(i32, i32, i32)>,
 }
 
 impl Default for FlowField {
     fn default() -> Self {
-        Self { origin: [0; 3], routes: vec![UNREACHED; AREA * HEIGHT as usize], columns: vec![Profile::UNKNOWN; AREA], queue: VecDeque::new() }
+        Self { origin: [0; 3], inputs: None, routes: vec![UNREACHED; AREA * HEIGHT as usize], columns: vec![Profile::UNKNOWN; AREA], queue: VecDeque::new() }
     }
 }
 
@@ -91,7 +96,35 @@ fn column(x: i32, z: i32) -> usize {
 }
 
 impl FlowField {
+    /// Called at the same tick cadence as a full rebuild. Routes depend only
+    /// on the player's voxel and ready terrain in this footprint, not moving
+    /// creatures, light values, weather, or the player's fractional position.
+    /// A Weak owns no terrain and prevents address reuse; Arc::make_mut
+    /// dissociates it on edits even when no other strong terrain reader exists.
+    pub(crate) fn rebuild_if_changed(&mut self, w: &World, player: DVec3) -> bool {
+        let c = player.floor().as_ivec3();
+        let origin = [c.x - SIDE / 2, c.y - HEIGHT / 2, c.z - SIDE / 2];
+        let lo = ColPos::of_block(origin[0], origin[2]);
+        let hi = ColPos::of_block(origin[0] + SIDE - 1, origin[2] + SIDE - 1);
+        let current: [Option<&Arc<Column>>; INPUTS] = std::array::from_fn(|i| {
+            let pos = lo.offset((i % SPAN) as i32, (i / SPAN) as i32);
+            if pos.x > hi.x || pos.z > hi.z { return None; }
+            w.columns.get(&pos).filter(|c| c.light.is_some()).map(|c| &c.col)
+        });
+        if self.origin == origin && self.inputs.as_ref().is_some_and(|prev| {
+            prev.iter().zip(current.iter()).all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => a.as_ptr() == Arc::as_ptr(b),
+                (None, None) => true,
+                _ => false,
+            })
+        }) { return false; }
+        self.rebuild(w, player);
+        self.inputs = Some(current.map(|c| c.map(Arc::downgrade)));
+        true
+    }
+
     pub fn rebuild(&mut self, w: &World, player: DVec3) {
+        self.inputs = None;
         let c = player.floor().as_ivec3();
         self.origin = [c.x - SIDE / 2, c.y - HEIGHT / 2, c.z - SIDE / 2];
         self.routes.fill(UNREACHED);
@@ -222,6 +255,94 @@ fn profiles_match_individual_world_reads_across_sections() {
                 && !blocked(y + 1);
             assert_eq!(profile.blocked & (1 << y) != 0, blocked(y), "block at {base}+{y}");
             assert_eq!(profile.available & (1 << y) != 0, stand, "floor at {base}+{y}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod retained_tests {
+    use super::*;
+    use crate::physics::tests::stage;
+    use crate::worldgen::Dimension;
+
+    fn check(field: &mut FlowField, fresh: &mut FlowField, w: &World, p: DVec3, changed: bool) {
+        assert_eq!(field.rebuild_if_changed(w, p), changed);
+        fresh.rebuild(w, p);
+        assert_eq!(field.origin, fresh.origin);
+        assert!(field.routes == fresh.routes, "every height and navigation byte must match a cold build");
+    }
+
+    #[test]
+    fn edits_streaming_and_travel_preserve_every_route_byte() {
+        let mut w = stage(2);
+        let p = DVec3::new(0.1, 0.1, -0.1);
+        let mut field = FlowField::default();
+        let mut fresh = FlowField::default();
+        check(&mut field, &mut fresh, &w, p, true);
+        check(&mut field, &mut fresh, &w, p + DVec3::splat(0.04), false);
+        // Width is aligned on x: column +1 is outside, the other three are in.
+        w.set(33, 0, 0, id::GLASS);
+        check(&mut field, &mut fresh, &w, p, false);
+        let routes = field.routes.clone();
+        for y in 0..4 { w.set(-3, y, -10, id::BASALT); }
+        check(&mut field, &mut fresh, &w, p, true);
+        assert!(field.routes != routes);
+        let k = ColPos::of_block(-3, -10);
+        let l = w.columns.get_mut(&k).unwrap().light.take();
+        check(&mut field, &mut fresh, &w, p, true);
+        let mut old = w.columns.remove(&k).unwrap();
+        check(&mut field, &mut fresh, &w, p, false); // absent and unlit both block
+        old.light = l;
+        w.columns.insert(k, old);
+        check(&mut field, &mut fresh, &w, p, true);
+        // Replacement may have the same rev; identity, not rev, decides.
+        let mut replacement = stage(2);
+        w.columns.insert(k, replacement.columns.remove(&k).unwrap());
+        check(&mut field, &mut fresh, &w, p, true);
+        for shift in [DVec3::X, DVec3::Y, DVec3::NEG_Z, DVec3::new(-34.2, -1.0, 35.6)] {
+            check(&mut field, &mut fresh, &w, p + shift, true);
+            check(&mut field, &mut fresh, &w, p + shift, false);
+        }
+        let other = World::in_dimension(2026, Dimension::Cinder);
+        check(&mut field, &mut fresh, &other, p, true);
+        check(&mut field, &mut fresh, &other, p, false);
+        check(&mut field, &mut fresh, &w, p, true);
+        field.rebuild(&w, p + DVec3::X); // explicit uncached invocation
+        check(&mut field, &mut fresh, &w, p, true);
+    }
+
+    #[test]
+    #[ignore = "isolated paired CPU measurement"]
+    fn measure_route_updates() {
+        let w = stage(2);
+        let mut field = FlowField::default();
+        let mut fresh = FlowField::default();
+        for (scenario, stride) in [("stationary", 0), ("moving", 1), ("intermittent", 8)] {
+            for i in 0..96 {
+                let x = if stride == 0 { 0 } else { (i / stride) % 29 };
+                let p = DVec3::new(x as f64 + (i % 5) as f64 * 0.12, 0.0, -0.3);
+                field.rebuild_if_changed(&w, p);
+                fresh.rebuild(&w, p);
+                assert!(field.routes == fresh.routes);
+            }
+            for pass in 0..4 {
+                for cached in if pass % 2 == 0 { [false, true] } else { [true, false] } {
+                    let mut rebuilds = 0;
+                    let mut elapsed = Vec::new();
+                    for i in 0..256 {
+                        let x = if stride == 0 { 0 } else { (i / stride) % 29 };
+                        let p = DVec3::new(x as f64 + (i % 5) as f64 * 0.12, 0.0, -0.3);
+                        let start = std::time::Instant::now();
+                        if cached { rebuilds += usize::from(field.rebuild_if_changed(&w, p)); }
+                        else { fresh.rebuild(&w, p); rebuilds += 1; }
+                        std::hint::black_box(if cached { &field.routes } else { &fresh.routes });
+                        elapsed.push(start.elapsed().as_nanos());
+                    }
+                    let mean = elapsed.iter().sum::<u128>() as f64 / (256.0 * 1000.0);
+                    elapsed.sort_unstable();
+                    println!("routes {scenario} pass={pass} cached={cached} rebuilds={rebuilds}/256 mean_us={mean:.3} p50_us={:.3} p99_us={:.3}", elapsed[128] as f64 / 1000.0, elapsed[253] as f64 / 1000.0);
+                }
+            }
         }
     }
 }

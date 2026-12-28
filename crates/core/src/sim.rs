@@ -605,7 +605,7 @@ impl Sim {
 
     fn live(&mut self) {
         if self.tick.is_multiple_of(8) && self.creatures.iter().any(|c| c.kind.traits().hostile) {
-            self.flow.rebuild(&self.world, self.player.pos);
+            self.flow.rebuild_if_changed(&self.world, self.player.pos);
         }
         let deeds = {
             let s = Scene {
