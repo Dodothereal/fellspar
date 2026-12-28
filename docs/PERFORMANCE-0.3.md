@@ -1,4 +1,26 @@
-# Fellspar 0.3.0 on Apple M2
+# Fellspar 0.3 on Apple M2
+
+## Diving in 0.3.1
+
+Turning on **Sunbeams** added 0.23 to 0.42 ms per underwater frame across these four views. It enables a light pass at one quarter of the width and height, plus moving patterns on submerged surfaces. The pass is skipped above water, at night and at depths of 64 blocks or more. The first row shows how much timings can vary even when the pass is skipped.
+
+| View at Coral Shoals | 0.3.0 (ms) | 0.3.1 on (ms) | 0.3.1 off (ms) |
+| --- | ---: | ---: | ---: |
+| Above the water | 5.458 | 5.627 | 5.590 |
+| Among the kelp | 3.933 | 4.221 | 3.930 |
+| Just below the surface | 3.316 | 3.772 | 3.522 |
+| Looking up at the sun | 3.251 | 3.558 | 3.325 |
+| Looking across the reef | 3.814 | 4.256 | 3.840 |
+
+These are median frame times across [four pairs of runs](benchmarks/m2-shallows.csv) with World reflections on the same M2. Each run uses the optimized fast test profile at 1920 × 1080 offscreen. With streaming settled, the view rotates through 64 warmup frames and 192 timed frames, including a final GPU wait. Audio, simulation and presentation are excluded. The build order alternates by pair. Each 0.3.1 run tests Sunbeams on first, then off. Use the two 0.3.1 columns to estimate the setting's cost. The earlier build also has different seabed geometry and water shading.
+
+To repeat the current build's measurements, run the GPU test alone. It also measures the Sky reflection setting.
+
+```sh
+cargo test --profile fast --locked -p fellspar rotating_water_views -- --ignored --nocapture --test-threads=1
+```
+
+## From 0.2.0 to 0.3.0
 
 Fellspar 0.3.0 generated more terrain per second and loaded the 8 km horizon sooner in all six pairs. Median time to build that horizon fell from 490 to 380 ms. Rendering the four full-quality views was faster in five pairs, with a median paired gain of 7.6%. Walking varied between sessions, and some flights still had long stalls.
 

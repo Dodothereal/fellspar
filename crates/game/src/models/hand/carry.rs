@@ -1,5 +1,5 @@
 //! Small block models and single-pixel-thick inventory silhouettes.
-use super::{PX, Stage, grip, rx, ry};
+use super::{PX, Stage, rx, ry};
 use crate::paint::{self, brush::SIZE};
 use crate::render::actors::{EXTRUDED, WHOLE, all_faces};
 use fellspar_core::block::{Model, Shape, reg};
@@ -9,19 +9,17 @@ use glam::{Quat, Vec3, Vec4, vec3};
 use std::sync::{LazyLock, OnceLock};
 
 pub(super) fn object(s: &mut Stage, held: u16, at: Vec3, turn: Quat) {
-    // All objects meet the palm at their bottom face. Bring that face
-    // towards the thumb for shallow loads and narrow cutouts.
+    // Anchor items at the bottom of their visible silhouette.
     let shape = if held < FIRST_ITEM { reg().def(held).shape } else { Shape::Cross };
     if matches!(shape, Shape::Cross | Shape::Pad | Shape::Model(Model::Door | Model::Ladder)) {
         let layer = if held < FIRST_ITEM { reg().tex[held as usize][0] as u32 } else { paint::item_layer(held) };
         let turn = turn * ry(-0.18) * rx(-0.17);
         s.held(held, at * PX, turn, |s| sprite(s, layer));
-        grip::palm(s, at, turn, 1.8);
         return;
     }
     let size = match shape {
-        Shape::Model(Model::Lantern | Model::Switch | Model::Button) => 28.0,
-        _ => 17.0,
+        Shape::Model(Model::Lantern | Model::Switch | Model::Button) => 31.0,
+        _ => 20.0,
     };
     let depth = match shape {
         Shape::Model(Model::Button | Model::Filament) | Shape::Fence => 0.25,
@@ -31,7 +29,6 @@ pub(super) fn object(s: &mut Stage, held: u16, at: Vec3, turn: Quat) {
     let turn = turn * ry(0.35);
     let center = vec3(0.0, size * 0.5, 4.4 - size * depth * 0.5);
     s.held(held, (at + turn * center) * PX, turn, |s| s.thing(held, size * PX));
-    grip::palm(s, at, turn, 5.5);
 }
 
 struct Cutout {
@@ -73,7 +70,7 @@ impl Cutout {
 fn sprite(s: &mut Stage, layer: u32) {
     static CUTOUTS: LazyLock<Vec<OnceLock<Cutout>>> = LazyLock::new(|| (0..paint::layer_count()).map(|_| OnceLock::new()).collect());
     let icon = CUTOUTS[layer as usize].get_or_init(|| Cutout::new(layer as usize));
-    let size = 24.0 * PX;
+    let size = 26.0 * PX;
     for &uv in &icon.windows {
         let c = vec3(uv.x + uv.z * 0.5 - 0.5, icon.bottom - uv.y - uv.w * 0.5, 0.0);
         let dims = vec3(uv.z, uv.w, 1.0 / 16.0);

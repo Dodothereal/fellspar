@@ -1,4 +1,4 @@
-//! Place every new block in a single building. The columns straddle a
+//! Both coastal routes visit this building. The columns straddle a
 //! section boundary, so the deck and the glazing also exercise remeshing
 //! and light propagation across neighbouring sections after large edits.
 

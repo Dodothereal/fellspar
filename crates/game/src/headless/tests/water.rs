@@ -281,3 +281,5 @@ fn wildlife_moves_in_the_mirror_between_landscape_captures() {
         assert!(a == read_pixels(&st.renderer.gpu, &st.target), "stale actor layer");
     }
 }
+
+mod sunlight;

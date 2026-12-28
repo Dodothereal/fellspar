@@ -323,9 +323,13 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     if s.max_rough > 0.0 {
         overhangs(g, pos, &s, raw, &mut ih, lo, hi);
     }
+    // Sculpting can lower the seabed as well as raise a ridge. The
+    // water fill must start at the new minimum, or a suspended sheet
+    // of water will reflect the sand from both sides.
+    let lo = ih.iter().copied().min().unwrap() as i32;
     let hi = ih.iter().copied().max().unwrap() as i32;
     // Overhangs may arch over open air, so discount their reach.
-    let wall = ih.iter().copied().min().unwrap() - (s.max_rough * 2.0).ceil() as i16;
+    let wall = lo as i16 - (s.max_rough * 2.0).ceil() as i16;
 
     let lattice = Fields {
         a: &mut sc.tunnel_a,
@@ -925,6 +929,16 @@ mod tests {
             }
         }
         assert_eq!(a.sky[..], b.sky[..]);
+    }
+
+    #[test]
+    fn shoals_are_filled_down_to_the_sculpted_seabed() {
+        let g = Generator::new(2026);
+        let c = generate(&g, ColPos::of_block(-320, -896));
+        assert_eq!(c.get(0, -11, 0), id::SAND);
+        for y in -10..SEA {
+            assert_eq!(crate::mesh::fluid_in(c.get(0, y, 0)), Some(id::WATER), "air below water at {y}");
+        }
     }
 
     #[test]

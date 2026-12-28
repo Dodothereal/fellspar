@@ -1,3 +1,4 @@
+mod dive_bench;
 mod water;
 
 use super::*;

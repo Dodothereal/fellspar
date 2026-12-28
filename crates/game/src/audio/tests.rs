@@ -1,5 +1,6 @@
 //! Signal checks exercise the actual callback path with no host or audio device.
 use super::*;
+use fellspar_core::block::Sound;
 use fellspar_core::creature::Kind;
 
 impl Audio {
@@ -7,20 +8,122 @@ impl Audio {
     /// all takes so startup timing cannot change the first few sounds.
     pub(crate) fn offscreen() -> (Self, impl FnMut(&mut [f32])) {
         let sr = 48_000.0;
-        let dials = Arc::new(Dials::default());
+        let dials = Arc::new(Dials::new());
         let (send, recv) = sync_channel(PENDING);
         let mut mixer = Mixer::new(sr, recv, dials.clone());
         mixer.composer = Composer::new(sr, 2026);
-        let bank = Arc::new(synth::every_cue().into_iter().map(|cue| {
-            let takes: Vec<Arc<[f32]>> = (0..synth::takes(cue)).map(|k| synth::render(cue, k, sr).into()).collect();
-            (cue, OnceLock::from(takes))
-        }).collect());
+        static BANK: OnceLock<Arc<Bank>> = OnceLock::new();
+        let bank = BANK.get_or_init(|| Arc::new(synth::every_cue().into_iter().map(|cue| (cue, OnceLock::from(load_takes(cue, sr)))).collect())).clone();
         let audio = Self {
-            _stream: None, send, bank, dials, roll: 0x5EED, previous: None, foot: 1.0,
-            rate: 1.0, sample_rate: sr, last_call: None,
+            shuffles: FxHashMap::with_capacity_and_hasher(bank.len(), Default::default()),
+            _stream: None,
+            send,
+            bank,
+            dials,
+            roll: 0x5EED,
+            foot: 1.0,
+            rate: 1.0,
+            sample_rate: sr,
+            last_call: None,
         };
         (audio, move |out| mixer.fill(out, 2))
     }
+}
+
+#[test]
+fn loaded_foley_is_audible_in_the_shared_bank() {
+    let (audio, _mix) = Audio::offscreen();
+    let bytes: usize = audio.bank.values().flat_map(|slot| slot.get().unwrap()).map(|samples| std::mem::size_of_val(&**samples)).sum();
+    eprintln!("{} cues, {bytes} PCM bytes", audio.bank.len());
+    assert!(bytes < 64 * 1024 * 1024, "one-shot bank uses {bytes} bytes");
+    for (cue, slot) in audio.bank.iter() {
+        let takes = slot.get().unwrap();
+        assert!((1..=16).contains(&takes.len()));
+        for (i, wave) in takes.iter().enumerate() {
+            assert!(takes[..i].iter().all(|other| other != wave), "{cue:?} repeats take {i}");
+        }
+    }
+    // Compare the actual preloaded PCM against independently decoded audio.
+    // A synth-only fallback or an inaudible sample layer should fail here.
+    for (cue, family) in [
+        (Cue::Dive, "dive"),
+        (Cue::Surface, "emerge"),
+        (Cue::Swim, "swim"),
+        (Cue::Step(Sound::Sward), "grass"),
+        (Cue::Dig(Sound::Wood), "chop"),
+        (Cue::Draw, "draw"),
+        (Cue::Break(Sound::Glass), "shatter"),
+        (Cue::Place(Sound::Wood), "plank"),
+        (Cue::Equip, "equip"),
+        (Cue::Swing, "blade"),
+        (Cue::Shot, "bow"),
+    ] {
+        let takes = audio.bank[&cue].get().unwrap();
+        let count = foley::count(family);
+        assert!(count > 0, "missing {family} recordings");
+        for (i, wave) in takes.iter().enumerate() {
+            let source = foley::samples(family, i % count, audio.sample_rate).unwrap();
+            let dot = wave.iter().zip(&source).map(|(x, y)| x * y).sum::<f32>();
+            let source_power = source.iter().map(|x| x * x).sum::<f32>();
+            let power = wave.iter().map(|x| x * x).sum::<f32>();
+            let correlation = dot / (source_power * power).sqrt();
+            assert!(correlation > 0.50, "{cue:?} take {i}: correlation {correlation}");
+        }
+    }
+}
+
+#[test]
+fn interleaved_steps_play_every_take_without_boundary_repeats() {
+    let (mut audio, _mix) = Audio::offscreen();
+    let (send, recv) = sync_channel(PENDING);
+    audio.send = send;
+    let step = Cue::Step(Sound::Stone);
+    let bank = audio.bank.clone();
+    let takes = bank[&step].get().unwrap();
+    let mut previous = None;
+    for _ in 0..10 {
+        let mut seen = vec![false; takes.len()];
+        for _ in 0..takes.len() {
+            audio.play(Cue::Dig(Sound::Soil), 1.0, 0.0, 1.0);
+            recv.try_recv().unwrap();
+            audio.play(step, 1.0, 0.0, 1.0);
+            let v = recv.try_recv().unwrap();
+            let i = takes.iter().position(|t| Arc::ptr_eq(t, &v.data)).unwrap();
+            assert!(!seen[i]);
+            assert_ne!(previous, Some(i));
+            assert!((0.94..1.06).contains(&v.rate));
+            previous = Some(i);
+            seen[i] = true;
+        }
+    }
+    for _ in 0..3 {
+        audio.play(Cue::Chime(0), 1.0, 0.0, 1.5);
+        assert_eq!(recv.try_recv().unwrap().rate, 1.5);
+    }
+}
+
+#[test]
+fn underwater_impacts_keep_their_body_but_lose_brightness() {
+    // Measure both channels before the first room reflection. Subtract an
+    // identical, voiceless scene to isolate the direct signal from the surf.
+    let sr = 48_000.0;
+    let (mut m, send) = offline(sr);
+    let (mut reference, _send) = offline(sr);
+    let mut out = vec![0.0f32; sr as usize * 2];
+    for mixer in [&mut m, &mut reference] {
+        set(&mixer.dials.under, 1.0);
+        mixer.fill(&mut out, 2);
+    }
+    let tone = |hz: f32| -> Arc<[f32]> { (0..1920).map(|i| 0.10 * (i as f32 * std::f32::consts::TAU * hz / sr).sin()).collect() };
+    for (hz, left, right) in [(150.0, 1.0, 0.0), (6000.0, 0.0, 1.0)] {
+        send.try_send(Voice { data: tone(hz), at: 0.0, rate: 1.0, left, right, fade: None }).unwrap();
+    }
+    let mut bed = [0.0f32; 3840];
+    reference.fill(&mut bed, 2);
+    m.fill(&mut out[..bed.len()], 2);
+    let rms = |ch: usize| (out.iter().zip(&bed).skip(640 + ch).step_by(2).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / 1600.0).sqrt();
+    assert!((0.064..0.072).contains(&rms(0)));
+    assert!((0.007..0.016).contains(&rms(1)));
 }
 
 #[test]
@@ -55,7 +158,7 @@ fn herds_leave_room_for_nearby_calls_and_combat() {
 
 fn offline(sr: f32) -> (Mixer, SyncSender<Voice>) {
     let (send, recv) = sync_channel(PENDING);
-    let mut m = Mixer::new(sr, recv, Arc::default());
+    let mut m = Mixer::new(sr, recv, Arc::new(Dials::new()));
     m.composer = Composer::new(sr, 77);
     set(&m.dials.volume, 1.0);
     (m, send)
@@ -63,6 +166,54 @@ fn offline(sr: f32) -> (Mixer, SyncSender<Voice>) {
 
 fn realm(m: &Mixer, dimension: Dimension) {
     m.dials.dimension.store(dimension as u32, Ordering::Relaxed);
+}
+
+#[test]
+fn mix_sliders_isolate_foley_weather_and_music_including_reflections() {
+    let render = |music, effects, ambience, legacy| {
+        let (mut audio, mut mix) = Audio::offscreen();
+        if legacy {
+            audio.levels(0.5, music, false);
+        } else {
+            audio.mix_levels(0.5, music, effects, ambience, false);
+        }
+        audio.air(Air { rain: 0.8, cave: 0.7, ..Air::default() }, Mood::Danger);
+        audio.play(Cue::Shot, 0.6, 0.2, 1.0);
+        let mut out = vec![0.0; 48_000 * 2];
+        mix(&mut out);
+        out
+    };
+    let full = render(1.0, 1.0, 1.0, true);
+    assert!(full == render(1.0, 1.0, 1.0, false));
+    assert!(render(0.0, 0.0, 0.0, false).iter().all(|&s| s == 0.0));
+    let fx = render(0.0, 1.0, 0.0, false);
+    let air = render(0.0, 0.0, 1.0, false);
+    let score = render(1.0, 0.0, 0.0, false);
+    let balanced = render(1.0, 0.25, 0.75, false);
+    for channel in [&fx, &air, &score] {
+        assert!(channel.iter().any(|s| s.abs() > 0.001));
+    }
+    for i in 0..full.len() {
+        assert!((full[i] - (fx[i] + air[i] + score[i])).abs() < 1e-6);
+        assert!((balanced[i] - (fx[i] * 0.25 + air[i] * 0.75 + score[i])).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn muting_active_effects_and_ambience_fades_their_tails_to_silence() {
+    for (effects, ambience, end) in [(1.0, 0.0, 1300), (0.0, 1.0, 6200)] {
+        let (mut audio, mut mix) = Audio::offscreen();
+        audio.mix_levels(1.0, 0.0, effects, ambience, false);
+        audio.air(Air { rain: 1.0, cave: 1.0, under: 1.0, ..Air::default() }, Mood::Day);
+        let mut out = vec![0.0; 48_000 * 2];
+        mix(&mut out);
+        audio.play(Cue::Dive, 1.0, 0.0, 1.0);
+        mix(&mut out[..9600]);
+        audio.mix_levels(1.0, 0.0, 0.0, 0.0, false);
+        mix(&mut out);
+        assert!(out[..512].iter().any(|s| s.abs() > 0.0001));
+        assert!(out[end..].iter().all(|&s| s == 0.0));
+    }
 }
 
 #[test]

@@ -87,6 +87,8 @@ pub struct Scene {
     pub submerged: u8,
     /// Blocks to the top of the fluid column at the interpolated eye.
     pub immersion: f32,
+    /// Skylight at the waterline, used for shafts without shadow maps.
+    pub water_sky: f32,
     pub exposure: f32,
     pub night_fill: f32,
     pub horizon: f32,
@@ -112,6 +114,7 @@ impl Default for Scene {
             flash: 0.0,
             submerged: 0,
             immersion: 0.0,
+            water_sky: 1.0,
             exposure: 1.0,
             night_fill: 0.0,
             horizon: 8192.0,
@@ -128,6 +131,7 @@ impl Scene {
         let p = self.eye.floor().as_ivec3();
         self.submerged = 0;
         self.immersion = 0.0;
+        self.water_sky = 1.0;
         if let Some((fluid, mut top)) = fluid_top(world, p.x, p.y, p.z).filter(|(_, top)| *top > self.eye.y) {
             self.submerged = if fluid == id::WATER { 1 } else { 2 };
             // The liquid is optically opaque beyond this point. Bound the
@@ -138,6 +142,16 @@ impl Scene {
                     let Some((id::WATER, next)) = fluid_top(world, p.x, y, p.z) else { break };
                     top = next;
                 }
+                // A roof directly over a pool can occlude its entire surface.
+                // Sample above the water, where depth hasn't attenuated the sun.
+                // Interpolate across cell centres to avoid a flash at each edge.
+                let pos = self.eye - DVec3::splat(0.5);
+                let cell = pos.floor().as_ivec3();
+                let frac = (pos - pos.floor()).as_vec3();
+                let light = |x, z| (world.light_at(x, top.ceil() as i32, z) & 15) as f32 / 15.0;
+                let row = |z| light(cell.x, z) * (1.0 - frac.x) + light(cell.x + 1, z) * frac.x;
+                let sky = row(cell.z) * (1.0 - frac.z) + row(cell.z + 1) * frac.z;
+                self.water_sky = sky * sky;
             }
             self.immersion = (top - self.eye.y) as f32;
         }
@@ -172,6 +186,8 @@ pub struct Quality {
     pub cascades: usize,
     pub taa: bool,
     pub bloom: bool,
+    /// Integrate sunlight through the water between the eye and the scene.
+    pub sunbeams: bool,
     /// 0 sky only, 1 screen-space, 2 mirrored landscape.
     pub reflections: u8,
     /// Internal resolution relative to the output.
@@ -180,7 +196,7 @@ pub struct Quality {
 
 impl Default for Quality {
     fn default() -> Self {
-        Quality { shadow_size: 2048, cascades: 4, taa: true, bloom: true, reflections: 2, scale: 1.0 }
+        Quality { shadow_size: 2048, cascades: 4, taa: true, bloom: true, sunbeams: true, reflections: 2, scale: 1.0 }
     }
 }
 
@@ -220,6 +236,7 @@ struct Targets {
     window: wgpu::TextureView,
     reflected_actors: wgpu::TextureView,
     reflected_depth: wgpu::TextureView,
+    shafts: wgpu::TextureView,
     taa_bind: [[wgpu::BindGroup; 2]; 2],
     /// By source: either history buffer, or the raw scene.
     down_bind: [Vec<wgpu::BindGroup>; 3],
@@ -316,6 +333,7 @@ pub struct Renderer {
     sky_pipe: ScenePipelines,
     shadow_pipe: wgpu::RenderPipeline,
     shadow_cut: wgpu::RenderPipeline,
+    shafts: wgpu::RenderPipeline,
     taa: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
     up: wgpu::RenderPipeline,
@@ -492,6 +510,7 @@ impl Renderer {
         let shadow_cut = make(Pipe { label: "shadow cutout", module: &shadow_mod, groups: &caster, vs: "vs_shadow_cut", fs: Some("fs_shadow_cut"), targets: &[], depth: Some((C::Less, true, slope)), cull: None });
         let post_groups = [Some(&frame_layout), Some(&post_layout)];
         let post = |label, fs, fmt, blend| make(Pipe { label, module: &post_mod, groups: &post_groups, vs: "vs_full", fs: Some(fs), targets: &[color_target(fmt, blend)], depth: None, cull: None });
+        let shafts = post("submerged sunlight", "fs_shafts", HDR, None);
         let taa = post("taa", "fs_taa", HDR, None);
         let down = post("bloom down", "fs_down", HDR, None);
         let additive = wgpu::BlendState {
@@ -594,6 +613,7 @@ impl Renderer {
             sky_pipe,
             shadow_pipe,
             shadow_cut,
+            shafts,
             taa,
             down,
             up,
@@ -630,7 +650,7 @@ impl Renderer {
             self.frame_bind = bind_frame(&self.gpu, &self.frame_layout, &self.frame_buf, &self.shadow_map, &self.shadow_smp, &self.noise_view, &self.noise_smp);
         }
         let offscreen_changed = self.quality.scale != q.scale || self.quality.bloom != q.bloom || self.quality.taa != q.taa
-            || (self.quality.reflections == 2) != (q.reflections == 2);
+            || self.quality.sunbeams != q.sunbeams || (self.quality.reflections == 2) != (q.reflections == 2);
         self.quality = q;
         if offscreen_changed { self.resize(width, height); }
         self.cut();
@@ -769,7 +789,7 @@ impl Renderer {
             cam_frac: v(cam_frac, scene.clock),
             sun_dir: v(sky.sun, sky.day),
             light_dir: v(sky.light_dir, if on { sky.shadow } else { 1.0 }),
-            light_color: v(sky.light, 0.0),
+            light_color: v(sky.light, if count == 0 { scene.water_sky } else { 1.0 }),
             moon_a: v(sky.moon_a, 0.205),
             moon_b: v(sky.moon_b, 0.118),
             zenith: v(sky.zenith, 0.0),
@@ -827,6 +847,9 @@ impl Renderer {
         self.mirror.uniforms(scene, &mut data, lists.reflection.is_some(), lists.window.is_some());
         let residents = if lists.local_water && data.cam_block[3] == 2 { stage.world_end } else { 0 };
         if residents != 0 { data.frame_index[3] |= 4; }
+        let shafts = self.quality.sunbeams && scene.submerged == 1 && scene.immersion < 64.0
+            && sky.sun.y > 0.0 && sky.light.length_squared() > 0.001 && data.light_color.w > 0.0;
+        if shafts { data.frame_index[3] |= 32; }
         self.gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&data));
         if self.land_generation != self.terrain.generation {
             self.land_generation = self.terrain.generation;
@@ -835,7 +858,7 @@ impl Renderer {
 
         self.spent[1] = began.elapsed().as_secs_f32() * 1e3;
         let began = std::time::Instant::now();
-        let frame = self.encode(&lists, &redraw, residents, tracking, out);
+        let frame = self.encode(&lists, &redraw, residents, tracking, shafts, out);
         self.redraws = redraw;
         self.spent[2] = began.elapsed().as_secs_f32() * 1e3;
         self.frame = self.frame.wrapping_add(1);
@@ -843,7 +866,7 @@ impl Renderer {
         frame
     }
 
-    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, out: &wgpu::TextureView) -> Frame {
+    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, shafts: bool, out: &wgpu::TextureView) -> Frame {
         let g = &self.gpu;
         let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let set = self.timing.as_ref().filter(|t| self.measure && t.busy.lock().unwrap().is_none()).map(|t| &t.set);
@@ -1011,8 +1034,13 @@ impl Renderer {
         let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         // Without smoothing the scene goes straight to the finishing pass.
         let raw = !self.quality.taa;
+        if shafts {
+            // Only depth and frame uniforms are read. Reuse the scene's
+            // existing post bindings without referencing the output.
+            full(&mut enc, "submerged sunlight", &t.shafts, clear, &self.shafts, &t.taa_bind[0][cur], rstamp(Some(8), None));
+        }
         if !raw {
-            full(&mut enc, "taa", &t.history[cur], clear, &self.taa, &t.taa_bind[tracking as usize][cur], rstamp(Some(8), None));
+            full(&mut enc, "taa", &t.history[cur], clear, &self.taa, &t.taa_bind[tracking as usize][cur], rstamp((!shafts).then_some(8), None));
         }
         let from = if raw { 2 } else { cur };
         if self.quality.bloom {
@@ -1023,7 +1051,7 @@ impl Renderer {
                 full(&mut enc, "bloom up", &t.bloom[i], wgpu::LoadOp::Load, &self.up, &t.up_bind[i], None);
             }
         }
-        full(&mut enc, "finish", out, clear, &self.finish, &t.final_bind[from], rstamp(raw.then_some(8), Some(9)));
+        full(&mut enc, "finish", out, clear, &self.finish, &t.final_bind[from], rstamp((raw && !shafts).then_some(8), Some(9)));
 
         // Read stage times back without ever waiting on them.
         let mut map = false;
@@ -1230,9 +1258,9 @@ fn upload_materials(gpu: &Gpu) -> (wgpu::TextureView, wgpu::TextureView) {
 /// Tiling fractal noise shared by clouds, water, stars and ground tint.
 fn noise_texture(gpu: &Gpu) -> wgpu::TextureView {
     const N: u32 = 512;
-    let px = paint::noise_rg(N as usize);
-    let t = gpu.target("noise", N, N, Fmt::Rg8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
-    gpu.queue.write_texture(t.as_image_copy(), &px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N * 2), rows_per_image: None }, t.size());
+    let px = paint::noise_rgba(N as usize);
+    let t = gpu.target("noise", N, N, Fmt::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+    gpu.queue.write_texture(t.as_image_copy(), &px, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(N * 4), rows_per_image: None }, t.size());
     view(&t)
 }
 
@@ -1302,12 +1330,16 @@ impl Targets {
         let sources = [&history[0], &history[1], &hdr_view];
         let down_bind = sources.map(|s| (0..bloom.len()).map(|i| bind(if i == 0 { s } else { &bloom[i - 1] }, &hdr_view)).collect());
         let up_bind = (0..bloom.len().saturating_sub(1)).map(|i| bind(&bloom[i + 1], &hdr_view)).collect();
-        let final_bind = sources.map(|s| bind(s, &bloom[0]));
+        // The finish pass can use the motion mask's slot for the light
+        // integral. The mask itself is only read in the temporal resolve.
+        let (sw, sh) = if quality.sunbeams { (w.div_ceil(4), h.div_ceil(4)) } else { (1, 1) };
+        let shafts = view(&gpu.target("water shafts", sw, sh, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
+        let final_bind = sources.map(|s| post_bind(s, &bloom[0], &shafts));
         // Post-processing flags in Frame.frame_index.w. Use the actual
         // target size, including device limits and fractional rounding.
         let sharpen = quality.taa || (w, h) != (width, height);
         let finish_flags = quality.bloom as u32 | ((sharpen as u32) << 1);
-        Targets { size: (w, h), finish_flags, background, depth, hdr_view, moving, history, bloom, water_bind, contact_bind, reflected, window, reflected_actors, reflected_depth, taa_bind, down_bind, up_bind, final_bind }
+        Targets { size: (w, h), finish_flags, background, depth, hdr_view, moving, history, bloom, water_bind, contact_bind, reflected, window, reflected_actors, reflected_depth, shafts, taa_bind, down_bind, up_bind, final_bind }
     }
 }
 

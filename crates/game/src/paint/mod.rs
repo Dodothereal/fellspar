@@ -3,7 +3,7 @@
 pub mod brush;
 mod craft;
 mod field;
-pub use field::noise_rg;
+pub use field::noise_rgba;
 pub mod items;
 mod nature;
 

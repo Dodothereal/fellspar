@@ -19,7 +19,7 @@
 
 ## Play
 
-These links point to the latest published release. This guide describes the 0.3.0 source in this checkout. See the [build instructions](#build-from-source) to play changes that have yet to ship.
+These links point to the latest published release. This guide describes the 0.3.1 source in this checkout. See the [build instructions](#build-from-source) to play changes that have yet to ship.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
@@ -43,11 +43,11 @@ Watch for grazing Brambleharts in the meadow. Keep a little distance and listen 
   <img src="docs/images/frostfox.png" width="49%" alt="A blue and white Frostfox raising its muzzle in a snowy clearing">
 </p>
 
-At the water's edge, **World** reflections show the underside of islands even when they are above the top of the screen. Underwater, look straight up for the sky. A shallow viewing angle shows reflections of the seabed. The two moons move and change phase on different schedules.
+At the water's edge, **World** reflections show the underside of islands even when they are above the top of the screen. Dive below the kelp and look up. Ripples bend the view of the sky, shafts of sunlight cross the water and bright patterns move across the seabed. At a shallow viewing angle, the underside of the surface reflects the reef.
 
 <p>
   <img src="docs/images/shoals.png" width="49%" alt="Suspended islands mirrored in the ripples above a kelp bed">
-  <img src="docs/images/surfacing.png" width="49%" alt="A view up through the surface toward the boathouse at dusk">
+  <img src="docs/images/surfacing.png" width="49%" alt="Morning light streaming through the surface above a bed of kelp">
 </p>
 
 ### Build a lakeside home
@@ -111,12 +111,14 @@ Drag the atlas to pan, scroll to zoom and right-click to place or clear a compas
 | Hide interface, diagnostics, full screen | F1, F3, F11 |
 | Pause and settings | Esc |
 
-### Tune performance and motion
+### Tune performance, motion and sound
 
 Press **Esc** and open **Settings**. The top-left FPS counter is on by default. **F3** shows more detail.
 
-- **Magnification** sets the strength of the Z lens from 1.5× to 8×. The default is 3.5×. **Hand motion** controls the idle and walking movement of the held item. **Walking sway** controls the camera.
+- **Magnification** sets the strength of the Z lens from 1.5× to 8×. The default is 3.5×. Equipped items sit on the right. Only an empty slot shows your hand. **Hand sway** adjusts idle and walking motion. **Bob** controls camera movement.
 - **Reflections** defaults to **World**. **Screen** uses scenery already in view. **Sky** is the lightest setting. Lower **Shadows** to reduce graphics work and **Full detail** to generate fewer nearby columns.
+- **Sunbeams** controls underwater light shafts and moving patterns of focused light. Turn it off to save GPU time underwater. You can still see the sky and land through the surface.
+- **Effects** adjusts footsteps, tools, wildlife and other actions. **Ambience** controls the sounds of your surroundings, including surf, wind, rain and caves. **Music** sets the score and **Master** adjusts the entire mix.
 - **Night light** brings up the ambient light on the Surface after sunset. Leave it at zero for the original dark skies or move it to 100% for the brighter nights from 0.2.0. **Brightness** adjusts the entire view.
 - **Frame limit** caps gameplay FPS. **Auto FPS** is off by default. Set a target to let the game adjust the resolution of the 3D view during sustained slowdowns. **Scale** sets the upper limit. Text and menus stay at the window's native resolution. A lower frame cap or synced display refresh limits the target.
 - **Wildlife** sets the natural spawn budget, including a reserve for night creatures. **Particles** adjusts effects such as sparks and rain.
@@ -127,7 +129,7 @@ Worlds and settings live in `%APPDATA%\Fellspar` on Windows and `~/Library/Appli
 
 When you first open a 0.1.0 or 0.2.0 world, the game makes a playable copy in `backup-v0.1.0` or `backup-v0.2.0` inside that world before upgrading it. If the name is taken by a different copy, a number is added. A failed backup stops the upgrade. Browsing the world list leaves the saves alone.
 
-Open the upgraded world with 0.3.0. Earlier versions cannot read the new animals and building materials. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds` before using the older version. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.
+Open the upgraded world with 0.3.0 or later. Earlier versions cannot read the new animals and building materials. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds` before using the older version. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.
 
 <p>
   <img src="docs/images/mirefen.jpg" width="49%" alt="Trees in the Mirefen">
@@ -136,7 +138,7 @@ Open the upgraded world with 0.3.0. Earlier versions cannot read the new animals
 
 ## Performance
 
-The [Apple M2 benchmarks](docs/PERFORMANCE-0.3.md) compare 0.3.0 with 0.2.0 at 1080p. The [full runs](docs/benchmarks/m2-horizons.csv) cover terrain generation, memory, frame rates and stalls. Two sets of walking tests, [session A](docs/benchmarks/m2-horizons-walk.csv) and [session B](docs/benchmarks/m2-horizons-walk-b.csv), cover play in all three dimensions with wildlife and the HUD. In a window, vertical sync can limit frame rate to the display refresh rate.
+The [Apple M2 benchmarks](docs/PERFORMANCE-0.3.md) measure underwater rendering in 0.3.1 and compare 0.3.0 with 0.2.0 at 1080p. The [full runs](docs/benchmarks/m2-horizons.csv) cover terrain generation, memory, frame rates and stalls. Two sets of walking tests, [session A](docs/benchmarks/m2-horizons-walk.csv) and [session B](docs/benchmarks/m2-horizons-walk-b.csv), cover play in all three dimensions with wildlife and the HUD. In a window, vertical sync can limit frame rate to the display refresh rate.
 
 ## Build from source
 
@@ -164,10 +166,11 @@ The playtest drives the game with simulated input and requires a GPU. Run `cargo
 cargo test --profile fast --locked -p fellspar playtest::walkthrough -- --ignored --test-threads=1 --nocapture
 ```
 
-Filter on `along_the_tide` for the coastal route. It begins with a natural herd on seed `2026`, then stages encounters with the other animals and builds a boathouse in a temporary world. The game runs each animal's movement, animation and sound. Use `FELLSPAR_STILLS` instead of `FELLSPAR_CAPTURE` for stills without FFmpeg.
+Replace `playtest::walkthrough` with `through_the_shallows` for a 29-second route. Mine a seam, swing a blade, draw a bow and dive through a staged shoal of fish before surfacing at the boathouse. Use `along_the_tide` for the longer coastal route. It begins with a natural herd on seed `2026`, then stages encounters with the other animals and builds a boathouse in a temporary world. The game runs each animal's movement, animation and sound. Use `FELLSPAR_STILLS` instead of `FELLSPAR_CAPTURE` for stills without FFmpeg.
 
 Run the rendering, input and audio tests on a machine with a supported GPU using `cargo test --workspace --locked --profile fast -- --ignored --test-threads=1`. Rebuild the artwork in this guide with `fellspar icon assets/logo.png --size 512` and `fellspar icon assets/wordmark.png --wordmark --size 1152`.
 
 - [Core](crates/core) handles world generation, lighting, meshing, streaming, simulation and saves.
 - [Game](crates/game) contains the renderer, procedural art, audio, interface and window.
+- [Game audio](assets/audio/README.md) combines 250 original ElevenLabs sound effects and ambience takes with synthesized calls, material sounds and an adaptive score. The game plays offline.
 - [Marcellus](assets/fonts/marcellus/OFL.txt) and [Alegreya Sans](assets/fonts/alegreya-sans/OFL.txt) are bundled under the SIL Open Font License.

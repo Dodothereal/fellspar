@@ -54,7 +54,7 @@ pub fn settings(ui: &mut Ui, gpu: &Gpu, s: &mut Settings, name: &str) -> bool {
             "Draw every block in this range.",
             "Sharper edges at higher levels.",
             reflection_hint[s.reflections as usize],
-            "Add a glow around bright lights.",
+            "Glow and underwater light rays.",
             "Adjust dust and sparks.",
             "Limit natural creature spawns.",
         ]),
@@ -63,9 +63,9 @@ pub fn settings(ui: &mut Ui, gpu: &Gpu, s: &mut Settings, name: &str) -> bool {
             "Hold Z to zoom in during play.",
             "Adjust mouse sensitivity.",
             "Move the mouse up to look down.",
-            "Let the camera bob as you walk.",
-            "Adjust how much your hand sways.",
-            "Overall sound and music levels.",
+            "Set camera bob and hand sway.",
+            "Steps and strikes / wind and rain.",
+            "Master adjusts all sounds.",
         ]),
         ("Display", [
             "Auto adjusts scale to target FPS.",
@@ -98,8 +98,12 @@ pub fn settings(ui: &mut Ui, gpu: &Gpu, s: &mut Settings, name: &str) -> bool {
     if let Some(v) = ui.slider(gpu, row(0, 3), "Reflections", ["Sky", "Screen", "World"][s.reflections as usize], s.reflections as f32 / 2.0) {
         s.reflections = (v * 2.0).round() as u8;
     }
-    if ui.toggle(gpu, row(0, 4), "Bloom", s.bloom) {
+    let [bloom, sunbeams] = split_controls(row(0, 4));
+    if ui.toggle(gpu, bloom, "Bloom", s.bloom) {
         s.bloom = !s.bloom;
+    }
+    if ui.toggle(gpu, sunbeams, "Sunbeams", s.sunbeams) {
+        s.sunbeams = !s.sunbeams;
     }
     percent(ui, gpu, row(0, 5), "Particles", &mut s.particles);
     if let Some(v) = ui.slider(gpu, row(0, 6), "Wildlife", &s.wildlife.to_string(), s.wildlife as f32 / 140.0) {
@@ -118,12 +122,16 @@ pub fn settings(ui: &mut Ui, gpu: &Gpu, s: &mut Settings, name: &str) -> bool {
     if ui.toggle(gpu, row(1, 3), "Invert vertical look", s.invert) {
         s.invert = !s.invert;
     }
-    if ui.toggle(gpu, row(1, 4), "Walking sway", s.bob) {
+    let [bob, hand] = split_controls(row(1, 4));
+    if ui.toggle(gpu, bob, "Bob", s.bob) {
         s.bob = !s.bob;
     }
-    percent(ui, gpu, row(1, 5), "Hand motion", &mut s.hand_motion);
+    percent(ui, gpu, hand, "Hand sway", &mut s.hand_motion);
+    let [effects, ambience] = split_controls(row(1, 5));
+    percent(ui, gpu, effects, "Effects", &mut s.effects);
+    percent(ui, gpu, ambience, "Ambience", &mut s.ambience);
     let [volume, music] = split_controls(row(1, 6));
-    percent(ui, gpu, volume, "Volume", &mut s.volume);
+    percent(ui, gpu, volume, "Master", &mut s.volume);
     percent(ui, gpu, music, "Music", &mut s.music);
 
     let [scale, auto] = split_controls(row(2, 0));
@@ -201,8 +209,10 @@ mod tests {
                     }
                 }
             }
-            let [volume, music] = split_controls(control(r, 1, 6));
-            assert!(volume.w >= 185.0 && volume.x + volume.w < music.x);
+            for i in 4..=7 {
+                let [left, right] = split_controls(control(r, 1, i));
+                assert!(left.w >= 185.0 && left.x + left.w < right.x);
+            }
             for (col, row, x, y) in [(2, 6, 282.0, 262.0), (0, 7, -400.0, 348.0), (1, 7, 185.0, 348.0), (2, 7, 430.0, 348.0)] {
                 assert!(control(r, col, row).has(size * 0.5 + vec2(x, y)));
             }

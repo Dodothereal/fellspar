@@ -165,8 +165,11 @@ impl Hands {
         let using = self.swing == Some(0.0) || drawing;
         let mut lift_time = dt;
         if change && !using {
-            // Carry unused frame time across the fully-lowered point.
-            lift_time -= self.raise * 0.105;
+            // Selecting an item replaces the empty arm immediately. Only
+            // lower an outgoing item, carrying unused time past the swap.
+            if !self.held.is_empty() {
+                lift_time -= self.raise * 0.105;
+            }
             if lift_time < 0.0 {
                 self.raise = -lift_time / 0.105;
                 return false;
@@ -260,7 +263,7 @@ mod tests {
             let mut m = Motion::default();
             m.land(2.0);
             m.release(1.0);
-            let mut h = Hands::new(Stack::EMPTY);
+            let mut h = Hands::new(Stack::new(it::BOW, 1));
             let dt = 1.0 / hz as f32;
             for _ in 0..hz / 6 {
                 m.turn(vec2(-2.2, 0.5) * dt);
@@ -279,6 +282,29 @@ mod tests {
             assert!(pose.sway.distance(h.sway) < 1e-5);
             assert!((pose.follow - h.follow).abs() < 1e-5);
             assert!((pose.raise - h.raise).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn equipping_from_empty_starts_the_lift_on_the_first_frame() {
+        let pick = Stack::new(it::IRON_PICK, 1);
+        for hz in [30, 60, 120, 144, 240] {
+            let dt = 1.0 / hz as f32;
+            let mut h = Hands::new(Stack::EMPTY);
+            assert!(h.update(dt, pick, false));
+            assert_eq!(h.held, pick);
+            assert!((h.raise - dt / 0.125).abs() < 1e-5);
+            assert!(!h.update(0.125 - dt, pick, false));
+            assert!((h.raise - 1.0).abs() < 1e-5);
+
+            // Only an outgoing item needs to lower before the next lift.
+            let bow = Stack::new(it::BOW, 1);
+            assert!(!h.update(dt, bow, false));
+            assert_eq!(h.held, pick);
+            assert!(h.raise > 0.0 && h.raise < 1.0);
+            assert!(h.update(dt, bow, true));
+            assert_eq!(h.held, bow);
+            assert_eq!(h.raise, 1.0);
         }
     }
 

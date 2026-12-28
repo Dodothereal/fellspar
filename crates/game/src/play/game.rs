@@ -431,7 +431,7 @@ impl Game {
         if let Some(a) = &self.audio {
             let hush = matches!(self.screen, Screen::Pause | Screen::ReadFailure | Screen::Guide(_) | Screen::Settings(true));
             a.dimension(self.session.sim.dimension());
-            a.levels(self.settings.volume, self.settings.music, hush);
+            a.mix_levels(self.settings.volume, self.settings.music, self.settings.effects, self.settings.ambience, hush);
         }
 
         let playing = !self.session.is_backdrop();

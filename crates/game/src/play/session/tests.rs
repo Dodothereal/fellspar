@@ -110,6 +110,75 @@ fn empty_column(dimension: Dimension) -> World {
     world
 }
 
+fn drawn_hand(s: &Session) -> Option<u16> {
+    let mut stage = Stage::default();
+    s.draw_hand(&mut stage, &Scene::default(), 1.0);
+    assert_eq!(stage.list.is_empty(), stage.grip.is_none());
+    stage.grip.map(|(id, _)| id)
+}
+
+#[test]
+fn quick_slot_changes_hide_the_fist_even_before_the_next_update() {
+    let set = settings();
+    let mut p = Player::new(DVec3::new(16.5, 136.0, 16.5), Mode::Wander);
+    p.pack.slots[1] = Stack::new(it::IRON_PICK, 1);
+    p.pack.slots[2] = Stack::new(it::STARSTEEL_PICK, 1);
+    let sim = Sim::new(empty_column(Dimension::Surface), p);
+    let mut s = Session::assemble(sim, None, "Slots".into(), 2026, &set, false);
+    let frame = |s: &mut Session| s.update(0.01, Intent::default(), &mut None, &set);
+    assert_eq!(drawn_hand(&s), Some(0));
+    s.sim.player.held = 1;
+    assert_eq!(drawn_hand(&s), None);
+    frame(&mut s);
+    assert_eq!(drawn_hand(&s), Some(it::IRON_PICK));
+
+    // Reverse while the pick is still rising, then switch mid-punch.
+    s.sim.player.held = 0;
+    s.strike(0.01, true);
+    frame(&mut s);
+    assert_eq!(drawn_hand(&s), Some(0));
+    assert!(s.hands.swing.is_some());
+    s.sim.player.held = 2;
+    assert_eq!(drawn_hand(&s), None);
+    frame(&mut s);
+    assert_eq!(drawn_hand(&s), Some(it::STARSTEEL_PICK));
+    assert_eq!(s.hands.swing, None);
+
+    s.sim.player.held = 1;
+    s.strike(0.01, true);
+    frame(&mut s);
+    assert_eq!(drawn_hand(&s), Some(it::IRON_PICK));
+    assert!(s.hands.swing.is_some_and(|t| t > 0.0));
+}
+
+#[test]
+fn last_bite_finishes_then_a_pickup_replaces_the_fist_on_the_same_tick() {
+    let set = settings();
+    let mut p = Player::new(DVec3::new(16.5, 136.0, 16.5), Mode::Wander);
+    p.hunger = 10.0;
+    p.pack.slots[0] = Stack::new(it::BARLEY_LOAF, 1);
+    let mut sim = Sim::new(empty_column(Dimension::Surface), p);
+    sim.rules.spawns = false;
+    let mut s = Session::assemble(sim, None, "Pickup".into(), 2026, &set, false);
+    let tick = |s: &mut Session| s.update(DT, Intent::default(), &mut None, &set);
+    s.sim.interact();
+    assert!(s.sim.player.holding().is_empty());
+    tick(&mut s);
+    assert!(s.hands.consume.is_some());
+    assert_eq!(drawn_hand(&s), Some(it::BARLEY_LOAF));
+    for _ in 0..(0.7 / DT) as usize { tick(&mut s); }
+    assert!(s.hands.consume.is_none());
+    assert_eq!(drawn_hand(&s), Some(0));
+
+    let pick = Stack::new(it::IRON_PICK, 1);
+    let mut drop = Creature::drop(pick, s.sim.player.pos + DVec3::Y * 0.8, DVec3::ZERO, 42);
+    drop.age = 1.0;
+    s.sim.creatures.push(drop);
+    tick(&mut s);
+    assert_eq!(s.sim.player.holding(), pick);
+    assert_eq!(drawn_hand(&s), Some(pick.id));
+}
+
 #[test]
 fn a_fast_pick_keeps_moving_between_short_digs_and_stops_in_air() {
     let mut world = empty_column(Dimension::Surface);

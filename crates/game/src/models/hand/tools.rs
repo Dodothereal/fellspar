@@ -70,7 +70,7 @@ const METALS: [[u32; 5]; 5] = [
 /// The same bound wood under the tool heads, the wick and a loose haft.
 pub(super) fn haft(s: &mut Stage, height: i32) {
     for (z, depth, dye) in [(-2, 1, 0xE6994F), (-1, 2, 0xB56534), (1, 1, 0x6C392D)] {
-        part(s, [-2, -13, z], [4, height + 13, depth], dye);
+        part(s, [-2, -32, z], [4, height + 32, depth], dye);
     }
     for (y, trim) in [(-12, BRASS), (6, 0xA85832)] {
         part(s, [-3, y, -3], [6, 2, 6], WRAP);
@@ -88,12 +88,12 @@ pub(super) fn tool(s: &mut Stage, tool: Tool, tier: u8) {
         Tool::Sickle => (SICKLE, 10.5, 36.0, 1.70, 20),
         Tool::None => return,
     };
-    // A short leather hilt between the crossguard and pommel. The brass
-    // shoulders turn upwards, out of the way of the index finger.
+    // The wrapped handle runs out through the bottom of the view.
     if tool == Tool::Blade {
-        part(s, [-2, -8, -2], [4, 17, 4], WRAP);
-        part(s, [-3, -10, -3], [6, 2, 6], metal[2]);
-        part(s, [-2, -11, -2], [4, 1, 4], BRASS);
+        part(s, [-2, -32, -2], [4, 41, 4], WRAP);
+        for y in [-18, -12, -6, 0, 6] {
+            part(s, [-3, y, -3], [6, 2, 6], 0x955337);
+        }
         part(s, [-2, 8, -8], [4, 2, 16], metal[1]);
         part(s, [-2, 10, -8], [4, 1, 16], metal[3]);
         for z in [-10, 7] {

@@ -464,7 +464,7 @@ mod tests {
         use crate::render::{Quality, Scene, gpu::view, read_pixels};
         use fellspar_core::stream::StreamConfig;
 
-        let quality = Quality { shadow_size: 512, cascades: 1, taa: false, bloom: false, reflections: 0, scale: 1.0 };
+        let quality = Quality { shadow_size: 512, cascades: 1, taa: false, bloom: false, sunbeams: false, reflections: 0, scale: 1.0 };
         let config = StreamConfig { detail: 1.0, horizon: 640.0, workers: 1 };
         let mut st = Studio::new(2026, 192, 128, config, quality);
         let scene = Scene { pitch: -0.23, ..Default::default() };

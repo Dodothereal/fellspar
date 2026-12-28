@@ -116,11 +116,16 @@ impl Ui {
         let mid = r.mid().y;
         let h = (r.h * 0.54).min(26.0);
         let t = Rect::new(r.x + r.w - 16.0 - h * 2.0, mid - h * 0.5, h * 2.0, h);
-        let size = (r.h * 0.50).min(22.0);
-        let label_size = self.fit_size(Face::Body, size, label, t.x - r.x - 78.0);
+        // Half-width settings use the position of the switch as the state.
+        // Reserving room for another word made "Sunbeams" unreadably small.
+        let compact = r.w < 260.0;
+        let size = (r.h * 0.50).min(if compact { 20.0 } else { 22.0 });
+        let label_size = self.fit_size(Face::Body, size, label, t.x - r.x - if compact { 24.0 } else { 78.0 });
         self.text_over(gpu, Face::Body, label_size, vec2(r.x + 16.0, mid - label_size * 0.5), ink::PAPER, label);
         let (state, color) = if on { ("On", ink::TIDE) } else { ("Off", ink::PAPER) };
-        self.text_over(gpu, Face::Bold, size, vec2(t.x - 12.0 - self.width(Face::Bold, size, state), mid - size * 0.5), color, state);
+        if !compact {
+            self.text_over(gpu, Face::Bold, size, vec2(t.x - 12.0 - self.width(Face::Bold, size, state), mid - size * 0.5), color, state);
+        }
         self.bevel(t, if on { Ink::rgb(0x5D722F) } else { ink::SLATE }, true);
         let x = if on { t.x + h } else { t.x };
         self.bevel(Rect::new(x, t.y, h, h), color, hot && self.mouse.down);

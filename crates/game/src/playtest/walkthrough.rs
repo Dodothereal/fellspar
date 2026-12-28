@@ -1,6 +1,8 @@
 //! An audiovisual integration test. By default this only needs a graphics
 //! device. Set FELLSPAR_CAPTURE to a directory to record the same inputs
 //! as 1080p60 video with game audio using a local FFmpeg installation.
+mod boathouse;
+mod shallows;
 mod tide;
 
 use super::*;

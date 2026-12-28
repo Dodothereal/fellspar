@@ -1,8 +1,6 @@
 //! A second camera route through a temporary world. Start with naturally
 //! spawned animals, then place a small cast in known habitats. Only initial
 //! conditions are staged. All subsequent poses and motions belong to the game.
-mod boathouse;
-
 use super::*;
 use fellspar_core::creature::{Creature, Mood};
 use fellspar_core::worldgen::surface::{Biome, find_biome};

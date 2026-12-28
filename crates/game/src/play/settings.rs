@@ -28,6 +28,7 @@ pub struct Settings {
     pub auto_fps: u32,
     pub smoothing: bool,
     pub bloom: bool,
+    pub sunbeams: bool,
     pub vsync: bool,
     /// Frames per second during play. Zero removes the cap.
     pub frame_limit: u32,
@@ -44,6 +45,8 @@ pub struct Settings {
     pub hand_motion: f32,
     pub volume: f32,
     pub music: f32,
+    pub effects: f32,
+    pub ambience: f32,
     pub zoom: f32,
     pub fullscreen: bool,
 }
@@ -61,6 +64,7 @@ impl Default for Settings {
             auto_fps: 0,
             smoothing: true,
             bloom: true,
+            sunbeams: true,
             vsync: true,
             frame_limit: 0,
             show_fps: true,
@@ -74,6 +78,8 @@ impl Default for Settings {
             hand_motion: 1.0,
             volume: 0.8,
             music: 0.55,
+            effects: 1.0,
+            ambience: 1.0,
             zoom: 1.0,
             fullscreen: false,
         }
@@ -123,6 +129,8 @@ impl Settings {
         self.sensitivity = self.sensitivity.clamp(0.1, 4.0);
         self.volume = self.volume.clamp(0.0, 1.0);
         self.music = self.music.clamp(0.0, 1.0);
+        self.effects = self.effects.clamp(0.0, 1.0);
+        self.ambience = self.ambience.clamp(0.0, 1.0);
         self.zoom = self.zoom.clamp(0.7, 1.5);
         self
     }
@@ -138,6 +146,7 @@ impl Settings {
             cascades: 4,
             taa: self.smoothing,
             bloom: self.bloom,
+            sunbeams: self.sunbeams,
             reflections: self.reflections,
             scale: self.scale,
         }
@@ -162,19 +171,20 @@ mod tests {
         let prefs = Settings::load(&root);
         assert_eq!(prefs, Settings {
             detail: 6.0, horizon: 2048.0, shadows: 1, scale: 0.8, smoothing: false,
-            bloom: false, vsync: false, show_fps: false, brightness: 1.1, fov: 90.0,
-            sensitivity: 2.0, invert: true, bob: false, volume: 0.6, music: 0.2,
+            bloom: false, sunbeams: true, vsync: false, show_fps: false, brightness: 1.1, fov: 90.0,
+            sensitivity: 2.0, invert: true, bob: false, volume: 0.6, music: 0.2, effects: 1.0, ambience: 1.0,
             zoom: 1.25, fullscreen: true, auto_fps: 0, night_fill: 0.0,
             magnification: 3.5, reflections: 2, wildlife: 70, hand_motion: 1.0, particles: 1.0, frame_limit: 0,
         });
         let changed = Settings {
             magnification: 6.0, reflections: 1, wildlife: 0, hand_motion: 0.25, particles: 0.0, frame_limit: 59,
-            auto_fps: 75, night_fill: 0.6, ..prefs
+            auto_fps: 75, night_fill: 0.6, effects: 0.25, ambience: 0.0, sunbeams: false, ..prefs
         };
         changed.save(&root).unwrap();
         let loaded = Settings::load(&root);
         assert_eq!(loaded, changed);
         assert_eq!(loaded.quality().reflections, 1);
+        assert!(!loaded.quality().sunbeams);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -182,16 +192,20 @@ mod tests {
     fn hand_edited_preferences_respect_limits() {
         let high = Settings {
             magnification: 12.0, reflections: 99, wildlife: 900, hand_motion: 1.2, particles: 2.0, frame_limit: 5000, auto_fps: 5000,
+            effects: 1.1, ambience: 4.0,
             ..Settings::default()
         }.sane();
         assert_eq!((high.magnification, high.reflections, high.wildlife), (8.0, 2, 140));
         assert_eq!((high.hand_motion, high.particles, high.frame_limit), (1.0, 1.0, 360));
+        assert_eq!((high.effects, high.ambience), (1.0, 1.0));
         let low = Settings {
             magnification: -1.0, reflections: 0, wildlife: 0, hand_motion: -1.0, particles: -0.5, frame_limit: 1, auto_fps: 1,
+            effects: -0.1, ambience: -5.0,
             ..Settings::default()
         }.sane();
         assert_eq!((low.magnification, low.quality().reflections, low.wildlife), (1.5, 0, 0));
         assert_eq!((low.hand_motion, low.particles, low.frame_limit), (0.0, 0.0, 15));
+        assert_eq!((low.effects, low.ambience), (0.0, 0.0));
         assert_eq!(Settings::default().sane().frame_limit, 0);
         assert_eq!((low.auto_fps, high.auto_fps, Settings::default().sane().auto_fps), (30, 240, 0));
     }

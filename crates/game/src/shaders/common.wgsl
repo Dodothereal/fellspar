@@ -15,6 +15,7 @@ struct Frame {
     sun_dir: vec4<f32>,
     // Dominant light, sun or moon; w is shadow strength
     light_dir: vec4<f32>,
+    // rgb sunlight, w waterline skylight when shadow maps are off
     light_color: vec4<f32>,
     moon_a: vec4<f32>,
     moon_b: vec4<f32>,
@@ -32,7 +33,7 @@ struct Frame {
     // x rain, y snow, z lightning, w shadow cascades in use
     storm: vec4<f32>,
     // Noise phase, history age, dimension, flags (bloom 1, sharpen 2, reflected actors 4,
-    // hand 8, view through water 16), then the world actor count in bits 8..31.
+    // hand 8, view through water 16, underwater shafts 32), then the world actor count in bits 8..31.
     frame_index: vec4<u32>,
     // xy sub-pixel offset in texture coordinates, z same eye, w same view
     jitter: vec4<f32>,
@@ -222,6 +223,24 @@ struct Surface {
     sheer: f32,
 };
 
+// The sun seen from below the water is higher than it is in air.
+// March back up that ray to locate the patch of rippling surface which
+// focuses light on a sample, whether suspended in water or on the bed.
+fn wet_sun() -> vec3<f32> {
+    let flat = F.sun_dir.xz * 0.75;
+    return vec3<f32>(flat.x, sqrt(1.0 - dot(flat, flat)), flat.y);
+}
+
+fn pool_light(p: vec2<f32>) -> vec2<f32> {
+    let t = F.cam_frac.w;
+    let a = textureSampleLevel(noise_tex, noise_smp, p * (1.0 / 32.0) + t * vec2<f32>(0.0035, -0.0025), 0.0);
+    let b = textureSampleLevel(noise_tex, noise_smp, p.yx * (5.0 / 64.0) + t * vec2<f32>(0.0025, -0.0075), 0.0);
+    // Intersect two wave trains. B has the fine lines for the seabed,
+    // A is a low-pass version for integration with a much wider footprint.
+    let focused = a.ba * 0.42 + b.ba * 0.38 + a.ba * b.ba * 1.1;
+    return vec2<f32>(focused.x, focused.y * 0.8 + focused.x * 0.2) * (0.55 + a.g);
+}
+
 fn shade(s: Surface, rel: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
     let view = normalize(-rel);
     let sky = light_curve(s.light.x);
@@ -237,7 +256,15 @@ fn shade(s: Surface, rel: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
     // Leaves and blades pass some light through.
     direct = mix(direct, 0.42 + 0.45 * max(raw, 0.0), s.sheer);
     var sun = vec3<f32>(0.0);
-    let seen = smoothstep(0.35, 0.85, s.light.x);
+    var seen = smoothstep(0.35, 0.85, s.light.x);
+    let under = (F.frame_index.w & 32u) != 0u && rel.y < F.r0.w;
+    if under && F.storm.w > 0.0 {
+        // The discrete skylight in a water column can run out before
+        // direct sunlight does. The shadow map still tests for a roof.
+        let depth = F.r0.w - rel.y;
+        let penetration = exp(-0.115 * depth) * (1.0 - smoothstep(24.0, 38.0, depth));
+        seen = max(seen, penetration);
+    }
     if direct > 0.0 && seen > 0.0 {
         let sh = sun_shadow(rel, s.flat_normal, px) * cloud_shade(rel) * seen;
         sun = F.light_color.rgb * direct * sh;
@@ -247,6 +274,15 @@ fn shade(s: Surface, rel: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
         sun += F.light_color.rgb * spec * sh * step(0.0, facing);
         // Backlit foliage glows when looking toward the sun.
         sun += F.light_color.rgb * s.sheer * pow(max(dot(-view, l), 0.0), 6.0) * 0.35 * sh;
+        if under {
+            let depth = F.r0.w - rel.y;
+            let sun_ray = wet_sun();
+            let window = world_xz(rel) + sun_ray.xz * (depth / sun_ray.y);
+            let caustic = pool_light(window).x;
+            let gain = (caustic * 2.45 - 0.42) * smoothstep(0.0, 0.65, depth) * F.light_color.w
+                * (1.0 - smoothstep(8.0, 30.0, depth)) * (1.0 - F.storm.x);
+            sun *= vec3<f32>(1.0) + gain * vec3<f32>(0.69, 0.92, 1.0);
+        }
     }
 
     let b = vec3<f32>(light_curve(s.light.y), light_curve(s.light.z), light_curve(s.light.w));
@@ -262,9 +298,13 @@ fn shade(s: Surface, rel: vec3<f32>, px: vec2<f32>) -> vec3<f32> {
 }
 
 fn water_fog(c: vec3<f32>, path: f32, drop: f32) -> vec3<f32> {
-    let deep = clamp((F.r0.w - drop * 0.5) * 0.016, 0.0, 0.92);
-    let tint = mix(vec3<f32>(0.03, 0.22, 0.26), vec3<f32>(0.005, 0.03, 0.06), deep) * (F.ambient_up.rgb * 0.7 + 0.02);
-    return mix(tint, c, exp(-path * vec3<f32>(0.19, 0.059, 0.043)));
+    let depth = max(F.r0.w - drop * 0.5, 0.0);
+    let top = vec3<f32>(0.024, 0.235, 0.35);
+    let deep = vec3<f32>(0.004, 0.021, 0.060);
+    let tint = mix(deep, top, exp(-0.057 * depth)) * (F.ambient_up.rgb * 0.77 + 0.017);
+    // Keep nearby reds and the view through shallow water. At long range
+    // the warmer wavelengths disappear first, then the greens.
+    return mix(tint, c, exp(-path * vec3<f32>(0.104, 0.042, 0.032)));
 }
 
 fn fog(c: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {

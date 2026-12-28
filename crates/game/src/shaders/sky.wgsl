@@ -273,25 +273,45 @@ fn sky_full(ray: vec3<f32>, detail: bool, eye: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
-// Air and the objects in it share the same Snell window. Clamp only
-// the square root where a ripple straddles the critical angle.
-fn air_ray(dir: vec3<f32>) -> vec3<f32> {
-    let incident = dir.xz * (4.0 / 3.0);
-    return normalize(vec3<f32>(incident.x, sqrt(max(0.0, 1.0 - dot(incident, incident))), incident.y));
+// Both passes need the slope at the *same* patch of water. Keeping it
+// in world space holds a wave still while the swimmer turns their head.
+fn surface_slope(rel: vec3<f32>) -> vec3<f32> {
+    let p = world_xz(rel);
+    let time = F.cam_frac.w;
+    let swell = textureSampleLevel(noise_tex, noise_smp, p * 0.125 + time * vec2<f32>(0.016, 0.006), 0.0).rg - 0.5;
+    let chop = textureSampleLevel(noise_tex, noise_smp, p.yx * 0.3125 + time * vec2<f32>(-0.017, 0.029), 0.0).gr - 0.5;
+    // The undulating normal describes ripples on a level mesh. Limit
+    // the slope so crests don't transmit the shore far below the rim.
+    let scale = (0.85 + 0.30 * F.weather.x) * smoothstep(0.015, 0.48, F.r0.w);
+    let slope = (swell * 0.22 + chop * 0.15) * scale;
+    let w = slope * inverseSqrt(1.0 + dot(slope, slope) * 2304.0);
+    return normalize(vec3<f32>(w.x, 1.0, w.y));
+}
+
+// Snell's law about the local normal. W is the cosine of the emerging
+// ray, or zero for total internal reflection at a grazing angle.
+fn air_ray(dir: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
+    let c = max(dot(dir, n), 0.0);
+    let out_cos = sqrt(max(0.0, 1.0 - (16.0 / 9.0) * (1.0 - c * c)));
+    let ray = (dir - n * c) * (4.0 / 3.0) + n * out_cos;
+    return vec4<f32>(normalize(vec3<f32>(ray.x, max(ray.y, 0.0001), ray.z)), out_cos);
 }
 
 @fragment
 fn fs_sky(i: VOut) -> OpaqueOutput {
     let h = F.inv_view_proj * vec4<f32>(i.ndc, 0.5, 1.0);
     let dir = normalize(h.xyz / h.w);
-    if F.weather.z > 1.5 || (F.weather.z > 0.5 && dir.y < 0.50) {
-        return opaque_output(settle(fog(vec3<f32>(0.0), dir * 400.0), i.pos.xy));
-    }
+    if F.weather.z > 1.5 { return opaque_output(settle(fog(vec3<f32>(0.0), dir * 400.0), i.pos.xy)); }
     if F.weather.z > 0.5 {
-        // Compress the hemisphere into Snell's window. Ripples and internal
-        // reflection are applied where the actual water mesh is drawn.
-        let air = air_ray(dir);
-        return opaque_output(settle(water_fog(sky_full(air, true, dir * (F.r0.w / dir.y)), F.r0.w / dir.y, F.r0.w), i.pos.xy));
+        if dir.y > 0.35 {
+            let d = F.r0.w / dir.y;
+            let rel = dir * d;
+            let air = air_ray(dir, surface_slope(rel));
+            if air.w > 0.0 {
+                return opaque_output(settle(water_fog(sky_full(air.xyz, true, rel), d, F.r0.w), i.pos.xy));
+            }
+        }
+        return opaque_output(settle(water_fog(vec3<f32>(0.0), 240.0, F.r0.w), i.pos.xy));
     }
     return opaque_output(settle(sky_full(dir, true, vec3<f32>(0.0)), i.pos.xy));
 }

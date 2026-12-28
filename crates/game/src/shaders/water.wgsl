@@ -192,7 +192,10 @@ fn water(i: WOut, front: bool, rel: vec3<f32>, face: u32, dx: vec2<f32>, dy: vec
     let d = length(rel);
     let view = rel / d;
     var n = face_normal(face);
-    if face == 2u {
+    let underside = F.weather.z == 1.0 && face == 2u;
+    if underside {
+        n = surface_slope(rel);
+    } else if face == 2u {
         let w = waves(i.uv, d, dx, dy);
         n = normalize(vec3<f32>(w.x, 1.0, -w.y));
     } else if face != 3u {
@@ -205,7 +208,7 @@ fn water(i: WOut, front: bool, rel: vec3<f32>, face: u32, dx: vec2<f32>, dy: vec
     let uv = i.pos.xy * F.viewport.zw;
 
     // What lies behind, bent by the surface.
-    let bend = n.xz * 0.045 / (1.0 + d * 0.06);
+    let bend = select(n.xz * 0.045 / (1.0 + d * 0.06), vec2<f32>(0.0), underside);
     let bent = clamp(uv + bend, vec2<f32>(0.001), vec2<f32>(0.999));
     var bd = depth_at(bent);
     let blocked = bd > i.pos.z;
@@ -222,18 +225,14 @@ fn water(i: WOut, front: bool, rel: vec3<f32>, face: u32, dx: vec2<f32>, dy: vec
         var window = smoothstep(0.596, 0.71, up);
         var transmitted = behind;
         if face == 2u {
-            // Use the very same displaced ray for the rim, clouds and
-            // distant terrain, including when a foreground object blocks it.
-            let px = buv * F.viewport.xy;
-            let dir = normalize(F.r0.xyz + F.rx.xyz * px.x + F.ry.xyz * px.y);
-            let air = air_ray(dir);
-            window = transmission(dir.y, air.y);
-            if window > 0.0 { transmitted = through_surface(buv, rel, air, behind, bd); }
+            let air = air_ray(view, -n);
+            window = transmission(up, air.w);
+            if window > 0.0 { transmitted = through_surface(uv, rel, air.xyz, behind, bd); }
         }
         if F.cam_block.w == 2 && face == 2u && abs(world_y(rel) - F.mirror_eye.w) < 0.08 {
             if window == 1.0 { return transmitted; }
             let flat = vec3<f32>(view.x, -view.y, view.z);
-            let bounce = landscape(normalize(mix(flat, reflect(view, n), 0.58)));
+            let bounce = landscape(normalize(mix(flat, reflect(view, n), 0.78)));
             return mix(bounce, transmitted, window);
         }
         let glint = pow(max(dot(reflect(view, n), -F.light_dir.xyz), 0.0), 22.0);

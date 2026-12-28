@@ -13,7 +13,8 @@ fn vs_full(@builtin(vertex_index) i: u32) -> POut {
 @group(1) @binding(1) var src_smp: sampler;
 @group(1) @binding(2) var aux: texture_2d<f32>;
 @group(1) @binding(3) var depth_tex: texture_depth_2d;
-@group(1) @binding(4) var moving_tex: texture_2d<f32>;
+// Moving pixel mask for TAA, then the separate light integral at finish.
+@group(1) @binding(4) var layer_tex: texture_2d<f32>;
 
 fn lum(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 fn ycocg(c: vec3<f32>) -> vec3<f32> {
@@ -84,7 +85,7 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     // The marker for moving world geometry sits outside both the hand's
     // depth interval (0, 1] and the background (0). Keep the old tags
     // readable even if the last moving object left the screen this frame.
-    let moving = (F.frame_index.w >> 8u) != 0u && textureLoad(moving_tex, px, 0).r > 0.5;
+    let moving = (F.frame_index.w >> 8u) != 0u && textureLoad(layer_tex, px, 0).r > 0.5;
     let grip = select(0.0, max(0.0, (depth - 0.92) * 12.5), has_hand && !moving);
     let tag = select(grip, 2.0, moving);
     if F.frame_index.y == 0u { return vec4<f32>(cur, tag); }
@@ -228,6 +229,76 @@ fn film(x: vec3<f32>) -> vec3<f32> {
     return select(mix(toe, mid, w), shoulder, x >= vec3<f32>(s0));
 }
 
+// A single filtered shadow tap per volume sample. The submerged march is
+// short enough for the inner two cascades, including in a wide view.
+fn beam_sun(rel: vec3<f32>) -> f32 {
+    if F.storm.w == 0.0 { return F.light_color.w; }
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    var p = project_shadow(rel, up, 0);
+    var c = 0;
+    if outside_map(p, 0.985) {
+        if F.storm.w < 2.0 { return 1.0; }
+        p = project_shadow(rel, up, 1);
+        c = 1;
+        if outside_map(p, 0.985) { return 1.0; }
+    }
+    return sample_shadow(c, p.xy * vec2<f32>(0.5, -0.5) + 0.5, p.z);
+}
+
+fn submerged_path(dir: vec3<f32>, depth: f32, ray_scale: f32) -> f32 {
+    let wall = ray_scale * F.view_proj[3].z / max(depth, 1e-8);
+    let surface = select(36.0, F.r0.w / max(dir.y, 0.00001), dir.y > 0.0);
+    return min(36.0, min(wall, surface));
+}
+
+// Integrate water between the eye and the first visible surface. Shafts
+// converge on the refracted sun even when its disc is outside the view.
+// The path is sampled at quarter width and height, only during a dive.
+@fragment
+fn fs_shafts(i: POut) -> @location(0) vec4<f32> {
+    let px = i.uv * F.viewport.xy;
+    let z = textureLoad(depth_tex, vec2<i32>(px), 0);
+    let ray = F.r0.xyz + F.rx.xyz * px.x + F.ry.xyz * px.y;
+    let dir = normalize(ray);
+    let path = submerged_path(dir, z, length(ray));
+    if z >= 0.92 || path < 0.01 { return vec4<f32>(0.0); }
+    let sun = wet_sun();
+    let focus = sun.xz / sun.y;
+    let start = world_xz(vec3<f32>(0.0)) + focus * F.r0.w;
+    let travel = dir.xz - focus * dir.y;
+    let front = max(dot(sun, dir), 0.0);
+    let phase = 0.50 + 0.34 * front + 1.20 * sq(sq(front)) + 1.5 * pow(front, 18.0);
+    // Weight the near samples more closely to match extinction. Keep the
+    // phase deterministic so the pattern doesn't sparkle without TAA.
+    let step_len = path * (1.0 / 16.0);
+    var sum = 0.0;
+    for (var j = 0; j < 16; j++) {
+        let u = (f32(j) + 0.5) * (1.0 / 16.0);
+        let t = path * u * (0.54 + 0.46 * u);
+        let drop = max(0.0, F.r0.w - dir.y * t);
+        let gate = beam_sun(dir * t);
+        let light = pool_light(start + travel * t).y;
+        let energy = 0.021 + min(2.4, light * light * 3.9);
+        sum += gate * energy * exp(-0.104 * t - 0.106 * drop) * (0.54 + 0.92 * u);
+    }
+    let power = sum * step_len * phase * smoothstep(0.0, 0.23, F.sun_dir.y)
+        * (1.0 - smoothstep(38.0, 64.0, F.r0.w)) * (1.0 - 0.86 * F.storm.x);
+    let tint = mix(vec3<f32>(0.0033, 0.012, 0.018), vec3<f32>(0.014, 0.018, 0.017), pow(front, 12.0));
+    return vec4<f32>(power * tint * F.light_color.rgb * cloud_shade(dir * (path * 0.5)), path);
+}
+
+fn beams(uv: vec2<f32>) -> vec3<f32> {
+    let px = uv * F.viewport.xy;
+    let z = textureLoad(depth_tex, vec2<i32>(px), 0);
+    if z >= 0.92 { return vec3<f32>(0.0); }
+    let ray = F.r0.xyz + F.rx.xyz * px.x + F.ry.xyz * px.y;
+    let path = submerged_path(normalize(ray), z, length(ray));
+    let light = textureSampleLevel(layer_tex, src_smp, uv, 0.0);
+    // Depth correction keeps a distant shaft from spilling across the
+    // silhouette of a nearby animal or a rock.
+    return light.rgb * min(1.0, path / max(0.001, light.w));
+}
+
 @fragment
 fn fs_final(i: POut) -> @location(0) vec4<f32> {
     var c: vec3<f32>;
@@ -252,6 +323,7 @@ fn fs_final(i: POut) -> @location(0) vec4<f32> {
         let bloom = textureSampleLevel(aux, src_smp, i.uv, 0.0).rgb;
         c = mix(c, bloom, 0.055);
     }
+    if (F.frame_index.w & 32u) != 0u { c += beams(i.uv); }
     c *= F.weather.w;
     let v = i.uv - 0.5;
     c *= 1.0 - dot(v, v) * 0.34;

@@ -1,6 +1,7 @@
 //! A world being played: the simulation plus everything needed to show it.
 
 mod motion;
+mod soundscape;
 
 use super::particles::Particles;
 use super::settings::Settings;
@@ -45,6 +46,7 @@ pub struct Session {
     tick_left: f64,
     hands: motion::Hands,
     motion: motion::Motion,
+    sounds: soundscape::Soundscape,
     shake: f32,
     exposure: f32,
     lens: f32,
@@ -133,6 +135,7 @@ impl Session {
             tick_left: 0.0,
             hands: motion::Hands::new(in_hand),
             motion: motion::Motion::default(),
+            sounds: soundscape::Soundscape::default(),
             shake: 0.0,
             exposure: 1.0,
             lens: 1.0,
@@ -428,6 +431,7 @@ impl Session {
     }
 
     pub fn check_arrival(&mut self) {
+        self.sounds = soundscape::Soundscape::default();
         self.sim.check_landing = true;
         self.sim.rest();
         self.sim.draw = 0.0;
@@ -459,6 +463,7 @@ impl Session {
         self.sim.rules.crowd = set.wildlife as usize;
         self.particles.set_density(set.particles);
         let mut footstep = false;
+        let mut travel_time = 0.0;
         let p = &mut self.sim.player;
         if !p.dead {
             // At high refresh rates a whole tap can occur between physics ticks.
@@ -466,6 +471,7 @@ impl Session {
             self.move_left += dt.min(0.1);
             while self.move_left >= MOVE_DT {
                 self.move_left -= MOVE_DT;
+                travel_time += MOVE_DT;
                 let movement = Intent { jump: want.jump | std::mem::take(&mut self.jump_queued), ..want };
                 let before = self.sim.player.stride;
                 if let Some(drop) = self.sim.player.travel(&self.sim.world, movement, MOVE_DT) {
@@ -483,6 +489,16 @@ impl Session {
         let eye = self.sim.player.eye();
         self.stream_at(eye);
         self.hear(audio);
+        // Fluid contacts are refreshed by travel. A render-only frame right
+        // after relocation still has the player's cleared contact flags.
+        if audio.is_none() || self.sim.player.dead {
+            self.sounds = soundscape::Soundscape::default();
+        } else if let Some(a) = audio
+            && travel_time > 0.0
+            && let Some((cue, gain, pan)) = self.sounds.travel(&self.sim.player, travel_time as f32)
+        {
+            a.play(cue, gain, pan, 1.0);
+        }
         if footstep { self.walk_sounds(audio); }
         self.present(dt as f32, audio, set);
 
@@ -498,7 +514,9 @@ impl Session {
         if let Some(a) = audio {
             let g = if p.sneaking { 0.25 } else if p.sprinting { 1.0 } else { 0.7 };
             if p.wading.is_some() {
-                a.play(Cue::Step(Sound::Fluid), g, 0.0, 1.0);
+                if p.wading != Some(id::WATER) || self.sounds.wade() {
+                    a.play(Cue::Step(Sound::Fluid), g, 0.0, 1.0);
+                }
             } else if under != id::AIR {
                 a.play(Cue::Step(reg().def(under).sound), g, 0.0, 1.0);
             }
@@ -571,6 +589,7 @@ impl Session {
                     self.hands.swing = None;
                 }
                 Event::Picked(s) => {
+                    self.sounds.picked();
                     play(Cue::Pick, None, 0.8, 1.0);
                     match self.feed.iter_mut().find(|f| f.0.id == s.id) {
                         Some(f) => {
@@ -625,6 +644,7 @@ impl Session {
                 Event::Click { at } => play(Cue::Click, Some(mid(at)), 1.0, 1.0),
                 Event::Opened { at } => play(Cue::Hinge, Some(mid(at)), 1.0, 1.0),
                 Event::Splash { at } => {
+                    self.sounds.splashed();
                     play(Cue::Splash, Some(at), 1.0, 1.0);
                     self.particles.splash(at, 14);
                 }
@@ -645,6 +665,7 @@ impl Session {
                     play(Cue::Thunder, None, 1.0 - far * 0.6, 1.05 - far * 0.25);
                 }
                 Event::Teleported => {
+                    self.sounds = soundscape::Soundscape::default();
                     self.motion = motion::Motion::default();
                     play(Cue::Warp, None, 1.0, 1.0);
                     let at = self.sim.player.pos + DVec3::Y;
@@ -716,7 +737,8 @@ impl Session {
         }
 
         let drawing = sim.draw > 0.0;
-        if self.hands.update(dt, p.holding(), drawing) {
+        let equipped = self.hands.update(dt, p.holding(), drawing);
+        if equipped {
             self.named = 2.2;
         }
         self.motion.update(dt, p, set.bob, drawing);
@@ -733,12 +755,19 @@ impl Session {
             let high = ((p.pos.y - 60.0) / 180.0).clamp(0.0, 1.0) as f32;
             let warm = !self.here.is_some_and(|b| b.cold() || b.arid() || b.is_water());
             let night = sim.night();
+            let lift = equipped && !self.hands.held.is_empty() && self.hands.swing.is_none();
+            if let Some(cue) = self.sounds.hands(dt, lift, sim.draw) {
+                a.play(cue, if cue == Cue::Draw { 0.9 } else { 0.65 }, 0.12, 1.0);
+            }
+            let (shore, forest) = self.sounds.outdoors(&sim.world, eye, dt, sky, night);
             a.air(
                 Air {
+                    shore,
+                    forest,
                     wind: (0.16 + high * 0.6 + sim.weather.storm * 0.5) * (1.0 - deep * 0.95),
                     rain: if sim.weather.storm > 0.12 { sim.weather.storm * (0.15 + 0.85 * sky) } else { 0.0 },
                     cave: (deep * 1.3 - 0.3).clamp(0.0, 1.0) * if (p.pos.y as i32) < sim.world.sky_at(c.x, c.z) - 6 { 1.0 } else { 0.2 },
-                    under: (p.eyes_in.is_some()) as i32 as f32,
+                    under: self.sounds.under() as u8 as f32,
                     crickets: if night && warm && sim.weather.storm < 0.2 { sky } else { 0.0 },
                 },
                 if self.calm < 5.0 { Mood::Danger } else if deep > 0.75 { Mood::Deep } else if night { Mood::Night } else { Mood::Day },
@@ -947,7 +976,7 @@ impl Session {
 
     fn draw_hand(&self, s: &mut Stage, scene: &Scene, hand_motion: f32) {
         let p = &self.sim.player;
-        if p.dead {
+        if p.dead || (self.hands.held.is_empty() && !p.holding().is_empty()) {
             return;
         }
         let c = scene.eye.floor().as_ivec3();

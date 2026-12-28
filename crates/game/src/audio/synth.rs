@@ -1,5 +1,6 @@
-//! Sound effects, built from noise, resonators and envelopes. No samples.
+//! Sound effects built from recorded Foley, noise, resonators and envelopes.
 
+use super::patches;
 use fellspar_core::block::Sound;
 use fellspar_core::creature::Kind;
 use std::f32::consts::{PI, TAU};
@@ -27,6 +28,11 @@ pub enum Cue {
     Click,
     Hinge,
     Splash,
+    Dive,
+    Surface,
+    Swim,
+    Equip,
+    Draw,
     Swing,
     Shot,
     Quench,
@@ -59,20 +65,43 @@ pub fn every_cue() -> Vec<Cue> {
     v.extend(Kind::LIVING.iter().flat_map(|&k| [Cue::Voice(k), Cue::Wound(k), Cue::Slain(k)]));
     v.extend((0..CHIME_VOICES).map(Cue::Chime));
     v.extend([
-        Cue::Land, Cue::Hurt, Cue::Fall, Cue::Eat, Cue::Drink, Cue::Pick, Cue::Snap, Cue::Fade, Cue::Slam, Cue::Click, Cue::Hinge, Cue::Splash, Cue::Swing, Cue::Shot, Cue::Quench,
-        Cue::Thunder, Cue::Warp, Cue::Tap, Cue::Craft,
+        Cue::Land,
+        Cue::Hurt,
+        Cue::Fall,
+        Cue::Eat,
+        Cue::Drink,
+        Cue::Pick,
+        Cue::Snap,
+        Cue::Fade,
+        Cue::Slam,
+        Cue::Click,
+        Cue::Hinge,
+        Cue::Splash,
+        Cue::Swing,
+        Cue::Shot,
+        Cue::Quench,
+        Cue::Thunder,
+        Cue::Warp,
+        Cue::Tap,
+        Cue::Craft,
+        Cue::Dive,
+        Cue::Surface,
+        Cue::Swim,
+        Cue::Equip,
+        Cue::Draw,
     ]);
     v
 }
 
 /// Takes of each cue, so repeats do not sound mechanical.
 pub fn takes(c: Cue) -> u32 {
-    match c {
-        Cue::Step(_) | Cue::Dig(_) => 5,
-        Cue::Break(_) | Cue::Place(_) | Cue::Voice(_) => 3,
+    let fallback = match c {
+        Cue::Step(_) | Cue::Dig(_) | Cue::Swim => 5,
+        Cue::Break(_) | Cue::Place(_) | Cue::Voice(_) | Cue::Equip | Cue::Draw | Cue::Dive | Cue::Surface => 3,
         Cue::Chime(_) | Cue::Warp => 1,
         _ => 2,
-    }
+    };
+    patches::takes(c, fallback)
 }
 
 struct Rng(u32);
@@ -313,6 +342,10 @@ fn step(s: Sound, sr: f32, seed: u32) -> Vec<f32> {
 
 /// Render one take of a cue at a sample rate.
 pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
+    patches::layer(c, take, sr, procedural(c, take, sr))
+}
+
+fn procedural(c: Cue, take: u32, sr: f32) -> Vec<f32> {
     let seed = {
         let s = format!("{c:?}/{take}");
         s.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
@@ -393,8 +426,11 @@ pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
         }
         Cue::Drink => {
             let mut t = Take::new(0.8, sr, seed);
+            let mut at = 0.0;
             for k in 0..4 {
-                t.slide(k as f32 * 0.17, 0.11, 0.8, 250.0, 520.0 + k as f32 * 40.0, 0.05, 30.0, sine);
+                let hz = t.r.range(222.0, 270.0);
+                t.slide(at, 0.11, 0.8, hz, hz * 2.1 + k as f32 * 40.0, 0.05, 30.0, sine);
+                at += t.r.range(0.142, 0.194);
             }
             t.done(0.42)
         }
@@ -466,6 +502,45 @@ pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
             contact(&mut t, 0.27, Sound::Wood, 0.9);
             t.done(0.42)
         }
+        Cue::Dive => {
+            // The water closes over the ears, then trapped air lifts away.
+            let mut t = Take::new(1.12, sr, seed);
+            let base = t.r.range(103.0, 136.0);
+            t.slide(0.0, 0.26, 0.58, base, 43.0, 0.035, 9.0, sine);
+            t.puff(0.0, 1.05, 0.017, 0.086, 1160.0, 0.72, 1);
+            t.puff(0.025, 2.8, 0.047, 0.164, 285.0, 1.3, 0);
+            for i in 0..12 {
+                let at = 0.11 + i as f32 * t.r.range(0.041, 0.073);
+                let hz = t.r.range(107.0, 285.0);
+                t.slide(at, 11.0 / hz, 0.18 * (1.0 - at), hz, hz * 1.68, 0.045, 19.0, sine);
+            }
+            t.done(0.59)
+        }
+        Cue::Surface => {
+            // Air returns in a widening spray, then a few stray droplets.
+            let mut t = Take::new(0.90, sr, seed);
+            let mut f = Svf::default();
+            t.add(0.0, 0.39, |x, r| {
+                let u = (x / 0.39 * PI).sin();
+                f.run(r.n(), 290.0 + 9600.0 * x, 0.88, sr).1 * u * u
+            });
+            t.puff(0.0, 1.6, 0.018, 0.063, 380.0, 1.0, 0);
+            for _ in 0..6 {
+                let at = t.r.range(0.16, 0.69);
+                let hz = t.r.range(580.0, 1350.0);
+                t.slide(at, 0.023, 0.067, hz, hz * 1.38, 0.0, 0.0, sine);
+            }
+            t.done(0.46)
+        }
+        Cue::Swim => {
+            let mut t = Take::new(0.62, sr, seed);
+            let pull = t.r.range(0.071, 0.128);
+            let hz = t.r.range(220.0, 370.0);
+            t.puff(0.0, 1.3, pull, 0.085, hz, 1.05, 0);
+            t.puff(pull, 0.52, 0.047, 0.054, hz * 3.2, 0.75, 1);
+            t.slide(0.012, pull * 2.2, 0.068, hz * 0.52, 61.0, 0.07, 8.0, sine);
+            t.done(0.32)
+        }
         Cue::Splash => {
             let mut t = Take::new(0.9, sr, seed);
             t.puff(0.0, 1.0, 0.006, 0.11, 1500.0, 0.6, 1);
@@ -474,6 +549,27 @@ pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
                 t.slide(d, 0.05, 0.3, a, a * 2.0, 0.0, 0.0, sine);
             }
             t.done(0.5)
+        }
+        Cue::Equip => {
+            let mut t = Take::new(0.31, sr, seed);
+            let clasp = t.r.range(0.047, 0.093);
+            t.puff(0.0, 0.68, 0.027, 0.032, 960.0, 0.9, 1);
+            t.strike(clasp, 0.31, 208.0, &[(1.0, 1.0, 0.019), (2.43, 0.52, 0.010)]);
+            t.strike(clasp + 0.022, 0.10, 1680.0, &[(1.0, 1.0, 0.026), (1.8, 0.44, 0.013)]);
+            t.done(0.24)
+        }
+        Cue::Draw => {
+            // Fibres catching at increasing tension along the bow limb.
+            let mut t = Take::new(0.74, sr, seed);
+            t.puff(0.0, 0.29, 0.095, 0.14, 1480.0, 0.76, 1);
+            let mut at = 0.017;
+            while at < 0.58 {
+                let hz = (134.0 + 185.0 * at) * t.r.range(0.94, 1.06);
+                let gain = t.r.range(0.038, 0.095);
+                t.strike(at, gain, hz, &[(1.0, 1.0, 0.019), (3.1, 0.35, 0.008)]);
+                at += t.r.range(0.013, 0.053) * (1.0 - at);
+            }
+            t.done(0.28)
         }
         Cue::Swing => {
             let mut t = Take::new(0.24, sr, seed);
@@ -713,7 +809,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wildlife_calls_have_separate_registers_and_short_hit_responses() {
+    fn procedural_wildlife_calls_have_separate_registers_and_short_hit_responses() {
         let bank = every_cue();
         for sr in [8_000.0, 48_000.0] {
             for (kind, range) in [
@@ -725,7 +821,9 @@ mod tests {
                 for cue in [Cue::Voice(kind), Cue::Wound(kind), Cue::Slain(kind)] {
                     assert!(bank.contains(&cue));
                     for take in 0..takes(cue) {
-                        let samples = render(cue, take, sr);
+                        // Check the fallback's exact tuned harmonics even when
+                        // a recording with its own register is installed.
+                        let samples = procedural(cue, take, sr);
                         let energy = samples.iter().map(|s| s * s).sum::<f32>();
                         let rms = (energy / samples.len() as f32).sqrt();
                         assert!((0.025..0.22).contains(&rms), "{cue:?} RMS {rms}");
