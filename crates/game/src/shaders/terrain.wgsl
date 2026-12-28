@@ -130,13 +130,12 @@ fn distant_light(i: Pixel, n: vec3<f32>, glow: f32) -> vec3<f32> {
 
 // Trilinear filtering uses the long axis in both directions. On an
 // oblique floor or wall it can erase still-resolvable lateral texels.
-// The parallelogram area / long axis estimates the short footprint;
-// the 8x hardware anisotropy limit prevents a false promise of detail
-// if even the narrowed footprint covers a whole tile.
+// The parallelogram area / long axis estimates the short footprint.
+// Once the long axis spans a whole tile the average colour is at least
+// as close to a supersampled image, and much cheaper.
 fn oblique(dx: vec2<f32>, dy: vec2<f32>, footprint: f32) -> bool {
-    if !SUPPORT_OBLIQUE_FILTER || footprint <= 1.0 / 32.0 || footprint >= 8.0 { return false; }
-    let area = abs(dx.x * dy.y - dx.y * dy.x);
-    return 2.0 * area < footprint * footprint && area < footprint;
+    if footprint <= 1.0 / 32.0 || footprint >= 1.0 { return false; }
+    return 2.0 * abs(dx.x * dy.y - dx.y * dy.x) < footprint * footprint;
 }
 
 fn surface(i: Pixel, col: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f32>, hash: f32, footprint: f32, filtered: bool) -> vec4<f32> {
@@ -212,8 +211,12 @@ fn fs_opaque(v: VOut) -> OpaqueOutput {
     // intersection. Unlike helper-lane differences, these gradients are
     // independent of triangles, tile scheduling and neighboring faces.
     // Sloping fluid surfaces and canopies retain their existing filters.
+    // The differences above still rule out surfaces that are clearly too
+    // near, too far or facing the camera, with a margin for their error.
     var filtered = false;
-    if SUPPORT_OBLIQUE_FILTER && i.mat.y != 2.0 && i.layer != LAYER_EMBER && i.face < 6u && footprint > 1.0 / 64.0 {
+    if SUPPORT_OBLIQUE_FILTER && footprint > 1.0 / 40.0 && footprint < 1.1
+        && 1.7 * abs(dx.x * dy.y - dx.y * dy.x) < footprint * footprint
+        && i.mat.y != 2.0 && i.layer != LAYER_EMBER && i.face < 6u {
         let axis = i.face >> 1u;
         let ray = F.r0.xyz + F.rx.xyz * v.pos.x + F.ry.xyz * v.pos.y;
         if abs(ray[axis]) > 1e-6 {
@@ -238,17 +241,14 @@ fn fs_opaque(v: VOut) -> OpaqueOutput {
     var h = 0.5;
     var flip = vec2<f32>(1.0);
     var col: vec4<f32>;
-    if footprint >= 1.0 && !filtered {
-        // The entire resolvable footprint is covered by the final average.
+    if footprint >= 1.0 {
+        // A whole tile falls inside one pixel. Its coverage-weighted linear
+        // average is already in the last mip. Skip filtering and cell work.
         col = textureLoad(albedo_tex, vec2<i32>(0), i.layer, textureNumLevels(albedo_tex) - 1u);
     } else {
-        // Average a repeated pattern, rather than mirror it across several
-        // unresolved blocks along the long axis.
-        if footprint < 1.0 {
-            if i.mat.w != 0.0 { h = cell_hash(i); }
-            if i.mat.w < 0.0 {
-                flip = select(vec2<f32>(1.0), vec2<f32>(-1.0), vec2<f32>(h, fract(h * 2.0)) < vec2<f32>(0.5));
-            }
+        if i.mat.w != 0.0 { h = cell_hash(i); }
+        if i.mat.w < 0.0 {
+            flip = select(vec2<f32>(1.0), vec2<f32>(-1.0), vec2<f32>(h, fract(h * 2.0)) < vec2<f32>(0.5));
         }
         if filtered {
             col = textureSampleGrad(albedo_tex, oblique_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
