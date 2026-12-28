@@ -1,5 +1,6 @@
 mod dive_bench;
 mod water;
+mod quality_oracle;
 
 use super::*;
 use glam::DVec3;
