@@ -491,8 +491,10 @@ impl Session {
         self.hear(audio);
         // Fluid contacts are refreshed by travel. A render-only frame right
         // after relocation still has the player's cleared contact flags.
-        if audio.is_none() || self.sim.player.dead {
+        if audio.is_none() {
             self.sounds = soundscape::Soundscape::default();
+        } else if self.sim.player.dead {
+            self.sounds.fallen(&self.sim.player);
         } else if let Some(a) = audio
             && travel_time > 0.0
             && let Some((cue, gain, pan)) = self.sounds.travel(&self.sim.player, travel_time as f32)
@@ -921,7 +923,19 @@ impl Session {
                 s.thing(c.item.id, 1.0);
             }
             _ => {
-                let m = Mat4::from_rotation_translation(Quat::from_rotation_y(-yaw), rel);
+                let rotation = Quat::from_rotation_y(-yaw);
+                let m = if c.kind == Kind::Arrow && c.friendly && (!c.contact.floor || c.pos != c.last) {
+                    // The shot starts 0.4 blocks ahead. Its fletching extends
+                    // 0.51 blocks back, through the eye. Ease the flight model
+                    // in as it clears the bow, limiting its apparent size even
+                    // through the zoom lens. Keep the physics path untouched.
+                    let centre = rel + Vec3::Y * 0.08;
+                    let scale = ((centre.length() - 0.6) * s.lens_scale2.sqrt() / 1.6).min(1.0);
+                    if scale <= 0.0 { return; }
+                    Mat4::from_scale_rotation_translation(Vec3::splat(scale), rotation, centre - Vec3::Y * (0.08 * scale))
+                } else {
+                    Mat4::from_rotation_translation(rotation, rel)
+                };
                 if c.hurt > 0.0 {
                     s.flags = ((c.hurt / 0.45).min(1.0) * 255.0) as u32 * 0x1_0000;
                 }

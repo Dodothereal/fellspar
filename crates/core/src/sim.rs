@@ -1091,7 +1091,14 @@ impl Sim {
         }
         let at = self.player.eye() + self.player.look() * 0.4 - DVec3::Y * 0.08;
         let vel = self.player.look() * (10.0 + 30.0 * pull as f64) + self.player.vel * 0.4;
-        let c = Creature { vel, friendly: true, ..Creature::new(Kind::Arrow, at, birth_seed(at, self.tick)) };
+        // The renderer can see the arrow before its first physics tick.
+        // Its first two poses must start along the shot, not a random yaw.
+        let yaw = vel.x.atan2(-vel.z) as f32;
+        let pitch = vel.y.atan2(vel.x.hypot(vel.z)) as f32;
+        let c = Creature {
+            vel, last_vel: vel.as_vec3(), yaw, last_yaw: yaw, pitch, friendly: true,
+            ..Creature::new(Kind::Arrow, at, birth_seed(at, self.tick))
+        };
         self.creatures.push(c);
         self.use_up();
         self.player.exhaust(0.04 * pull);

@@ -8,6 +8,45 @@ fn settings() -> Settings {
 }
 
 #[test]
+fn arrows_leave_the_bow_aligned_and_clear_the_eye_before_appearing() {
+    let mut p = Player::new(DVec3::new(0.5, 120.0, 0.5), Mode::Shape);
+    p.pack.slots[p.held] = Stack::new(it::BOW, 1);
+    let mut s = Session::assemble(Sim::new(World::new(2026), p), None, "Bow".into(), 2026, &settings(), false);
+    for (yaw, pitch) in [(0.0, 0.0), (1.35, -0.5), (-2.85, 1.2)] {
+        s.sim.player.yaw = yaw;
+        s.sim.player.pitch = pitch;
+        s.sim.loose(1.0);
+        let c = s.sim.creatures.last().unwrap();
+        let direction = c.vel.normalize().as_vec3();
+        let rotation = Quat::from_rotation_y(-c.last_yaw) * Quat::from_rotation_x(c.pitch);
+        assert!((rotation * Vec3::NEG_Z).distance(direction) < 1e-5);
+        assert_eq!(c.last_yaw, c.yaw);
+        let start = (c.pos - s.sim.player.eye()).as_vec3();
+        for zoom in [1.0_f32, 3.5, 8.0] {
+            let mut stage = Stage { lens_scale2: zoom.recip().powi(2), ..Default::default() };
+            s.draw_creature(&mut stage, c, start, 0.0, false);
+            assert!(stage.list.is_empty());
+            for distance in [0.7, 1.0, 1.5, 2.4, 6.0, 16.0] {
+                stage.list.clear();
+                s.draw_creature(&mut stage, c, start + direction * (distance - 0.4), 1.0, false);
+                assert_eq!(stage.list.len(), 4);
+                // At the widest part of either feather, the shot covers only
+                // a small fraction of the field even at maximum magnification.
+                for part in &stage.list {
+                    for i in 0..8 {
+                        let v = vec3((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32) - 0.5;
+                        let corner = Vec3::from_array(part.rows.map(|r| r.dot(v.extend(1.0))));
+                        let local = rotation.inverse() * corner;
+                        assert!(local.z < -0.5);
+                        assert!(local.truncate().length() * zoom < -local.z * 0.08);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_zoomed_bow_follows_the_string_through_release_then_lowers() {
     let mut p = Player::new(DVec3::new(0.5, 120.0, 0.5), Mode::Shape);
     p.pack.slots[p.held] = Stack::new(it::BOW, 1);

@@ -329,6 +329,15 @@ fn output<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal:
     )
 }
 
+// Flush inaudible tails before they get stuck in subnormal arithmetic
+// on hosts that retain denormals in the audio callback.
+fn smooth(level: &mut f32, target: f32, amount: f32) {
+    *level += (target - *level) * amount;
+    if level.abs() < 1e-16 {
+        *level = 0.0;
+    }
+}
+
 // A room per source lets the same fader silence both the sound and its
 // reflections, without cutting off echoes from the other sources.
 struct Bus {
@@ -343,8 +352,8 @@ impl Bus {
     }
 
     fn filter(&mut self, l: f32, r: f32, cutoff: f32) -> (f32, f32) {
-        self.lp[0] += (l - self.lp[0]) * cutoff;
-        self.lp[1] += (r - self.lp[1]) * cutoff;
+        smooth(&mut self.lp[0], l, cutoff);
+        smooth(&mut self.lp[1], r, cutoff);
         (self.lp[0] * self.gain, self.lp[1] * self.gain)
     }
 }
@@ -476,8 +485,8 @@ impl Mixer {
             // octave above the more distant score, weather and room (~435 Hz).
             let pole = self.ambience.under() * self.water;
             let direct = 1.0 - pole * self.water;
-            self.direct[0] += (frame[0] - self.direct[0]) * direct;
-            self.direct[1] += (frame[1] - self.direct[1]) * direct;
+            smooth(&mut self.direct[0], frame[0], direct);
+            smooth(&mut self.direct[1], frame[1], direct);
             let (el, er) = self.effects.filter(el * 0.6, er * 0.6, 1.0 - pole);
             let (al, ar) = self.environment.filter(a + al * 0.6, b + ar * 0.6, 1.0 - pole);
             let (ml, mr) = self.music.filter(ml + wl * 0.6, mr + wr * 0.6, 1.0 - pole);

@@ -3,6 +3,20 @@ use super::*;
 use fellspar_core::block::Sound;
 use fellspar_core::creature::Kind;
 
+#[test]
+fn quiet_underwater_filters_reach_digital_silence() {
+    let mut bus = Bus::new(192_000.0);
+    bus.gain = 1.0;
+    bus.filter(0.7, -0.5, 1.0);
+    let mut direct = -0.5;
+    for _ in 0..4096 {
+        bus.filter(0.0, 0.0, 0.014);
+        smooth(&mut direct, 0.0, 0.028);
+    }
+    assert_eq!(bus.lp, [0.0; 2]);
+    assert_eq!(direct, 0.0);
+}
+
 impl Audio {
     /// Drive the same stereo callback from an offscreen game clock. Preload
     /// all takes so startup timing cannot change the first few sounds.

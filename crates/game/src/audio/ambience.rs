@@ -2,7 +2,7 @@
 //! have their own envelopes, including when a portal crossing is reversed.
 mod layer;
 
-use super::Air;
+use super::{Air, smooth};
 use fellspar_core::worldgen::Dimension;
 use layer::Layer;
 use std::f32::consts::TAU;
@@ -18,14 +18,6 @@ fn tone(phase: &mut f32, step: f32) -> f32 {
         *phase -= TAU;
     }
     phase.sin()
-}
-
-fn smooth(level: &mut f32, target: f32, amount: f32) {
-    *level += (target - *level) * amount;
-    // A weather fade can otherwise spend hours in subnormal arithmetic.
-    if level.abs() < 1e-16 {
-        *level = 0.0;
-    }
 }
 
 /// A narrow band of wind through a hollow. The noise excites the resonance

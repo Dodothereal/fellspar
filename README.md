@@ -127,6 +127,8 @@ Press **Esc** and open **Settings**. The top-left FPS counter is on by default. 
 
 Worlds and settings live in `%APPDATA%\Fellspar` on Windows and `~/Library/Application Support/Fellspar` on macOS. Set `FELLSPAR_HOME` to use another folder. Under **Worlds**, archiving a world is reversible. Permanent deletion is a separate action in the archive.
 
+Version 0.3.1 fills gaps under the water in newly generated seabeds. Previously edited sections keep their saved blocks, including any old air pockets, so existing underwater rooms stay dry.
+
 When you first open a 0.1.0 or 0.2.0 world, the game makes a playable copy in `backup-v0.1.0` or `backup-v0.2.0` inside that world before upgrading it. If the name is taken by a different copy, a number is added. A failed backup stops the upgrade. Browsing the world list leaves the saves alone.
 
 Open the upgraded world with 0.3.0 or later. Earlier versions cannot read the new animals and building materials. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds` before using the older version. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.

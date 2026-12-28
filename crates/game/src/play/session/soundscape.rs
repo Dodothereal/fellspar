@@ -28,6 +28,15 @@ impl Soundscape {
         self.under
     }
 
+    // The camera stays in place on the Fallen screen. Forget the last
+    // stroke and equipment change without surfacing before the respawn.
+    pub(super) fn fallen(&mut self, p: &Player) {
+        if self.last.is_some() {
+            *self = Self::default();
+        }
+        self.under = p.eyes_in == Some(id::WATER);
+    }
+
     pub(super) fn wade(&self) -> bool {
         !self.under && self.crossing == 0.0 && self.water_gap <= 0.0
     }
@@ -223,6 +232,24 @@ mod tests {
         assert_eq!(bay.columns.len(), 1);
         bay.columns.values_mut().next().unwrap().light = None;
         assert_eq!(surroundings(&bay, eye), (0.0, 0.0));
+    }
+
+    #[test]
+    fn drowning_keeps_the_listener_underwater_until_respawn() {
+        let mut sounds = Soundscape::default();
+        let mut p = Player::new(DVec3::ZERO, Mode::Wander);
+        p.eyes_in = Some(id::WATER);
+        sounds.travel(&p, 0.1);
+        p.dead = true;
+        for _ in 0..3 {
+            sounds.fallen(&p);
+            assert!(sounds.under());
+            assert_eq!(sounds.hands(0.5, true, 0.0), None);
+        }
+        p.dead = false;
+        p.eyes_in = None;
+        assert_eq!(sounds.travel(&p, 0.1), None);
+        assert!(!sounds.under());
     }
 
     #[test]
