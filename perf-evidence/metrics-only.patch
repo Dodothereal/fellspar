@@ -1,0 +1,35 @@
+diff --git a/crates/game/src/bench/submit.rs b/crates/game/src/bench/submit.rs
+index b10d83d..af5e514 100644
+--- a/crates/game/src/bench/submit.rs
++++ b/crates/game/src/bench/submit.rs
+@@ -35,17 +35,30 @@ pub(super) fn measure(r: &mut Report, st: &mut Studio, mode: &str, base: Scene)
+         }
+         let mut frame = WARMUP;
+         let mut shadow_frames = 0;
++        let mut frame_ms = Vec::with_capacity(SAMPLES);
+         let cpu = median(SAMPLES, || {
+             frame += 1;
+             let scene = if moving { moving_view(base, frame) } else { base };
++            let began = std::time::Instant::now();
+             let elapsed = secs(|| st.frame(&scene));
+             st.wait();
++            frame_ms.push(began.elapsed().as_secs_f64()*1000.0);
+             check_geometry(&st.renderer.terrain.stats, label);
+             // Count frames with nonempty terrain shadow draws. The public
+             // stats do not expose individual cascades or actor-only passes.
+             shadow_frames += usize::from(st.renderer.terrain.stats.quads_shadow > 0);
+             elapsed
+         });
++        // A fenced sample is wall time until scene work has completed, not
++        // display present latency. Keep quantiles and tail mean outside the loop.
++        frame_ms.sort_by(f64::total_cmp);
++        for (label_q, rank) in [("p50", 50), ("p95", 95), ("p99", 99)] {
++            r.add(&format!("{mode}: fenced frame {label_q} ({label})"),
++                  frame_ms[(rank*SAMPLES).div_ceil(100) - 1], "ms");
++        }
++        let worst = &frame_ms[SAMPLES-SAMPLES.div_ceil(100)..];
++        r.add(&format!("{mode}: fenced slowest 1% mean ({label})"),
++              1000.0*worst.len() as f64 / worst.iter().sum::<f64>(), "frames/s");
+         let stats = &st.renderer.terrain.stats;
+         r.add(&format!("{mode}: CPU submit median ({label})"), cpu * 1e3, "ms");
+         r.add(&format!("{mode}: terrain shadow frames per {SAMPLES} ({label})"), shadow_frames as f64, "frames");
