@@ -886,3 +886,53 @@ pub fn review(args: &[String]) {
 
 #[cfg(test)]
 mod walkthrough;
+
+/// Matched real Game::frame, full-quality outdoor weather and crowd recording.
+/// Fixed input clock, legacy and candidate compile THIS IDENTICAL fixture.
+/// GPU completions determine throughput, not the simulation step or refresh.
+#[cfg(test)]
+#[test]
+#[ignore = "native graphics; isolated disposable storm walk performance trace"]
+fn recorded_storm_walk() {
+    use std::time::Instant;
+    let root=std::env::temp_dir().join(format!("fellspar-storm-walk-{}",std::process::id()));
+    std::fs::create_dir(&root).expect("fresh temporary test world");
+    let mut t=Tester::new(&root,None,(1920,1080),Settings::default());
+    t.game.create("Storm trail", "2026", Mode::Wander).unwrap();
+    assert!(t.until(12000,|g|g.screen==Screen::Play && g.session.stream.settled()));
+    t.game.command("sky storm");
+    t.game.command("time noon");
+    t.game.command("call lanternmoth 12");
+    t.game.command("call bramblehart 8");
+    t.game.session.sim.player.pack.slots[0]=Stack::new(it::IRON_PICK,1);
+    let at=t.game.session.sim.player.pos;
+    const N:usize=720;
+    let dt=1.0/120.0;
+    t.frames(80);
+    t.game.renderer.gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let mut cpu=Vec::with_capacity(N);
+    let mut frame=Vec::with_capacity(N);
+    let mut rain=0;let mut snow=0;let mut crowd=0;
+    let began=Instant::now();
+    for i in 0..N {
+        t.game.input.key(K::KeyW,true);
+        t.game.input.key(K::KeyD,(240..420).contains(&i));
+        t.game.input.look=vec2(0.9*(i as f32*0.021).cos(),0.25*(i as f32*0.026).sin());
+        let tick=Instant::now(); t.frame(dt); frame.push(tick.elapsed().as_secs_f64()*1000.);
+        cpu.push(t.game.prepared_ms as f64);
+        assert!(t.game.screen==Screen::Play && !t.game.renderer.terrain.stats.clipped);
+        if i%60==0 {
+            let scene=t.game.session.camera(0.,&t.game.settings);
+            rain+=usize::from(scene.rain>0.15);snow+=usize::from(scene.snow>0.15);
+            crowd=crowd.max(t.game.session.sim.creatures.len());
+        }
+    }
+    t.game.renderer.gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let elapsed=began.elapsed().as_secs_f64();
+    let distance=t.game.session.sim.player.pos.distance(at);
+    assert!(rain+snow>=10 && distance>4.0 && crowd>=8,"trace not representative: {rain} {snow} {distance} {crowd}");
+    cpu.sort_by(f64::total_cmp);frame.sort_by(f64::total_cmp);
+    println!("STORM_WALK,frames={N},fps={:.4},submit_p50_ms={:.4},submit_p99_ms={:.4},prep_p50_ms={:.4},prep_p99_ms={:.4},wet_samples={},snow_samples={snow},crowd={crowd},distance={distance:.4}",N as f64/elapsed,frame[N/2],frame[N*99/100],cpu[N/2],cpu[N*99/100],rain+snow);
+    drop(t);
+    std::fs::remove_dir_all(&root).expect("remove this isolated test world");
+}
