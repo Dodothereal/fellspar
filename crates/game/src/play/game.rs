@@ -437,6 +437,9 @@ impl Game {
         let playing = !self.session.is_backdrop();
         self.renderer.measure = self.figures && self.hud && self.screen == Screen::Play;
         let events = std::mem::take(&mut self.session.stream.events);
+        // A pick belongs to the post-update world and player pose. Rendering
+        // does not mutate either; the outline and HUD can share this exact hit.
+        let pick = (self.hud && self.screen == Screen::Play).then(|| self.session.sim.target()).flatten();
         let mut frame = if matches!(self.screen, Screen::Arriving | Screen::ReadFailure) {
             // Upload terrain while it streams in, without shading an entire
             // hidden frame behind the opaque arrival screen.
@@ -444,11 +447,11 @@ impl Game {
             self.renderer.overlay_only()
         } else {
             let aspect = self.size.0 as f32 / self.size.1 as f32;
-            self.session.populate(&mut self.stage, &scene, aspect, playing && self.hud && self.screen == Screen::Play, &self.settings);
+            self.session.populate(&mut self.stage, &scene, aspect, playing && self.hud && self.screen == Screen::Play, pick, &self.settings);
             self.renderer.render(&scene, &self.session.stream, events, &self.stage, out)
         };
 
-        self.interface();
+        self.interface(pick);
         self.ui.finish(&self.renderer.gpu, &mut frame.encoder, out);
         self.prepared_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.renderer.submit(frame);
@@ -932,7 +935,7 @@ impl Game {
     }
 
     /// Draw whichever windows are open and act on them.
-    fn interface(&mut self) {
+    fn interface(&mut self, hit: Option<fellspar_core::physics::Hit>) {
         let gpu = &self.renderer.gpu;
         let t = self.clock;
         let mut pick = Pick::None;
@@ -958,9 +961,9 @@ impl Game {
                 let message = self.session.stream.read_error.as_deref().unwrap_or_default();
                 pick = screens::read_failure(&mut self.ui, gpu, message, self.session.played);
             }
-            Screen::Play => hud::draw(&mut self.ui, gpu, &self.session, self.hud, t),
+            Screen::Play => hud::draw(&mut self.ui, gpu, &self.session, self.hud, t, hit),
             Screen::Pause => {
-                hud::draw(&mut self.ui, gpu, &self.session, false, t);
+                hud::draw(&mut self.ui, gpu, &self.session, false, t, None);
                 pick = screens::pause(&mut self.ui, gpu, &self.session.name);
             }
             Screen::Guide(_) => pick = screens::guide(&mut self.ui, gpu, &mut self.guide_page),

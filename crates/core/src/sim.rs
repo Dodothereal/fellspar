@@ -774,7 +774,9 @@ impl Sim {
         self.creature_at(self.target().as_ref())
     }
 
-    fn creature_at(&self, block: Option<&Hit>) -> Option<usize> {
+    /// Use a block pick taken from this same player/world state, so the HUD and
+    /// outline share one ray without letting attacks use stale results.
+    pub fn creature_at(&self, block: Option<&Hit>) -> Option<usize> {
         let limit = block.map_or(4.2, |h| h.distance.min(4.2));
         let (eye, d) = (self.player.eye(), self.player.look() * limit);
         let mut best: Option<(f64, usize)> = None;

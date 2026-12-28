@@ -396,9 +396,9 @@ fn birds_above_the_lens_remain_visible_to_the_lake() {
     let s = Session::assemble(sim, None, "Bird".into(), 2026, &set, false);
     let scene = Scene { eye, pitch: -30.0_f32.to_radians(), ..Default::default() };
     let mut stage = Stage::default();
-    s.populate(&mut stage, &scene, 16.0 / 9.0, false, &set);
+    s.populate(&mut stage, &scene, 16.0 / 9.0, false, None, &set);
     assert!(stage.world_end > 0);
     set.reflections = 1;
-    s.populate(&mut stage, &scene, 16.0 / 9.0, false, &set);
+    s.populate(&mut stage, &scene, 16.0 / 9.0, false, None, &set);
     assert_eq!(stage.world_end, 0);
 }
