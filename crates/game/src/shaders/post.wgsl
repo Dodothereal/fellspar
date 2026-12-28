@@ -103,7 +103,6 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     let x1 = min(px.x + 1, hi.x);
     let y1 = min(px.y + 1, hi.y);
     var blend = 0.07;
-    var speed = 0.0;
     var valid = true;
     var prev: vec4<f32>;
     if F.jitter.w > 0.5 && grip == 0.0 {
@@ -132,7 +131,7 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
             valid = false;
         } else {
             prev = history(here, tag > 0.0);
-            speed = length((here - i.uv) * F.viewport.xy);
+            let speed = length((here - i.uv) * F.viewport.xy);
             if grip > 0.0 {
                 let expected = q.z / q.w;
                 valid = prev.a > 0.0 && abs(prev.a - expected) < max(0.001, 0.035 * expected);
@@ -143,12 +142,11 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
         }
     }
     if water {
-        // Refraction, surface ripples and the reflected scene have different
-        // motion; treating all of them as the opaque depth behind the water
-        // gives lagging highlights. Keep useful temporal AA, but shorten
-        // its response to actual eye movement and reject a non-water history.
+        // A newly visible water pixel must not inherit the opaque shore,
+        // hand or creature behind it. Retain the proven original temporal
+        // weighting within water itself: a more aggressive response
+        // creates new shimmer even with a perfectly current mirror.
         valid = valid && prev.a > 2.75;
-        blend = mix(select(0.32, 0.16, F.jitter.z > 0.5), 0.55, clamp(speed * 0.10, 0.0, 1.0));
     } else if moving {
         // Keep a short history on moving plumage and fur, only when
         // the centre tap still covers the subject (not a water surface).
@@ -194,11 +192,6 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
     let off = old - m1;
     let k = max(max(abs(off.x) / ext.x, abs(off.y) / ext.y), max(abs(off.z) / ext.z, 1.0));
     old = m1 + off / k;
-    if water {
-        // A newly revealed reflection can escape the current neighbourhood.
-        // Respond to that change rather than smearing old colours over it.
-        blend = max(blend, mix(0.16, 0.72, clamp((k - 1.0) * 0.55, 0.0, 1.0)));
-    }
     return vec4<f32>(unsquash(mix(rgb(old), c, blend)), tag);
 }
 
