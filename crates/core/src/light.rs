@@ -451,6 +451,12 @@ pub trait LightWorld {
     /// Skylight the cell receives directly: 15 in the open, less under isles.
     fn source(&self, x: i32, y: i32, z: i32) -> u16;
     fn loaded(&self, x: i32, z: i32) -> bool;
+    /// A target for a propagation step. The default suits dense test worlds;
+    /// sparse worlds can retrieve readiness and light in a single lookup.
+    #[inline]
+    fn loaded_light(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        self.loaded(x, z).then(|| self.light(x, y, z))
+    }
 }
 
 /// Reusable queues for edits.
@@ -500,10 +506,8 @@ impl Relight {
             at += 1;
             for (dx, dy, dz) in DIR {
                 let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                if !(Y_MIN..Y_MAX).contains(&ny) || !w.loaded(nx, nz) {
-                    continue;
-                }
-                let n = w.light(nx, ny, nz);
+                if !(Y_MIN..Y_MAX).contains(&ny) { continue; }
+                let Some(n) = w.loaded_light(nx, ny, nz) else { continue };
                 if n == 0 {
                     continue;
                 }
@@ -550,10 +554,8 @@ impl Relight {
             }
             for (dx, dy, dz) in DIR {
                 let (nx, ny, nz) = (x + dx, y + dy, z + dz);
-                if !(Y_MIN..Y_MAX).contains(&ny) || !w.loaded(nx, nz) {
-                    continue;
-                }
-                let old = w.light(nx, ny, nz);
+                if !(Y_MIN..Y_MAX).contains(&ny) { continue; }
+                let Some(old) = w.loaded_light(nx, ny, nz) else { continue };
                 let combined = brighter(old, next);
                 if combined == old {
                     continue;

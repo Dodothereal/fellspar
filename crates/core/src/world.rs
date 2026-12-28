@@ -245,6 +245,12 @@ impl LightWorld for World {
         self.column(x, z).map_or(0, |c| c.col.source((x & 31) as usize, y, (z & 31) as usize))
     }
     #[inline]
+    fn loaded_light(&self, x: i32, y: i32, z: i32) -> Option<u16> {
+        let stack = self.column(x, z)?.light.as_ref()?;
+        let Some(s) = section_of(y) else { return Some(if y >= Y_MAX { SUN } else { 0 }) };
+        Some(stack[s].get(vi((x & 31) as usize, (y & 31) as usize, (z & 31) as usize)))
+    }
+    #[inline]
     fn loaded(&self, x: i32, z: i32) -> bool {
         self.ready(x, z)
     }

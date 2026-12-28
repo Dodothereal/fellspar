@@ -201,6 +201,15 @@ impl Light {
     pub fn set(&mut self, i: usize, v: u16) {
         match self {
             Light::Uniform(u) if *u == v => {}
+            // A skylight-only edit does not need a 64 KiB colour section.
+            Light::Uniform(u) if *u < 16 && v < 16 => {
+                let both = (*u as u8) * 0x11;
+                let mut b: Box<[u8; CS3 / 2]> = boxed();
+                b.fill(both);
+                let sh = (i & 1) * 4;
+                b[i >> 1] = (both & !(15 << sh)) | (v as u8) << sh;
+                *self = Light::Sun(b);
+            }
             Light::Full(b) => b[i] = v,
             Light::Sun(b) if v < 16 => {
                 let sh = (i & 1) * 4;
@@ -208,8 +217,14 @@ impl Light {
             }
             _ => {
                 let mut w: Box<[u16; CS3]> = boxed();
-                for (j, d) in w.iter_mut().enumerate() {
-                    *d = self.get(j);
+                match self {
+                    Light::Uniform(old) => w.fill(*old),
+                    Light::Sun(packed) => {
+                        for (pair, &p) in w.as_chunks_mut::<2>().0.iter_mut().zip(packed.iter()) {
+                            *pair = [(p & 15) as u16, (p >> 4) as u16];
+                        }
+                    }
+                    Light::Full(_) => unreachable!(),
                 }
                 w[i] = v;
                 *self = Light::Full(w);
@@ -377,6 +392,20 @@ mod tests {
         let mut row = [0u16; 32];
         l.copy_row(64, &mut row);
         assert_eq!(&row[..], &cells[64..96]);
+    }
+
+    #[test]
+    fn sunlight_edits_stay_packed_until_any_colour_appears() {
+        let mut light = Light::Uniform(15);
+        for (i, v) in [(0, 0), (1, 7), (CS3 - 1, 3)] {
+            light.set(i, v);
+        }
+        assert_eq!(light.heap_bytes(), CS3 / 2);
+        light.set(17, 0xf12a);
+        for i in 0..CS3 {
+            let expected = match i { 0 => 0, 1 => 7, 17 => 0xf12a, j if j == CS3 - 1 => 3, _ => 15 };
+            assert_eq!(light.get(i), expected);
+        }
     }
 
     #[test]
