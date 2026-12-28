@@ -237,43 +237,48 @@ impl FlowField {
         self.columns[center] = start;
         self.routes[center + y as usize * AREA] = 0;
         self.queue.push_back((center + y as usize * AREA) as u32);
-        while let Some(p) = self.queue.pop_front() {
-            let p = p as usize;
-            let here = p & (AREA - 1);
-            let y = (p / AREA) as i32;
-            let x = (here % SIDE as usize) as i32;
-            let z = (here / SIDE as usize) as i32;
-            let d = self.routes[p] >> 2;
-            if d >= 60 {
-                continue;
-            }
+        // FIFO order already partitions the search into distance layers.
+        // Consume one entire frontier in its unchanged order; a route
+        // assigned in the current wave is not processed until the next.
+        for d in 0u8..60 {
+            let wave = self.queue.len();
+            if wave == 0 { break; }
+            for _ in 0..wave {
+                let p = self.queue.pop_front().unwrap();
+                let p = p as usize;
+                let here = p & (AREA - 1);
+                let y = (p / AREA) as i32;
+                let x = (here % SIDE as usize) as i32;
+                let z = (here / SIDE as usize) as i32;
 
-            // In reverse, a hunter can arrive from one block lower, or
-            // drop from up to three higher. Check the entire drop shaft.
-            let overhead = (self.columns[here].blocked >> (y + 2)).trailing_zeros();
-            let arrivals = ((1u32 << (2 + overhead.min(3))) - 1) << (y - 1);
-            for (dir, (dx, dz)) in DIRS.into_iter().enumerate() {
-                let (nx, nz) = (x - dx, z - dz);
-                if !(0..SIDE).contains(&nx) || !(0..SIDE).contains(&nz) {
-                    continue;
-                }
-                let index = column(nx, nz);
-                if self.columns[index].available == Profile::UNKNOWN.available {
-                    self.columns[index] = self.profile::<RETAIN>(w, nx, nz);
-                }
-                let next = &mut self.columns[index];
-                let mut candidates = next.available & arrivals;
-                // A step up needs room to jump on the takeoff side too.
-                if next.blocked & (1 << (y + 1)) != 0 {
-                    candidates &= !(1 << (y - 1));
-                }
-                next.available &= !candidates;
-                while candidates != 0 {
-                    let ny = candidates.trailing_zeros() as i32;
-                    candidates &= candidates - 1;
-                    let p = index + ny as usize * AREA;
-                    self.routes[p] = ((d + 1) << 2) | dir as u8;
-                    self.queue.push_back(p as u32);
+                // In reverse, a hunter can arrive from one block lower, or
+                // drop from up to three higher. Check the entire drop shaft.
+                let overhead = (self.columns[here].blocked >> (y + 2)).trailing_zeros();
+                let arrivals = ((1u32 << (2 + overhead.min(3))) - 1) << (y - 1);
+                for (dir, (dx, dz)) in DIRS.into_iter().enumerate() {
+                    let (nx, nz) = (x - dx, z - dz);
+                    if !(0..SIDE).contains(&nx) || !(0..SIDE).contains(&nz) {
+                        continue;
+                    }
+                    let index = column(nx, nz);
+                    if self.columns[index].available == Profile::UNKNOWN.available {
+                        self.columns[index] = self.profile::<RETAIN>(w, nx, nz);
+                    }
+                    let next = &mut self.columns[index];
+                    let mut candidates = next.available & arrivals;
+                    if candidates == 0 { continue; }
+                    // A step up needs room to jump on the takeoff side too.
+                    if next.blocked & (1 << (y + 1)) != 0 {
+                        candidates &= !(1 << (y - 1));
+                    }
+                    next.available &= !candidates;
+                    while candidates != 0 {
+                        let ny = candidates.trailing_zeros() as i32;
+                        candidates &= candidates - 1;
+                        let p = index + ny as usize * AREA;
+                        self.routes[p] = ((d + 1) << 2) | dir as u8;
+                        self.queue.push_back(p as u32);
+                    }
                 }
             }
         }

@@ -162,3 +162,60 @@ fn local_resonance_queries_match_v3_at_every_face_and_slope() {
         assert_eq!(resonance_near(&w,p),old(&w,p));
     }}
 }
+
+#[test]
+#[ignore="instrumented waterworks outlier analysis"]
+fn waterworks_breakdown() {
+    let mut s=settlement();
+    for x in -4..=6 { s.world.set(x,0,5,id::FILAMENT); }
+    s.world.set(7,0,5,id::LAMP);
+    s.player.mode=Mode::Shape;
+    for i in 0..480 {
+        if i%160==0 {
+            for z in [-24,-8,8,24] { for x in [-31,-15,1,17,33] {
+                let state=if i%320==0 {if (x+z)%3==0 {id::EMBERFLOW} else {id::WATER}} else {id::AIR};
+                s.world.set(x,3,z,state);
+            }}
+            s.world.set(-5,0,5,with_meta(id::SWITCH,(i%320==0) as u16));
+        }
+        s.player.yaw=(i as f32 * 0.008).sin()*2.2+i as f32*0.004;
+        let begin=Instant::now();
+        for j in 0..6 {
+            let want=Intent { forward:1., jump:i%27==0 && j==0,
+                sprint:i%130<45, strafe: if i%131<14 {0.4} else {0.0}, ..Default::default() };
+            if let Some(drop)=s.player.travel(&s.world,want,DT/6.) {s.landed(drop);}
+        }
+        let travel=begin.elapsed().as_micros();
+        // Instrument the same Sim::step sequence explicitly to locate the
+        // expensive phase. Production method itself is not instrumented.
+        let begin=Instant::now();
+        s.tick+=1;
+        if s.rules.clock {s.days+=DT/DAY_SECONDS;}
+        s.change_weather();
+        s.busy=(s.busy-DT as f32).max(0.0);
+        if !s.sleeping.is_empty() && s.tick.is_multiple_of(5) {s.wake_columns();}
+        let a=Instant::now();
+        s.react();
+        let react=a.elapsed().as_micros();
+        let a=Instant::now();
+        let pending=s.later.len();
+        s.run_later();
+        let later=a.elapsed().as_micros();
+        let a=Instant::now();
+        s.grow();
+        s.run_machines();
+        let growth=a.elapsed().as_micros();
+        let a=Instant::now();
+        s.live();
+        if s.rules.spawns && (s.tick.is_multiple_of(10)||(s.tick==1&&s.creatures.is_empty())) {s.populate();}
+        if s.player.endure(DT as f32) {s.events.push(if s.player.dead{Event::Died}else{Event::Hurt});}
+        if s.tick.is_multiple_of(5){s.tread();}
+        let alive=a.elapsed().as_micros();
+        s.stats.creatures=s.creatures.len() as u32;
+        s.stats.micros=begin.elapsed().as_micros() as u32;
+        if s.stats.micros>1000 {
+            println!("waterworks tick={} total={}us travel={travel} react={react} later={later} growth={growth} live={alive} changed={} pending={pending} events={}",s.tick,s.stats.micros,s.stats.updates,s.events.len());
+        }
+        s.events.clear();
+    }
+}
