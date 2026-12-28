@@ -316,6 +316,7 @@ pub struct Renderer {
     surface: wgpu::TextureView,
     tex_smp: wgpu::Sampler,
     far_smp: wgpu::Sampler,
+    oblique_smp: wgpu::Sampler,
     cascade_layout: wgpu::BindGroupLayout,
     cascades: Vec<Cascade>,
     redraws: Vec<ShadowDraw>,
@@ -410,6 +411,7 @@ impl Renderer {
                 entry(5, S::FRAGMENT, texture(D::D2Array, false)),
                 entry(6, S::FRAGMENT, sampler),
                 entry(7, S::FRAGMENT, sampler),
+                entry(8, S::FRAGMENT, sampler),
             ],
         );
         let cascade_layout = layout("cascade", &[entry(0, S::VERTEX, uniform())]);
@@ -432,7 +434,10 @@ impl Renderer {
         let common = include_str!("../shaders/common.wgsl");
         let quad = include_str!("../shaders/quad.wgsl").replace("WATER_LAYER", &(Tex::Water as u32).to_string()).replace("EMBER_LAYER", &(Tex::Emberflow as u32).to_string());
         let (enable, number) = if gpu.half { ("enable f16;\n", "f16") } else { ("", "f32") };
-        let ground = include_str!("../shaders/terrain.wgsl").replace("HALF", number);
+        let aniso = gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
+        let ground = include_str!("../shaders/terrain.wgsl")
+            .replace("HALF", number)
+            .replace("SUPPORT_OBLIQUE_FILTER", if aniso { "true" } else { "false" });
         let terrain_mod = gpu.shader("terrain", &[enable, common, &quad, &ground]);
         let shadow_mod = gpu.shader("shadow", &[common, &quad, include_str!("../shaders/shadow.wgsl")]);
         let water_common = include_str!("../shaders/water_common.wgsl");
@@ -559,6 +564,18 @@ impl Renderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        // Preserve nearest magnification and every existing water/actor
+        // sampler. Only minified opaque terrain uses the oblique footprint.
+        let oblique_smp = dev.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("oblique terrain"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
         let linear = dev.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let noise_view = upload_noise(&gpu, &noise);
         drop(noise);
@@ -578,7 +595,7 @@ impl Renderer {
         let actors = ActorPass::new(&gpu, common, actors::Layouts { frame: &frame_layout, lite: &lite_layout, cascade: &cascade_layout }, &albedo, &surface, &tex_smp);
         let (shadow_map, cascades) = make_shadows(&gpu, &cascade_layout, quality.shadow_size);
         let frame_bind = bind_frame(&gpu, &frame_layout, &frame_buf, &shadow_map, &shadow_smp, &noise_view, &noise_smp);
-        let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, [&tex_smp, &far_smp]);
+        let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, [&tex_smp, &far_smp, &oblique_smp]);
         let target_layouts = TargetLayouts { water: water_layout, contact: contact_layout, post: post_layout };
         let targets = Targets::new(&gpu, width, height, quality, &target_layouts, &linear);
         let timing = gpu.timestamps.then(|| Timing {
@@ -613,6 +630,7 @@ impl Renderer {
             surface,
             tex_smp,
             far_smp,
+            oblique_smp,
             cascade_layout,
             cascades,
             redraws: Vec::with_capacity(CASCADES),
@@ -870,7 +888,7 @@ impl Renderer {
         self.gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&data));
         if self.land_generation != self.terrain.generation {
             self.land_generation = self.terrain.generation;
-            self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, [&self.tex_smp, &self.far_smp]);
+            self.land_bind = bind_land(&self.gpu, &self.land_layout, &self.terrain, &self.materials, &self.albedo, &self.surface, [&self.tex_smp, &self.far_smp, &self.oblique_smp]);
         }
 
         self.spent[1] = began.elapsed().as_secs_f32() * 1e3;
@@ -1215,7 +1233,7 @@ fn bind_frame(gpu: &Gpu, layout: &wgpu::BindGroupLayout, buf: &wgpu::Buffer, map
     })
 }
 
-fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu::Buffer, albedo: &wgpu::TextureView, surface: &wgpu::TextureView, [smp, plain]: [&wgpu::Sampler; 2]) -> wgpu::BindGroup {
+fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu::Buffer, albedo: &wgpu::TextureView, surface: &wgpu::TextureView, [smp, plain, oblique]: [&wgpu::Sampler; 3]) -> wgpu::BindGroup {
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("land"),
         layout,
@@ -1228,6 +1246,7 @@ fn bind_land(gpu: &Gpu, layout: &wgpu::BindGroupLayout, t: &Terrain, mats: &wgpu
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(surface) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(smp) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(plain) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(oblique) },
         ],
     })
 }

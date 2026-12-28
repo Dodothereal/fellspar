@@ -2,6 +2,7 @@
 @group(1) @binding(5) var surface_tex: texture_2d_array<f32>;
 @group(1) @binding(6) var tex_smp: sampler;
 @group(1) @binding(7) var far_smp: sampler;
+@group(1) @binding(8) var oblique_smp: sampler;
 
 // Everything else is rebuilt per pixel, see `rel_of`.
 struct VOut {
@@ -127,7 +128,18 @@ fn distant_light(i: Pixel, n: vec3<f32>, glow: f32) -> vec3<f32> {
     return amb * i.ao + sun * mix(i.ao, 1.0, 0.6) + block * mix(i.ao, 1.0, 0.25) + glow * mix(2.6, 1.05, F.sun_dir.w * sky);
 }
 
-fn surface(i: Pixel, col: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f32>, hash: f32, footprint: f32) -> vec4<f32> {
+// Trilinear filtering uses the long axis in both directions. On an
+// oblique floor or wall it can erase still-resolvable lateral texels.
+// The parallelogram area / long axis estimates the short footprint;
+// the 8x hardware anisotropy limit prevents a false promise of detail
+// if even the narrowed footprint covers a whole tile.
+fn oblique(dx: vec2<f32>, dy: vec2<f32>, footprint: f32) -> bool {
+    if !SUPPORT_OBLIQUE_FILTER || footprint <= 1.0 / 32.0 || footprint >= 8.0 { return false; }
+    let area = abs(dx.x * dy.y - dx.y * dy.x);
+    return 2.0 * area < footprint * footprint && area < footprint;
+}
+
+fn surface(i: Pixel, col: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f32>, hash: f32, footprint: f32, filtered: bool) -> vec4<f32> {
     let n = face_normal(i.face);
     var color = col.rgb;
     if i.mat.y == 2.0 && col.a < 0.42 {
@@ -152,7 +164,11 @@ fn surface(i: Pixel, col: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f3
         sur = textureLoad(surface_tex, vec2<i32>(0), i.layer, textureNumLevels(surface_tex) - 1u);
     }
     if detailed || (sur.w > 0.0 && footprint < 1.0) {
-        sur = textureSampleGrad(surface_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        if filtered {
+            sur = textureSampleGrad(surface_tex, oblique_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        } else {
+            sur = textureSampleGrad(surface_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        }
     }
     var glow = sur.w;
     if i.layer == LAYER_EMBER {
@@ -191,21 +207,31 @@ fn fs_opaque(v: VOut) -> OpaqueOutput {
     let dx = dpdx(i.uv);
     let dy = dpdy(i.uv);
     let footprint = sqrt(max(dot(dx, dx), dot(dy, dy)));
+    // Keep cutouts, distant leaf closures and magnified pixels in their
+    // original filtering path. Only strongly oblique opaque tiles opt in.
+    let filtered = i.mat.y != 2.0 && oblique(dx, dy, footprint);
     var h = 0.5;
     var flip = vec2<f32>(1.0);
     var col: vec4<f32>;
-    if footprint >= 1.0 {
-        // A whole tile falls inside one pixel. Its coverage-weighted linear
-        // average is already in the last mip. Skip filtering and cell work.
+    if footprint >= 1.0 && !filtered {
+        // The entire resolvable footprint is covered by the final average.
         col = textureLoad(albedo_tex, vec2<i32>(0), i.layer, textureNumLevels(albedo_tex) - 1u);
     } else {
-        if i.mat.w != 0.0 { h = cell_hash(i); }
-        if i.mat.w < 0.0 {
-            flip = select(vec2<f32>(1.0), vec2<f32>(-1.0), vec2<f32>(h, fract(h * 2.0)) < vec2<f32>(0.5));
+        // Average a repeated pattern, rather than mirror it across several
+        // unresolved blocks along the long axis.
+        if footprint < 1.0 {
+            if i.mat.w != 0.0 { h = cell_hash(i); }
+            if i.mat.w < 0.0 {
+                flip = select(vec2<f32>(1.0), vec2<f32>(-1.0), vec2<f32>(h, fract(h * 2.0)) < vec2<f32>(0.5));
+            }
         }
-        col = textureSampleGrad(albedo_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        if filtered {
+            col = textureSampleGrad(albedo_tex, oblique_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        } else {
+            col = textureSampleGrad(albedo_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+        }
     }
-    return opaque_output(surface(i, col, dx, dy, flip, h, footprint));
+    return opaque_output(surface(i, col, dx, dy, flip, h, footprint, filtered));
 }
 
 @fragment
@@ -221,5 +247,5 @@ fn fs_cutout(v: CutOut) -> OpaqueOutput {
         if i.mat.y != 2.0 || i.face >= 6u || dither(i.px) >= smoothstep(96.0, 146.0, length(i.rel)) { discard; }
     }
     let footprint = sqrt(max(dot(dx, dx), dot(dy, dy)));
-    return opaque_output(surface(i, col, dx, dy, vec2<f32>(1.0), cell_hash(i), footprint));
+    return opaque_output(surface(i, col, dx, dy, vec2<f32>(1.0), cell_hash(i), footprint, false));
 }
