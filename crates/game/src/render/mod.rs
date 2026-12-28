@@ -1329,7 +1329,9 @@ impl Targets {
         let reflected = view(&gpu.target("reflected scene", rw, rh, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
         let window = view(&gpu.target("land above water", rw, rh, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
         let reflected_actors = view(&gpu.target("reflected wildlife", rw, rh, HDR, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
-        let reflected_depth = view(&gpu.target("reflection depth", rw, rh, DEPTH, U::RENDER_ATTACHMENT));
+        // Each reflection pass clears then discards depth. The depth
+        // attachment has no lifetime outside its pass on tile-based GPUs.
+        let reflected_depth = view(&gpu.target("reflection depth", rw, rh, DEPTH, U::RENDER_ATTACHMENT | U::TRANSIENT_ATTACHMENT));
         let contact_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ground depth"),
             layout: contact,
