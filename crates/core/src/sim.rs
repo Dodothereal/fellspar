@@ -460,22 +460,40 @@ impl Sim {
         self.effects(fx);
     }
 
-    /// Random growth and decay around the player.
+    /// Follow the original tick and position order. Most random draws simply
+    /// hit rock, air or healthy ground cover. Inspect consecutive no-op draws
+    /// from a single borrowed column. Reacquire after a real update: its
+    /// height map or even the PRNG seed may have changed.
     fn grow(&mut self) {
         let c = ColPos::of_block(self.player.pos.x.floor() as i32, self.player.pos.z.floor() as i32);
+        let r = reg();
         for dz in -4..=4 {
             for dx in -4..=4 {
                 let p = c.offset(dx, dz);
-                if self.world.columns.get(&p).is_none_or(|l| l.light.is_none()) {
-                    continue;
-                }
-                // A few cells near the surface and a few anywhere.
-                for k in 0..3 {
-                    let h = mix(p.x, k + (self.tick as i32) * 7, p.z, self.seed);
-                    let (x, z) = (p.x * 32 + (h & 31) as i32, p.z * 32 + (h >> 5 & 31) as i32);
-                    let top = self.world.sky_at(x, z);
-                    let y = if k < 2 { top - 1 + (h >> 10 & 3) as i32 - 1 } else { Y_MIN + 6 + (h >> 10) as i32 % (top - Y_MIN).max(8) };
-                    self.random_tick(x, y, z, h >> 16);
+                let mut k = 0;
+                while k < 3 {
+                    let Some(loaded) = self.world.columns.get(&p).filter(|l| l.light.is_some()) else { break };
+                    let col = &loaded.col;
+                    let update = (k..3).find_map(|sample| {
+                        k = sample + 1;
+                        let h = mix(p.x, sample + self.tick as i32 * 7, p.z, self.seed);
+                        let (lx, lz) = ((h & 31) as usize, (h >> 5 & 31) as usize);
+                        let top = col.sky[lz * CS + lx] as i32;
+                        let y = if sample < 2 { top - 1 + (h >> 10 & 3) as i32 - 1 } else { Y_MIN + 6 + (h >> 10) as i32 % (top - Y_MIN).max(8) };
+                        let i = id_of(col.get(lx, y, lz));
+                        let needs_update = match i {
+                            id::BARLEY | id::EMBERROOT | id::BLUEBEAN | id::TILLED | id::TILLED_WET => true,
+                            id::LOAM => r.absorb[id_of(col.get(lx, y+1, lz)) as usize] == 0,
+                            id::SUN_SWARD..=id::SNOW_SWARD => {
+                                let up = col.get(lx, y+1, lz);
+                                r.opaque(up) || crate::mesh::fluid_in(up).is_some()
+                            },
+                            id::LANTERN_LEAF | id::DUSK_LEAF | id::CINDER_LEAF | id::RIME_LEAF | id::FEN_LEAF => loaded.edited != 0,
+                            _ => false,
+                        };
+                        needs_update.then_some((p.x * 32 + lx as i32, y, p.z * 32 + lz as i32, h >> 16))
+                    });
+                    if let Some((x,y,z,h)) = update { self.random_tick(x,y,z,h); }
                 }
             }
         }
@@ -524,23 +542,51 @@ impl Sim {
         }
     }
 
-    /// Whether leaves reach timber within six steps.
+    /// An edited leaf survives if timber (or the unknown world boundary)
+    /// touches any of the leaves reachable in seven steps. Mark each queried
+    /// cell, including empty cells, before reading it. The bounded diamond
+    /// holds 575 queue entries; the one-cell apron also fits in 17³ bits.
     fn leaf_is_fed(&self, x: i32, y: i32, z: i32) -> bool {
-        let leaf = |s: State| reg().flags(s) & block::F_LEAVES != 0;
-        let mut seen = FxHashSet::default();
-        let mut q = std::collections::VecDeque::from([((x, y, z), 0)]);
-        seen.insert((x, y, z));
-        while let Some((p, d)) = q.pop_front() {
-            for f in FACE_DIR {
-                let n = (p.0 + f[0], p.1 + f[1], p.2 + f[2]);
-                let s = self.world.get(n.0, n.1, n.2);
-                if recipe::LOGS.contains(&id_of(s)) || id_of(s) == id::UNDERBONE {
-                    return true;
-                }
-                if d < 7 && leaf(s) && seen.insert(n) {
-                    q.push_back((n, d + 1));
+        const SIDE: usize = 17;
+        const PLANE: usize = SIDE * SIDE;
+        const CENTER: usize = 8 * (1 + SIDE + PLANE);
+        let mut seen = [0u64; (SIDE * PLANE).div_ceil(64)];
+        let mut queue = [0u16; 575];
+        queue[0] = CENTER as u16;
+        seen[CENTER / 64] |= 1 << (CENTER & 63);
+        let (mut begin, mut end) = (0, 1);
+        // 17×17 horizontal extent spans at most four 32×32 columns.
+        let base = ColPos::of_block(x.wrapping_sub(8), z.wrapping_sub(8));
+        let far = ColPos::of_block(x.wrapping_add(8), z.wrapping_add(8));
+        let cols: [Option<&Column>; 4] = std::array::from_fn(|i| {
+            let p = ColPos::new(if i & 1 == 0 { base.x } else { far.x }, if i < 2 { base.z } else { far.z });
+            self.world.columns.get(&p).map(|l| l.col.as_ref())
+        });
+        let r = reg();
+        for depth in 0..=7 {
+            let count = end;
+            for k in begin..count {
+                let p = queue[k] as usize;
+                for n in [p+1,p-1,p+SIDE,p-SIDE,p+PLANE,p-PLANE] {
+                    let bit = 1u64 << (n & 63);
+                    if seen[n / 64] & bit != 0 { continue; }
+                    seen[n / 64] |= bit;
+                    let u = x.wrapping_add((n % SIDE) as i32 - 8);
+                    let v = z.wrapping_add((n / PLANE) as i32 - 8);
+                    let j = y.wrapping_add((n / SIDE % SIDE) as i32 - 8);
+                    let col = usize::from((u >> 5) != base.x) | (usize::from((v >> 5) != base.z) << 1);
+                    let s = if j >= Y_MAX { id::AIR } else {
+                        cols[col].map_or(id::UNDERBONE, |c| c.get((u & 31) as usize,j,(v & 31) as usize))
+                    };
+                    if id_of(s) == id::UNDERBONE || recipe::LOGS.contains(&id_of(s)) { return true; }
+                    if depth < 7 && r.flags(s) & block::F_LEAVES != 0 {
+                        queue[end] = n as u16;
+                        end += 1;
+                    }
                 }
             }
+            if end == count { break; }
+            begin = count;
         }
         false
     }
@@ -1909,3 +1955,6 @@ mod tests {
         assert!(s.player.pack.slots[0].is_empty());
     }
 }
+
+#[cfg(test)]
+mod growth_tests;
