@@ -95,6 +95,7 @@ impl Capture {
         plane != self.plane
             || self.underwater != (scene.submerged == 1)
             || tangent < self.tangent * 0.64
+            || (close && (tangent - self.tangent).abs() > 0.0001 * self.tangent.max(1.0))
             || shift.length_squared() > tolerance * tolerance
             || (scene.days - self.days).abs() > 0.00055
             || self.weather.distance_squared(Vec4::new(scene.clouds, scene.rain, scene.snow, scene.flash)) > 0.0025
@@ -137,7 +138,9 @@ impl Mirror {
         // current view, avoiding a texture-grid jump on every bob or turn.
         if close && let Some(previous) = self.image
             && previous.plane == plane && !previous.underwater
-            && capture.tangent >= previous.tangent * 0.64
+            // The guard can retain orientation, not a wider optical lens.
+            // A zoom change needs the new projection even at a fixed eye.
+            && (capture.tangent - previous.tangent).abs() <= 0.0001 * previous.tangent.max(1.0)
             && previous.covers(scene, aspect, capture.tangent)
         {
             capture.projection = previous.projection;
@@ -248,6 +251,11 @@ mod tests {
             assert_eq!(c.projection, lens);
         }
         assert!(m.update(&scene, Some(plane), aspect, true).is_none());
+        scene.fov_y *= 0.82;
+        scene.clock += 1.0 / 60.0;
+        assert!(m.update(&scene, Some(plane), aspect, true).is_some());
+        assert_ne!(m.image.unwrap().projection, lens);
+        assert_eq!(m.image.unwrap().tangent, (0.5 * scene.fov_y).tan());
         let mut far = Mirror::default();
         assert!(far.update(&scene, Some(plane), aspect, false).is_some());
         scene.eye.x += 0.073;
