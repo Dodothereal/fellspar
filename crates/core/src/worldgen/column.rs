@@ -136,22 +136,41 @@ fn corners(f: &[f32], i: usize) -> [f32; 8] {
     [a[0], a[1], a[LN], a[LN + 1], a[PLANE], a[PLANE + 1], a[PLANE + LN], a[PLANE + LN + 1]]
 }
 
-/// Smallest absolute value a trilinear cell can take.
-#[inline(always)]
-fn min_abs(c: &[f32; 8]) -> f32 {
-    let (lo, hi) = bounds(c);
-    if lo > 0.0 {
-        lo
-    } else if hi < 0.0 {
-        -hi
-    } else {
-        0.0
+// A mask for eight adjacent cave tiles. First reduce each vertical edge,
+// then share its comparisons with the four tiles that touch it. Comparing
+// both halves separately is equivalent to taking min/max of all corners.
+fn cave_masks(a: &[f32], b: &[f32], cav: &[f32], rock: &[f32], cells: usize) -> Vec<[u8; 64]> {
+    const SEAM: f32 = 0.30;
+    let mut out = vec![[0u8; 64]; cells];
+    for (cy, tiles) in out.iter_mut().enumerate().skip(1) {
+        let by = Y_MIN + cy as i32 * 4;
+        let depth = ((40.0 - by as f32) / 200.0).clamp(0.0, 1.0);
+        let bore = 0.092 * (0.85 + 0.45 * depth);
+        let hall = 0.50 - 0.20 * depth;
+        fn frame(v: &[f32], cy: usize) -> &[f32; PLANE * 2] {
+            v[cy * PLANE..][..PLANE * 2].try_into().unwrap()
+        }
+        let (a, b, c, r) = (frame(a, cy), frame(b, cy), frame(cav, cy), frame(rock, cy));
+        let mut edges = [0u8; PLANE];
+        for i in 0..PLANE {
+            let j = i + PLANE;
+            edges[i] = ((a[i] < bore) | (a[j] < bore)) as u8
+                | ((((a[i] > -bore) | (a[j] > -bore)) as u8) << 1)
+                | ((((b[i] < bore) | (b[j] < bore)) as u8) << 2)
+                | ((((b[i] > -bore) | (b[j] > -bore)) as u8) << 3)
+                | ((((c[i] > hall) | (c[j] > hall)) as u8) << 4)
+                | ((((r[i] > SEAM) | (r[j] > SEAM)) as u8) << 5)
+                | ((((r[i] < -SEAM) | (r[j] < -SEAM)) as u8) << 6)
+                | ((((r[i].abs() <= SEAM) | (r[j].abs() <= SEAM)) as u8) << 7);
+        }
+        for z in 0..8 {
+            for x in 0..8 {
+                let j = z * LN + x;
+                tiles[z * 8 + x] = edges[j] | edges[j + 1] | edges[j + LN] | edges[j + LN + 1];
+            }
+        }
     }
-}
-
-#[inline(always)]
-fn bounds(c: &[f32; 8]) -> (f32, f32) {
-    c.iter().fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)))
+    out
 }
 
 /// Evaluate noise on an 8-block lattice and refine it to the 4-block one.
@@ -579,28 +598,47 @@ fn carve(g: &Generator, pos: ColPos, s: &Surface, f: Fields, raw: &mut [u8], ih:
 
     const BORE: f32 = 0.092;
     const SEAM: f32 = 0.30;
-    for cz in 0..8 {
-        for cx in 0..8 {
-            let mut tile_hi = i32::MIN;
-            let mut tile_lo = i32::MAX;
-            let mut wettest = f32::MAX;
-            for z in 0..4 {
-                for x in 0..4 {
-                    let h = ih[(cz * 4 + z) * CS + cx * 4 + x] as i32;
-                    tile_hi = tile_hi.max(h);
-                    tile_lo = tile_lo.min(h);
-                    wettest = wettest.min(s.mouth[s.at(cx * 4 + x + PAD, cz * 4 + z + PAD)]);
-                }
+    let masks = cave_masks(f.a, f.b, f.cavern, f.rock, cells);
+    let mut tiles = [(0usize, i32::MAX, f32::MAX); 64];
+    for (i, dst) in tiles.iter_mut().enumerate() {
+        let (cx, cz) = (i % 8, i / 8);
+        let mut tile_hi = i32::MIN;
+        let mut tile_lo = i32::MAX;
+        let mut wettest = f32::MAX;
+        for z in 0..4 {
+            for x in 0..4 {
+                let h = ih[(cz * 4 + z) * CS + cx * 4 + x] as i32;
+                tile_hi = tile_hi.max(h);
+                tile_lo = tile_lo.min(h);
+                wettest = wettest.min(s.mouth[s.at(cx * 4 + x + PAD, cz * 4 + z + PAD)]);
             }
-            let top = ((tile_hi - Y_MIN) as usize).div_ceil(4).min(cells);
-            for cy in 1..top {
+        }
+        *dst = (((tile_hi - Y_MIN) as usize).div_ceil(4).min(cells), tile_lo, wettest);
+    }
+    const WORDS: usize = (HEIGHT / 4).div_ceil(64);
+    let mut hits = [[0u64; WORDS]; 64];
+    // Walk the voxel buffer in height bands instead of repeatedly striding
+    // through the whole column. Emission only occurs at one fixed height.
+    for cy in 1..cells {
+        let by = Y_MIN + cy as i32 * 4;
+        let depth01 = ((40.0 - by as f32) / 200.0).clamp(0.0, 1.0);
+        let hall = 0.50 - 0.20 * depth01;
+        let bore = BORE * (0.85 + 0.45 * depth01);
+        for cz in 0..8 {
+            for cx in 0..8 {
+                let slot = cz * 8 + cx;
+                let (top, tile_lo, wettest) = tiles[slot];
+                let flags = masks[cy][slot];
+                let rock = flags >> 5;
+                let tunnel = flags & 15 == 15;
+                let cavern = flags & 16 != 0;
+                if cy >= top || rock & 3 == 0 && !tunnel && !cavern {
+                    continue;
+                }
                 let li = cy * PLANE + cz * LN + cx;
-                let by = Y_MIN + cy as i32 * 4;
 
                 // Basalt, chalk and marble bodies inside the fellstone.
-                let rc = corners(f.rock, li);
-                let (rlo, rhi) = bounds(&rc);
-                if rhi > SEAM || rlo < -SEAM {
+                if rock & 3 != 0 {
                     let kind = |v: f32| -> u8 {
                         if v > SEAM {
                             id::BASALT as u8
@@ -610,8 +648,12 @@ fn carve(g: &Generator, pos: ColPos, s: &Surface, f: Fields, raw: &mut [u8], ih:
                             0
                         }
                     };
-                    let whole = if rlo > SEAM || rhi < -SEAM { kind(rlo) } else { 0 };
-                    let v = if whole == 0 { tri(&rc) } else { [0.0; 64] };
+                    let whole = match rock {
+                        1 => id::BASALT as u8,
+                        2 => if by > -60 { id::CHALK as u8 } else { id::MARBLE as u8 },
+                        _ => 0,
+                    };
+                    let v = if whole == 0 { tri(&corners(f.rock, li)) } else { [0.0; 64] };
                     for y in 0..4 {
                         let base = layer(by + y as i32) + cz * 4 * CS + cx * 4;
                         for z in 0..4 {
@@ -627,21 +669,14 @@ fn carve(g: &Generator, pos: ColPos, s: &Surface, f: Fields, raw: &mut [u8], ih:
                 }
 
                 // Caves. Most cells are rejected from their corners alone.
-                let depth01 = ((40.0 - by as f32) / 200.0).clamp(0.0, 1.0);
-                let hall = 0.50 - 0.20 * depth01;
-                let bore = BORE * (0.85 + 0.45 * depth01);
-                let ac = corners(f.a, li);
-                let cc = corners(f.cavern, li);
-                let tunnel = min_abs(&ac) < bore && min_abs(&corners(f.b, li)) < bore;
-                let cavern = bounds(&cc).1 > hall;
                 if !tunnel && !cavern {
                     continue;
                 }
                 // Interpolation stays within the corner bounds. An excluded
                 // field cannot contribute even when the other one is open.
-                let av = if tunnel { tri(&ac) } else { [0.0; 64] };
+                let av = if tunnel { tri(&corners(f.a, li)) } else { [0.0; 64] };
                 let bv = if tunnel { tri(&corners(f.b, li)) } else { [0.0; 64] };
-                let cv = if cavern { tri(&cc) } else { [0.0; 64] };
+                let cv = if cavern { tri(&corners(f.cavern, li)) } else { [0.0; 64] };
                 // Even the thinnest underwater roof in this cell has full
                 // openness once it has 13 + 9 blocks of cover.
                 let deep = tile_lo - (by + 3) >= 22;
@@ -698,8 +733,19 @@ fn carve(g: &Generator, pos: ColPos, s: &Surface, f: Fields, raw: &mut [u8], ih:
                     }
                 }
                 if hit {
-                    f.carved.push((cy << 6 | cz << 3 | cx) as u32);
+                    hits[slot][cy / 64] |= 1u64 << (cy % 64);
                 }
+            }
+        }
+    }
+    // Decoration may read its neighbour. Restore the original tile-major,
+    // height-minor visit order without reordering or sorting voxels.
+    for (slot, words) in hits.into_iter().enumerate() {
+        for (i, mut bits) in words.into_iter().enumerate() {
+            while bits != 0 {
+                let cy = i * 64 + bits.trailing_zeros() as usize;
+                f.carved.push((cy << 6 | slot) as u32);
+                bits &= bits - 1;
             }
         }
     }
