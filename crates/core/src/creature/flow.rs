@@ -81,18 +81,28 @@ pub struct FlowField {
     routes: Vec<u8>,
     inputs: Option<[Option<Weak<Column>>; INPUTS]>,
     columns: Vec<Profile>,
+    profiles: [Vec<Profile>; 2],
     queue: VecDeque<(i32, i32, i32)>,
 }
 
 impl Default for FlowField {
     fn default() -> Self {
-        Self { origin: [0; 3], inputs: None, routes: vec![UNREACHED; AREA * HEIGHT as usize], columns: vec![Profile::UNKNOWN; AREA], queue: VecDeque::new() }
+        Self { origin: [0; 3], inputs: None, routes: vec![UNREACHED; AREA * HEIGHT as usize], columns: vec![Profile::UNKNOWN; AREA], profiles: std::array::from_fn(|_| vec![Profile::UNKNOWN; AREA]), queue: VecDeque::new() }
     }
 }
 
 #[inline]
 fn column(x: i32, z: i32) -> usize {
     (z * SIDE + x) as usize
+}
+
+#[inline]
+fn same_terrain(previous: Option<&Weak<Column>>, current: Option<&Arc<Column>>) -> bool {
+    match (previous,current) {
+        (Some(a),Some(b)) => a.as_ptr() == Arc::as_ptr(b),
+        (None,None) => true,
+        _ => false,
+    }
 }
 
 impl FlowField {
@@ -112,30 +122,72 @@ impl FlowField {
             w.columns.get(&pos).filter(|c| c.light.is_some()).map(|c| &c.col)
         });
         if self.origin == origin && self.inputs.as_ref().is_some_and(|prev| {
-            prev.iter().zip(current.iter()).all(|(a, b)| match (a, b) {
-                (Some(a), Some(b)) => a.as_ptr() == Arc::as_ptr(b),
-                (None, None) => true,
-                _ => false,
-            })
+            prev.iter().zip(current.iter()).all(|(a, b)| same_terrain(a.as_ref(), *b))
         }) { return false; }
-        self.rebuild(w, player);
+        self.prepare_profiles(origin, &current);
+        self.rebuild_impl::<true>(w, player);
         self.inputs = Some(current.map(|c| c.map(Arc::downgrade)));
         true
     }
 
+    /// A moved player needs a fresh breadth-first route (including tie
+    /// order). The unconsumed terrain masks underneath are independent of
+    /// that route: slide just the unchanged overlapping parts into place.
+    fn prepare_profiles(&mut self, origin: [i32; 3], current: &[Option<&Arc<Column>>; INPUTS]) {
+        let [old, next] = &mut self.profiles;
+        next.fill(Profile::UNKNOWN);
+        let [ox, oy, oz] = self.origin;
+        let [nx, ny, nz] = origin;
+        if oy == ny && let Some(previous) = &self.inputs {
+            let lo = ColPos::of_block(nx, nz);
+            let old_lo = ColPos::of_block(ox, oz);
+            for (i, col) in current.iter().enumerate() {
+                let c = lo.offset((i % SPAN) as i32, (i / SPAN) as i32);
+                let (dx, dz) = (c.x-old_lo.x, c.z-old_lo.z);
+                if !(0..SPAN as i32).contains(&dx) || !(0..SPAN as i32).contains(&dz) { continue; }
+                let j = dz as usize * SPAN + dx as usize;
+                if !same_terrain(previous[j].as_ref(), *col) { continue; }
+                let x0 = ox.max(nx).max(c.x * CS as i32);
+                let x1 = (ox + SIDE).min(nx + SIDE).min((c.x+1)*CS as i32);
+                if x0 >= x1 { continue; }
+                let z0 = oz.max(nz).max(c.z * CS as i32);
+                let z1 = (oz + SIDE).min(nz + SIDE).min((c.z+1)*CS as i32);
+                let span = (x1-x0) as usize;
+                for z in z0..z1 {
+                    let j = column(x0-ox,z-oz);
+                    let k = column(x0-nx,z-nz);
+                    next[k..k+span].copy_from_slice(&old[j..j+span]);
+                }
+            }
+        }
+        std::mem::swap(old,next);
+    }
+
+    #[inline]
+    fn profile<const RETAIN: bool>(&mut self, w: &World, x: i32, z: i32) -> Profile {
+        let [ox,oy,oz] = self.origin;
+        if !RETAIN { return Profile::read(w, ox+x, oy, oz+z); }
+        let p = &mut self.profiles[0][column(x,z)];
+        if p.available == Profile::UNKNOWN.available { *p = Profile::read(w, ox+x, oy, oz+z); }
+        *p
+    }
+
     pub fn rebuild(&mut self, w: &World, player: DVec3) {
         self.inputs = None;
+        self.rebuild_impl::<false>(w, player);
+    }
+
+    fn rebuild_impl<const RETAIN: bool>(&mut self, w: &World, player: DVec3) {
         let c = player.floor().as_ivec3();
         self.origin = [c.x - SIDE / 2, c.y - HEIGHT / 2, c.z - SIDE / 2];
         self.routes.fill(UNREACHED);
         self.columns.fill(Profile::UNKNOWN);
         self.queue.clear();
-        let [ox, oy, oz] = self.origin;
 
         // Project a jumping player down to the first actual floor. Never
         // seed a route in mid-air or on the far side of a dangerous surface.
         let center = column(SIDE / 2, SIDE / 2);
-        let mut start = Profile::read(w, c.x, oy, c.z);
+        let mut start = self.profile::<RETAIN>(w, SIDE/2, SIDE/2);
         let floor = start.blocked & ((1 << (HEIGHT / 2 + 1)) - 1);
         let y = (u32::BITS - floor.leading_zeros()) as i32;
         if start.available & (1 << y) == 0 {
@@ -162,10 +214,10 @@ impl FlowField {
                     continue;
                 }
                 let index = column(nx, nz);
-                let next = &mut self.columns[index];
-                if next.available == Profile::UNKNOWN.available {
-                    *next = Profile::read(w, ox + nx, oy, oz + nz);
+                if self.columns[index].available == Profile::UNKNOWN.available {
+                    self.columns[index] = self.profile::<RETAIN>(w, nx, nz);
                 }
+                let next = &mut self.columns[index];
                 let mut candidates = next.available & arrivals;
                 // A step up needs room to jump on the takeoff side too.
                 if next.blocked & (1 << (y + 1)) != 0 {
@@ -309,6 +361,22 @@ mod retained_tests {
         check(&mut field, &mut fresh, &w, p, true);
         field.rebuild(&w, p + DVec3::X); // explicit uncached invocation
         check(&mut field, &mut fresh, &w, p, true);
+    }
+
+    #[test]
+    fn moving_mask_cache_preserves_routes_through_many_edits() {
+        let mut w = stage(3);
+        let mut field = FlowField::default();
+        let mut fresh = FlowField::default();
+        for i in 0..192i32 {
+            let x = i - 95;
+            let z = i * 7 % 112 - 55;
+            w.set(x,0,z,if i%3==0 {id::AIR} else {id::BASALT});
+            // Some consecutive moves overlap almost completely; others
+            // cross a column, change height, or start over an absent cell.
+            let p = DVec3::new(x as f64 + 0.3, (i/20%3) as f64, z as f64 + 0.111);
+            check(&mut field,&mut fresh,&w,p,true);
+        }
     }
 
     #[test]
