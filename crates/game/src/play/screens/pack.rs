@@ -45,6 +45,8 @@ pub struct Bag {
     pub search_focused: bool,
     pub affordable: bool,
     history: Vec<BookPage>,
+    recipes: crafting::RecipeList,
+    catalogue: book::CatalogueList,
     shape_group: usize,
     preview: Option<ItemId>,
     /// Only newly spawned catalogue stacks can be replaced freely.

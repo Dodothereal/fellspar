@@ -1326,15 +1326,36 @@ impl Sim {
     pub fn stations(&self) -> Vec<Station> {
         let c = self.player.pos.floor().as_ivec3();
         let mut found = vec![Station::Hand];
-        for y in -2..=3 {
-            for z in -5..=5 {
-                for x in -5..=5 {
-                    let i = id_of(self.world.get(c.x + x, c.y + y, c.z + z));
-                    for s in [Station::Bench, Station::Loom, Station::Anvil] {
-                        if s.block() == Some(i) && !found.contains(&s) {
-                            found.push(s);
-                        }
+        let mut visit = |state: State| {
+            let station = match id_of(state) {
+                id::WORKBENCH => Station::Bench,
+                id::LOOM => Station::Loom,
+                id::ANVIL => Station::Anvil,
+                _ => return false,
+            };
+            if !found.contains(&station) { found.push(station); }
+            found.len() == 4
+        };
+        // Scan the same y/z/x order as before, but resolve each short row
+        // only at column boundaries. Uniform runs can contain at most one
+        // station type, and absent columns/out-of-world cells contain none.
+        for y in c.y - 2..=c.y + 3 {
+            let Some(section) = section_of(y) else { continue };
+            for z in c.z - 5..=c.z + 5 {
+                let mut x = c.x - 5;
+                while x <= c.x + 5 {
+                    let end = (x | 31).min(c.x + 5);
+                    if let Some(col) = self.world.column(x, z) {
+                        let base = vi((x & 31) as usize, (y & 31) as usize, (z & 31) as usize);
+                        let range = base..base + (end - x + 1) as usize;
+                        let all = match col.col.blocks[section].as_ref() {
+                            Blocks::Uniform(state) => visit(*state),
+                            Blocks::Byte(blocks) => blocks[range].iter().any(|&s| visit(s as State)),
+                            Blocks::Wide(blocks) => blocks[range].iter().any(|&s| visit(s)),
+                        };
+                        if all { return found; }
                     }
+                    x = end + 1;
                 }
             }
         }
@@ -1442,6 +1463,75 @@ mod tests {
         let d = at - s.player.eye();
         s.player.yaw = d.x.atan2(-d.z) as f32;
         s.player.pitch = (d.y / d.length()).asin() as f32;
+    }
+
+    fn unbatched_stations(s: &Sim) -> Vec<Station> {
+        let c = s.player.pos.floor().as_ivec3();
+        let mut found = vec![Station::Hand];
+        for y in -2..=3 {
+            for z in -5..=5 {
+                for x in -5..=5 {
+                    let i = id_of(s.world.get(c.x+x, c.y+y, c.z+z));
+                    for station in [Station::Bench, Station::Loom, Station::Anvil] {
+                        if station.block() == Some(i) && !found.contains(&station) { found.push(station); }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn nearby_station_spans_keep_exact_scan_order() {
+        let mut s = sim();
+        let kinds = [id::ANVIL, id::WORKBENCH, id::LOOM];
+        for i in -28i32..36 {
+            let x = i * 2;
+            let y = i.rem_euclid(5) - 2;
+            let z = i * 7 % 33;
+            s.world.set(x, y, z, with_meta(kinds[i.rem_euclid(3) as usize], i.rem_euclid(4) as u16));
+        }
+        // Force a uniform section, mixed byte and wide sections, unlit and
+        // absent columns, and the world edge. Preserve world.get semantics
+        // (even unlit columns can contain a station).
+        s.world.columns.get_mut(&ColPos::new(1,-1)).unwrap().col = {
+            let mut col = (*s.world.columns[&ColPos::new(1,-1)].col).clone();
+            col.blocks[section_of(0).unwrap()] = std::sync::Arc::new(Blocks::Uniform(id::LOOM));
+            std::sync::Arc::new(col)
+        };
+        s.world.columns.get_mut(&ColPos::new(-1,0)).unwrap().light = None;
+        s.world.columns.remove(&ColPos::new(0,0));
+        for z in [-70.0,-32.1,-31.0,-0.01,0.2,15.2,31.9,32.1,70.0] {
+            for x in [-70.2,-32.1,-0.001,0.2,17.4,31.2,32.1,40.5,72.0] {
+                for y in [Y_MIN as f64, -32.0,-2.0,0.4,3.8,31.3,Y_MAX as f64] {
+                    s.player.pos = DVec3::new(x,y,z);
+                    assert_eq!(s.stations(), unbatched_stations(&s), "station discovery at {}", s.player.pos);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated paired station query measurement"]
+    fn measure_station_spans() {
+        let mut s = sim();
+        s.player.pos = DVec3::new(31.5, 0.0, 31.5);
+        for (x,y,z,block) in [(31,1,29,id::ANVIL),(32,0,31,id::WORKBENCH),(27,2,35,id::LOOM)] {
+            s.world.set(x,y,z,block);
+        }
+        for pass in 0..4 {
+            for retained in if pass % 2 == 0 { [false,true] } else { [true,false] } {
+                let mut time = Vec::new();
+                for i in 0..1002 {
+                    s.player.pos.x = 29.5 + (i % 7) as f64;
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(if retained { s.stations() } else { unbatched_stations(&s) });
+                    if i >= 2 { time.push(start.elapsed().as_nanos()); }
+                }
+                time.sort_unstable();
+                println!("stations pass={pass} spans={retained} p50_us={:.3} p99_us={:.3}", time[500] as f64/1000., time[990] as f64/1000.);
+            }
+        }
     }
 
     #[test]

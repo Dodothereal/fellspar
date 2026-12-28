@@ -321,3 +321,66 @@ fn offscreen_pack_drags() {
     drop(t);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+#[ignore = "requires a wgpu adapter"]
+fn book_cache_replays_identical_pixels_and_tracks_changes() {
+    use crate::play::settings::Settings;
+    use crate::render::{Quality, Renderer, gpu::view, read_pixels};
+    use wgpu::{TextureFormat, TextureUsages};
+    let (gpu, _) = Gpu::new(None).expect("GPU");
+    let fmt = TextureFormat::Rgba8UnormSrgb;
+    let renderer = Renderer::new(gpu, fmt, 64, 64, Quality::default());
+    let gpu = &renderer.gpu;
+    let mut ui = Ui::new(gpu, fmt, &renderer.albedo);
+    let mut cold = Bag::default();
+    let mut live = Bag::default();
+    let mut s = Session::backdrop(2026, &Settings::default());
+    s.sim.player.pack = Inventory::default();
+    s.sim.player.pack.slots[2] = Stack::new(id::LANTERN_LOG, 16);
+    for (w,h,zoom) in [(1280,850,1.33),(1920,1080,1.0)] {
+        let target = gpu.target("book cache exact pixels", w, h, fmt, TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC);
+        for (i,(mode,query,group,affordable)) in [
+            (Mode::Wander,"",0,false),
+            (Mode::Wander,"plank",0,true),
+            (Mode::Wander,"",Group::Tools as usize+1,false),
+            (Mode::Wander,"glass",0,false),
+            (Mode::Wander,"ZZZ",0,false),
+            (Mode::Shape,"",0,false),
+            (Mode::Shape,"WICK",0,false),
+            (Mode::Shape,"",2,false),
+        ].into_iter().enumerate() {
+            s.sim.player.mode = mode;
+            s.sim.player.pack.slots[1] = Stack::new(id::LANTERN_PLANK, (i+1) as u16*3);
+            for b in [&mut cold,&mut live] {
+                b.search = query.into();
+                b.group = group;
+                b.shape_group = group;
+                b.affordable = affordable;
+                b.scroll = 0.0;
+                b.pick = None;
+            }
+            for frame in 0..3 {
+                // The cold path must evaluate every original input each
+                // frame, while the other can retain matching list state.
+                cold.recipes = Default::default();
+                cold.catalogue = Default::default();
+                let mut draw = |bag: &mut Bag| {
+                    ui.begin(vec2(w as f32,h as f32),zoom,frame as f32/60.0);
+                    ui.rect(Rect::new(0.0,0.0,ui.size.x,ui.size.y),ink::NOTE);
+                    ui.mouse.at = BagLayout::new(ui.size).recipe(3).mid();
+                    satchel(&mut ui,gpu,&mut s,bag);
+                    let mut enc = gpu.device.create_command_encoder(&Default::default());
+                    ui.finish(gpu,&mut enc,&view(&target));
+                    gpu.queue.submit([enc.finish()]);
+                    read_pixels(gpu,&target)
+                };
+                let before = draw(&mut cold);
+                let after = draw(&mut live);
+                assert!(before == after,"cached book differs at {w}x{h}, case {i}, frame {frame}");
+                assert_eq!(cold.pick,live.pick);
+            }
+        }
+        println!("book cache: 24 exact RGBA comparisons at {w}x{h}");
+    }
+}
