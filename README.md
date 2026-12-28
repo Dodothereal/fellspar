@@ -19,7 +19,7 @@
 
 ## Play
 
-These links point to the latest published release. This guide describes the 0.3.1 source in this checkout. See the [build instructions](#build-from-source) to play changes that have yet to ship.
+These links point to the latest published release. This guide describes the 0.3.2 source in this checkout. See the [build instructions](#build-from-source) to play changes that have yet to ship.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
@@ -140,7 +140,7 @@ Open the upgraded world with 0.3.0 or later. Earlier versions cannot read the ne
 
 ## Performance
 
-The [Apple M2 benchmarks](docs/PERFORMANCE-0.3.md) measure underwater rendering in 0.3.1 and compare 0.3.0 with 0.2.0 at 1080p. The [full runs](docs/benchmarks/m2-horizons.csv) cover terrain generation, memory, frame rates and stalls. Two sets of walking tests, [session A](docs/benchmarks/m2-horizons-walk.csv) and [session B](docs/benchmarks/m2-horizons-walk-b.csv), cover play in all three dimensions with wildlife and the HUD. In a window, vertical sync can limit frame rate to the display refresh rate.
+The [Apple M2 benchmarks](docs/PERFORMANCE-0.3.md) compare 0.3.2 with 0.3.1, measure underwater rendering in 0.3.1 and compare 0.3.0 with 0.2.0 at 1080p. The [full runs](docs/benchmarks/m2-horizons.csv) cover terrain generation, memory, frame rates and stalls. Two sets of walking tests, [session A](docs/benchmarks/m2-horizons-walk.csv) and [session B](docs/benchmarks/m2-horizons-walk-b.csv), cover play in all three dimensions with wildlife and the HUD. In a window, vertical sync can limit frame rate to the display refresh rate.
 
 ## Build from source
 
