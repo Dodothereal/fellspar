@@ -924,13 +924,24 @@ impl Session {
             }
             _ => {
                 let rotation = Quat::from_rotation_y(-yaw);
-                let m = if c.kind == Kind::Arrow && c.friendly && (!c.contact.floor || c.pos != c.last) {
+                let m = if c.kind == Kind::Arrow && c.friendly {
                     // The shot starts 0.4 blocks ahead. Its fletching extends
                     // 0.51 blocks back, through the eye. Ease the flight model
                     // in as it clears the bow, limiting its apparent size even
                     // through the zoom lens. Keep the physics path untouched.
                     let centre = rel + Vec3::Y * 0.08;
-                    let scale = ((centre.length() - 0.6) * s.lens_scale2.sqrt() / 1.6).min(1.0);
+                    let distance = centre.length();
+                    let mut scale = ((distance - 0.6) * s.lens_scale2.sqrt() / 1.6).clamp(0.0, 1.0);
+                    if c.contact.floor && scale < 1.0 {
+                        // Impact resets age. Interpolate through the first
+                        // three ticks instead of snapping to full size once
+                        // the arrow stops. Keep the tail out of the eye if
+                        // the player walks through the embedded arrow.
+                        let age = c.age - (1.0 - alpha) * DT as f32;
+                        let t = (age / 0.15).clamp(0.0, 1.0);
+                        let resting = ((distance - 0.3) / 0.9).clamp(0.0, 1.0);
+                        scale += (resting - scale) * t * t * (3.0 - 2.0 * t);
+                    }
                     if scale <= 0.0 { return; }
                     Mat4::from_scale_rotation_translation(Vec3::splat(scale), rotation, centre - Vec3::Y * (0.08 * scale))
                 } else {

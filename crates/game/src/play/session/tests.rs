@@ -47,6 +47,36 @@ fn arrows_leave_the_bow_aligned_and_clear_the_eye_before_appearing() {
 }
 
 #[test]
+fn arrows_settle_smoothly_after_a_close_hit_even_while_zoomed() {
+    let p = Player::new(DVec3::ZERO, Mode::Shape);
+    let s = Session::assemble(Sim::new(World::new(2026), p), None, "Bow".into(), 2026, &settings(), false);
+    let mut arrow = Creature::new(Kind::Arrow, DVec3::ZERO, 123);
+    arrow.friendly = true;
+    arrow.contact.floor = true;
+    for (zoom, distance) in [(1.0_f32, 1.6), (8.0, 5.0)] {
+        let rel = vec3(0.0, -0.08, -distance);
+        let mut stage = Stage { lens_scale2: zoom.recip().powi(2), ..Default::default() };
+        let mut size = |tick: i32, alpha| {
+            stage.list.clear();
+            arrow.age = tick as f32 * DT as f32;
+            s.draw_creature(&mut stage, &arrow, rel, alpha, false);
+            assert!(!stage.list.is_empty());
+            stage.at.x_axis.length()
+        };
+        let mut last = size(0, 1.0);
+        assert!(last < 0.7);
+        for tick in 1..=4 {
+            for frame in 0..=4 {
+                let now = size(tick, frame as f32 * 0.25);
+                assert!((-1e-5..0.1).contains(&(now - last)));
+                last = now;
+            }
+        }
+        assert!((1.0 - last).abs() < 1e-5);
+    }
+}
+
+#[test]
 fn a_zoomed_bow_follows_the_string_through_release_then_lowers() {
     let mut p = Player::new(DVec3::new(0.5, 120.0, 0.5), Mode::Shape);
     p.pack.slots[p.held] = Stack::new(it::BOW, 1);
