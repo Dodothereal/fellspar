@@ -1,12 +1,18 @@
-//! Built places scattered through the world: stone circles around sleeping
-//! waystones, broken towers, wayfarers' camps and buried vaults.
+//! Surface landmarks, from old stone circles to coastal lights and trade courts.
 //!
 //! Like trees, a ruin is decided entirely by its own position, so any column
 //! can draw its share without knowing about the others.
 
+mod district;
+mod lowlands;
+mod sunlands;
+mod tides;
+mod uplands;
+mod woodlands;
+
 use super::Generator;
 use super::flora::Canvas;
-use super::surface::{Biome, Surface, surface};
+use super::surface::{Biome, Surface};
 use crate::block::id;
 use crate::item::{Stack, it};
 use crate::noise::{mix, unit};
@@ -22,6 +28,59 @@ pub enum Ruin {
     Tower,
     Camp,
     Vault,
+    Windmill,
+    OrchardInn,
+    Glasshouse,
+    Caravanserai,
+    Bathhouse,
+    SunTemple,
+    Lodge,
+    Abbey,
+    Beacon,
+    MoonShrine,
+    Apothecary,
+    Archive,
+    Shipwreck,
+    TideTemple,
+    Lighthouse,
+}
+
+impl Ruin {
+    pub const ALL: [Ruin; 19] = [
+        Self::Circle, Self::Tower, Self::Camp, Self::Vault,
+        Self::Windmill, Self::OrchardInn, Self::Glasshouse,
+        Self::Caravanserai, Self::Bathhouse, Self::SunTemple,
+        Self::Lodge, Self::Abbey, Self::Beacon, Self::MoonShrine, Self::Apothecary,
+        Self::Archive, Self::Shipwreck, Self::TideTemple, Self::Lighthouse,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Circle => "Stone circle",
+            Self::Tower => "Broken tower",
+            Self::Camp => "Wayfarers' camp",
+            Self::Vault => "Buried vault",
+            Self::Windmill => "Grain windmill",
+            Self::OrchardInn => "Orchard inn",
+            Self::Glasshouse => "Glasshouse",
+            Self::Caravanserai => "Caravanserai",
+            Self::Bathhouse => "Mosaic baths",
+            Self::SunTemple => "Sun temple",
+            Self::Lodge => "Woodcutters' lodge",
+            Self::Abbey => "Bell abbey",
+            Self::Beacon => "Aurora beacon",
+            Self::MoonShrine => "Moon shrine",
+            Self::Apothecary => "Apothecary",
+            Self::Archive => "Forest archive",
+            Self::Shipwreck => "Shipwreck",
+            Self::TideTemple => "Tide temple",
+            Self::Lighthouse => "Lighthouse",
+        }
+    }
+
+    fn regional(self) -> bool {
+        !matches!(self, Self::Circle | Self::Tower | Self::Camp | Self::Vault)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -29,16 +88,12 @@ pub struct Site {
     pub kind: Ruin,
     pub x: i32,
     pub z: i32,
-    /// First free cell above the ground.
+    /// First free cell above the ground, or the waterline for a lighthouse.
     pub y: i32,
     pub hash: u32,
 }
 
-/// The ruin of a cell, if the ground there suits one.
-fn site(g: &Generator, cx: i32, cz: i32) -> Option<Site> {
-    if g.dimension != super::Dimension::Surface {
-        return None;
-    }
+fn center(g: &Generator, cx: i32, cz: i32) -> Option<(i32, i32, u32)> {
     let h = mix(cx, 401, cz, g.seed);
     if h & 7 == 0 {
         return None;
@@ -46,7 +101,12 @@ fn site(g: &Generator, cx: i32, cz: i32) -> Option<Site> {
     let span = CELL - 2 * REACH - 4;
     let x = cx * CELL + REACH + 2 + (h >> 4) as i32 % span;
     let z = cz * CELL + REACH + 2 + (h >> 17) as i32 % span;
-    let s = surface(g.seed, x as f64 - 7.5, z as f64 - 7.5, 4.0, 5);
+    Some((x, z, h))
+}
+
+fn site(g: &Generator, cx: i32, cz: i32) -> Option<Site> {
+    let (x, z, h) = center(g, cx, cz)?;
+    let s = g.surface(x as f64 - 7.5, z as f64 - 7.5, 4.0, 5);
     let (lo, hi) = s.h.iter().fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)));
     let mid = s.h[12];
     let b = Biome::from_u8(s.biome[12]);
@@ -64,10 +124,15 @@ fn site(g: &Generator, cx: i32, cz: i32) -> Option<Site> {
 
 /// Every ruin whose reach touches a square of ground.
 pub(super) fn near(g: &Generator, x0: i32, z0: i32, x1: i32, z1: i32, mut f: impl FnMut(Site)) {
+    if g.dimension != super::Dimension::Surface {
+        return;
+    }
+    district::near(g, x0, z0, x1, z1, &mut f);
     for cz in (z0 - REACH).div_euclid(CELL)..=(z1 + REACH).div_euclid(CELL) {
         for cx in (x0 - REACH).div_euclid(CELL)..=(x1 + REACH).div_euclid(CELL) {
-            if let Some(s) = site(g, cx, cz)
-                && s.x + REACH >= x0 && s.x - REACH <= x1 && s.z + REACH >= z0 && s.z - REACH <= z1 {
+            if let Some((x, z, _)) = center(g, cx, cz)
+                && x + REACH >= x0 && x - REACH <= x1 && z + REACH >= z0 && z - REACH <= z1
+                && let Some(s) = site(g, cx, cz) {
                 f(s);
             }
         }
@@ -76,15 +141,20 @@ pub(super) fn near(g: &Generator, x0: i32, z0: i32, x1: i32, z1: i32, mut f: imp
 
 /// Closest ruin of a kind, for tests and for finding one's way.
 pub fn nearest(g: &Generator, kind: Ruin, x: i32, z: i32) -> Option<Site> {
+    if g.dimension != super::Dimension::Surface || (kind.regional() && !g.expanded) {
+        return None;
+    }
     let mut best: Option<(i64, Site)> = None;
-    let (cx, cz) = (x.div_euclid(CELL), z.div_euclid(CELL));
-    for r in 0..12i32 {
+    let cell = if kind.regional() { district::CELL } else { CELL };
+    let locate = if kind.regional() { district::site } else { site };
+    let (cx, cz) = (x.div_euclid(cell), z.div_euclid(cell));
+    for r in 0..=6400 / cell {
         for dz in -r..=r {
             for dx in -r..=r {
                 if dx.abs().max(dz.abs()) != r {
                     continue;
                 }
-                if let Some(s) = site(g, cx + dx, cz + dz).filter(|s| s.kind == kind) {
+                if let Some(s) = locate(g, cx + dx, cz + dz).filter(|s| s.kind == kind) {
                     let d = ((s.x - x) as i64).pow(2) + ((s.z - z) as i64).pow(2);
                     if best.is_none_or(|b| d < b.0) {
                         best = Some((d, s));
@@ -92,18 +162,30 @@ pub fn nearest(g: &Generator, kind: Ruin, x: i32, z: i32) -> Option<Site> {
                 }
             }
         }
-        if best.is_some() {
+        if best.is_some_and(|(d, _)| d <= i64::from(r * cell).pow(2)) {
             break;
         }
     }
     best.map(|b| b.1)
 }
 
-/// Draw every structure that overlaps the grid.
-pub fn stamp(g: &Generator, s: &Surface, c: &mut impl Canvas) {
+/// Survey once per column. Reshape the earth before caves and ground cover
+/// are evaluated, then reuse the sites when drawing their buildings.
+pub(super) fn prepare(g: &Generator, s: &mut Surface) -> Vec<Site> {
     let span = (s.n as f64 * s.step) as i32;
     let (x0, z0) = (s.x0.floor() as i32, s.z0.floor() as i32);
-    near(g, x0, z0, x0 + span, z0 + span, |site| build(&site, c));
+    let mut sites = Vec::new();
+    near(g, x0, z0, x0 + span, z0 + span, |site| {
+        if site.kind.regional() {
+            site.grade(s);
+        }
+        sites.push(site);
+    });
+    sites
+}
+
+pub(super) fn clearing(sites: &[Site], x: i32, z: i32) -> bool {
+    sites.iter().any(|s| s.kind.regional() && s.reserves(x, z))
 }
 
 /// Where a ruin keeps its coffer.
@@ -113,6 +195,11 @@ fn coffer(s: &Site) -> (i32, i32, i32) {
         Ruin::Tower => (s.x + 2, s.y, s.z + 1),
         Ruin::Camp => (s.x - 4, s.y, s.z + 3),
         Ruin::Vault => (s.x, s.y - 21, s.z + 5),
+        Ruin::Windmill | Ruin::OrchardInn | Ruin::Glasshouse => s.project(lowlands::coffer(s.kind)),
+        Ruin::Caravanserai | Ruin::Bathhouse | Ruin::SunTemple => s.project(sunlands::coffer(s.kind)),
+        Ruin::Lodge | Ruin::Abbey | Ruin::Beacon => s.project(uplands::coffer(s.kind)),
+        Ruin::MoonShrine | Ruin::Apothecary | Ruin::Archive => s.project(woodlands::coffer(s.kind)),
+        Ruin::Shipwreck | Ruin::TideTemple | Ruin::Lighthouse => s.project(tides::coffer(s.kind)),
     }
 }
 
@@ -134,6 +221,21 @@ pub fn loot(g: &Generator, x: i32, y: i32, z: i32) -> Option<Vec<Stack>> {
         Ruin::Tower => &[(it::IRON_BAR, 2, 5, 0.8), (it::ARROW, 6, 18, 0.8), (it::BOW, 1, 1, 0.35), (it::IRON_BLADE, 1, 1, 0.3), (it::BARLEY_LOAF, 1, 4, 0.7), (it::COAL, 3, 9, 0.7)],
         Ruin::Camp => &[(it::ROAST_HAUNCH, 1, 3, 0.8), (it::BARLEY_SEED, 2, 6, 0.9), (it::BEANS, 2, 5, 0.6), (it::CORD, 2, 5, 0.8), (it::COPPER_PICK, 1, 1, 0.45), (id::BEDROLL, 1, 1, 0.5)],
         Ruin::Vault => &[(it::OLD_CORE, 1, 1, 1.0), (it::SUNMETAL_BAR, 3, 7, 0.9), (it::FELLSPAR, 4, 9, 1.0), (it::STARSTEEL_BAR, 1, 2, 0.45), (it::STEW, 1, 2, 0.6)],
+        Ruin::Windmill => &[(it::BARLEY_SEED, 5, 12, 1.0), (it::BARLEY_LOAF, 2, 5, 0.9), (it::COPPER_SICKLE, 1, 1, 0.55), (it::CORD, 2, 6, 0.6)],
+        Ruin::OrchardInn => &[(it::STEW, 1, 3, 1.0), (it::BRAMBLEBERRIES, 5, 10, 0.9), (id::BEDROLL, 1, 1, 0.6), (it::DOWN, 2, 5, 0.7)],
+        Ruin::Glasshouse => &[(it::BEANS, 3, 7, 1.0), (it::ROOT, 3, 7, 0.8), (id::STARFLOWER, 2, 4, 0.8), (it::IRON_SICKLE, 1, 1, 0.35)],
+        Ruin::Caravanserai => &[(it::CORD, 3, 7, 1.0), (it::HIDE, 2, 5, 0.8), (it::COPPER_BAR, 3, 6, 0.65), (it::SMOKED_FIN, 2, 5, 0.8)],
+        Ruin::Bathhouse => &[(id::AZURE_TILE, 5, 12, 1.0), (it::TONIC, 1, 2, 0.7), (id::GLASS_TEAL, 4, 8, 0.6), (id::WOVEN_RUSHES, 2, 5, 0.8)],
+        Ruin::SunTemple => &[(id::SUNBELL_MOSAIC, 3, 7, 1.0), (it::SUNMETAL_BAR, 1, 2, 0.4), (it::FELLSPAR, 1, 3, 0.6), (id::LANTERN_WARM, 1, 3, 0.8)],
+        Ruin::Lodge => &[(it::ROAST_HAUNCH, 2, 4, 1.0), (it::IRON_AXE, 1, 1, 0.4), (it::HIDE, 2, 6, 0.8), (it::ARROW, 6, 12, 0.7)],
+        Ruin::Abbey => &[(id::CHIME, 1, 2, 1.0), (id::TREADLE, 1, 2, 0.9), (it::COPPER_BAR, 2, 4, 0.7), (it::BARLEY_LOAF, 2, 4, 0.75)],
+        Ruin::Beacon => &[(id::LANTERN_CYAN, 1, 3, 1.0), (id::FILAMENT, 5, 10, 0.8), (it::FELLSPAR, 1, 3, 0.75), (it::IRON_PICK, 1, 1, 0.4)],
+        Ruin::MoonShrine => &[(it::LUMEN_DUST, 3, 8, 1.0), (it::TONIC, 1, 2, 0.8), (id::GLASS_ROSE, 4, 8, 0.75), (it::GLOAM_WISP, 1, 1, 0.3)],
+        Ruin::Apothecary => &[(it::TONIC, 1, 3, 1.0), (id::MOONTHISTLE, 2, 5, 0.9), (it::BRAMBLEBERRIES, 3, 7, 0.8), (it::COPPER_SICKLE, 1, 1, 0.5)],
+        Ruin::Archive => &[(id::BOOKSHELF, 2, 5, 1.0), (id::WICKLIGHT, 1, 3, 0.9), (id::PARQUET, 6, 12, 0.65), (it::LUMEN_DUST, 2, 5, 0.6)],
+        Ruin::Shipwreck => &[(it::COPPER_BAR, 3, 8, 1.0), (it::IRON_BAR, 2, 6, 0.8), (it::SMOKED_FIN, 2, 4, 0.75), (it::FELLSPAR, 1, 3, 0.55)],
+        Ruin::TideTemple => &[(id::CRYSTAL_CYAN, 2, 5, 1.0), (id::CRYSTAL_ROSE, 1, 3, 0.8), (it::FELLSPAR, 2, 4, 0.7), (it::TONIC, 1, 2, 0.7)],
+        Ruin::Lighthouse => &[(it::SMOKED_FIN, 2, 5, 1.0), (id::LANTERN_WARM, 1, 3, 0.9), (it::CORD, 2, 6, 0.8), (id::GLASS_AMBER, 2, 6, 0.7)],
     };
     let mut out = Vec::new();
     for (i, &(item, lo, hi, chance)) in table.iter().enumerate() {
@@ -145,7 +247,7 @@ pub fn loot(g: &Generator, x: i32, y: i32, z: i32) -> Option<Vec<Stack>> {
     Some(out)
 }
 
-fn build(s: &Site, c: &mut impl Canvas) {
+pub(super) fn build(s: &Site, c: &mut impl Canvas) {
     let Site { x, z, y, hash, .. } = *s;
     let roll = |a: i32, b: i32| mix(x + a, y + b, z, hash);
     // Clear plants and level the floor under a disc.
@@ -296,6 +398,20 @@ fn build(s: &Site, c: &mut impl Canvas) {
             }
             put(x, deep + 1, z + 7, id::FELL_CARVED);
         }
+        kind => {
+            let mut draw = |dx, dy, dz, block| {
+                let (x, y, z) = s.project((dx, dy, dz));
+                put(x, y, z, block);
+            };
+            match kind {
+                Ruin::Windmill | Ruin::OrchardInn | Ruin::Glasshouse => lowlands::build(kind, hash, &mut draw),
+                Ruin::Caravanserai | Ruin::Bathhouse | Ruin::SunTemple => sunlands::build(kind, hash, &mut draw),
+                Ruin::Lodge | Ruin::Abbey | Ruin::Beacon => uplands::build(kind, hash, &mut draw),
+                Ruin::MoonShrine | Ruin::Apothecary | Ruin::Archive => woodlands::build(kind, hash, &mut draw),
+                Ruin::Shipwreck | Ruin::TideTemple | Ruin::Lighthouse => tides::build(kind, hash, &mut draw),
+                _ => unreachable!(),
+            }
+        }
     }
     let (kx, ky, kz) = coffer(s);
     put(kx, ky, kz, id::COFFER);
@@ -313,13 +429,21 @@ mod tests {
     #[test]
     fn every_kind_exists_and_keeps_a_coffer_with_something_in_it() {
         let g = Generator::new(2026);
-        for kind in [Ruin::Circle, Ruin::Tower, Ruin::Camp, Ruin::Vault] {
+        for kind in Ruin::ALL {
             let s = nearest(&g, kind, 0, 0).unwrap_or_else(|| panic!("no {kind:?}"));
             let (x, y, z) = coffer(&s);
+            let mut mapped = false;
+            g.landmarks(s.x, s.z, 0, |u, v, name| mapped |= (u, v, name) == (s.x, s.z, kind.name()));
+            assert!(mapped, "{kind:?} missing on the map");
             let c = generate(&g, ColPos::of_block(x, z));
             assert_eq!(c.get((x & 31) as usize, y, (z & 31) as usize), id::COFFER, "{kind:?} at {},{},{}", s.x, s.y, s.z);
             let l = loot(&g, x, y, z).expect("loot");
             assert_eq!(l, loot(&g, x, y, z).unwrap());
+            if kind.regional() {
+                assert!(!l.is_empty());
+                assert!(l.iter().all(|stack| !stack.is_empty() && stack.n <= stack.def().stack));
+                assert!(crate::block::reg().solid(c.get((x & 31) as usize, y - 1, (z & 31) as usize)), "unsupported coffer in {kind:?}");
+            }
             assert!(kind != Ruin::Vault || l.iter().any(|i| i.id == it::OLD_CORE));
             assert!(loot(&g, x + 1, y, z).is_none());
         }
@@ -341,3 +465,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod survey_tests;

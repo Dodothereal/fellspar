@@ -38,6 +38,8 @@ pub fn paint(t: Tex) -> Option<Art> {
         WovenRushes => detail(joinery::rushes),
         Wicklight => detail(joinery::wicklight),
         Bookshelf => detail(joinery::books),
+        AzureTile => detail(finishes::azure_tile),
+        RoseBrick => detail(finishes::rose_brick),
 
         LanternPlank | DuskPlank | CinderPlank | RimePlank | FenPlank => materials::planks(t),
         Glass => materials::glass(0xB6E9F0, 0x5790AA, 0.10),
@@ -189,7 +191,7 @@ mod tests {
         // Quads and actors both store texture layers in ten bits.
         assert!(super::super::layer_count() <= 1024);
         let mut images = std::collections::HashSet::new();
-        for &t in &Tex::ALL[LimePlaster as usize..=Bookshelf as usize] {
+        for &t in Tex::ALL[LimePlaster as usize..=Bookshelf as usize].iter().chain(&[AzureTile, RoseBrick]) {
             let a = paint(t).unwrap();
             assert!(images.insert(a.bake().0), "duplicate {t:?}");
             if t != LatticeGlass {
@@ -240,7 +242,10 @@ mod tests {
 
     #[test]
     fn building_faces_have_interior_relief_and_keep_contrast_at_eight_pixels() {
-        let existing = [LanternPlank, DuskPlank, FellBrick, ChalkBrick, BasaltBrick, BasaltPillar, BasaltPillarEnd, CopperPatina, IronPlate];
+        let existing = [
+            LanternPlank, DuskPlank, FellBrick, ChalkBrick, BasaltBrick, BasaltPillar, BasaltPillarEnd,
+            CopperPatina, IronPlate, AzureTile, RoseBrick,
+        ];
         let houses = &Tex::ALL[LimePlaster as usize..=Bookshelf as usize];
         for &t in existing.iter().chain(houses) {
             let a = paint(t).unwrap();

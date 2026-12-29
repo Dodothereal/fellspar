@@ -4,6 +4,7 @@
 use super::*;
 use crate::creature::Mood;
 use crate::worldgen::Dimension;
+use std::sync::Arc;
 
 #[cfg(test)]
 mod tests;
@@ -92,6 +93,9 @@ impl Resident {
 pub struct Realm {
     #[serde(default)]
     pub dimension: Dimension,
+    /// Missing in older saves, whose unedited terrain must regenerate as before.
+    #[serde(default)]
+    pub expanded: bool,
     pub days: f64,
     tick: u64,
     #[serde(default)]
@@ -116,11 +120,19 @@ pub struct Realm {
     return_point: Option<ReturnPoint>,
 }
 
+// Set the terrain version before sampling even the arrival position.
+fn realm_world(seed: u64, dimension: Dimension, expanded: bool) -> World {
+    let mut world = World::in_dimension(seed, dimension);
+    Arc::make_mut(&mut world.generator).expanded = expanded;
+    world
+}
+
 impl Realm {
     pub(crate) fn snapshot(s: &Sim, leaving: bool) -> Self {
         let p = &s.player;
         Self {
             dimension: s.dimension(),
+            expanded: s.world.generator.expanded,
             days: s.days,
             tick: s.tick,
             random_state: Some(s.seed),
@@ -184,7 +196,7 @@ impl Realm {
             player.pitch = point.pitch;
             player.flying = point.flying && player.mode == Mode::Shape;
         }
-        let mut sim = Sim::new(World::in_dimension(seed, self.dimension), player);
+        let mut sim = Sim::new(realm_world(seed, self.dimension, self.expanded), player);
         sim.days = self.days;
         sim.tick = self.tick;
         if let Some(state) = self.random_state { sim.seed = state; }
@@ -224,7 +236,7 @@ impl Sim {
         let mut next = if let Some(realm) = self.away.iter().find(|r| r.dimension == dimension) {
             realm.clone().resume(seed, player)
         } else {
-            let world = World::in_dimension(seed, dimension);
+            let world = realm_world(seed, dimension, self.world.generator.expanded);
             let start = world.generator.arrival();
             player.spawn = start;
             player.relocate(start);

@@ -3,7 +3,7 @@
 //! mesh exists.
 
 use super::flora::{self, Canvas, Tree};
-use super::surface::{Biome, Surface, surface};
+use super::surface::{Biome, Surface};
 use super::{Dimension, Generator, blotch, cliff_at, realms, skin};
 use crate::block::{F_LEAVES, id, id_of, reg};
 use crate::chunk::*;
@@ -36,15 +36,16 @@ impl Skyline {
     /// Rebuild an edited skyline from a save without generating the realm
     /// twice. Capture the natural outline while the column is still pristine.
     pub fn from_saved<E>(g: &Generator, p: ColPos, apply: impl FnOnce(&mut Column) -> Result<u32, E>) -> Result<Option<Self>, E> {
-        let mut c = super::column::generate(g, p);
-        let natural = (g.dimension != Dimension::Surface).then(|| Self::natural(&c));
+        let (mut c, needs_outline) = super::column::generate_surveyed(g, p);
+        let natural = needs_outline.then(|| Self::natural(&c));
         apply(&mut c)?;
         Ok(Self::changes(g, &c, natural.as_deref()))
     }
 
     /// Standalone comparison when only the already-edited column is available.
     pub fn of(g: &Generator, c: &Column) -> Option<Skyline> {
-        let natural = (g.dimension != Dimension::Surface).then(|| Self::natural(&super::column::generate(g, c.pos)));
+        let (pristine, needs_outline) = super::column::generate_surveyed(g, c.pos);
+        let natural = needs_outline.then(|| Self::natural(&pristine));
         Self::changes(g, c, natural.as_deref())
     }
 
@@ -56,9 +57,14 @@ impl Skyline {
 
     /// Compare against the original realm outline or the Surface height field.
     pub(crate) fn changes(g: &Generator, c: &Column, natural: Option<&Self>) -> Option<Self> {
-        debug_assert_eq!(natural.is_none(), g.dimension == Dimension::Surface);
+        debug_assert!(natural.is_some() || g.dimension == Dimension::Surface);
         let out = if let Some(n) = natural {
-            Self::scan(c, |i, t, b| (t > SEA || g.dimension == Dimension::Aether) && (t != n.top[i] as i32 || b != n.block[i] as u16))
+            Self::scan(c, |i, t, b| {
+                let before = i32::from(n.top[i]);
+                // A lighthouse can be removed all the way to the seabed.
+                let visible = t > SEA || g.dimension == Dimension::Aether || (g.dimension == Dimension::Surface && before > SEA);
+                visible && (t != before || b != u16::from(n.block[i]))
+            })
         } else {
             let s = g.surface((c.pos.x * 32) as f64 + 0.5, (c.pos.z * 32) as f64 + 0.5, 1.0, CS + 1);
             Self::scan(c, |i, t, _| {
@@ -136,6 +142,9 @@ pub struct FarColumn {
 
 struct FarCanvas<'a> {
     blocks: &'a mut [u8],
+    /// One bit per coarse sample. A site may write many parts of its plan
+    /// into a single voxel, including air used to clear its interior.
+    protected: [u64; FW],
     level: u32,
     /// Origin in coarse voxels, including the padding.
     ox: i32,
@@ -162,6 +171,9 @@ impl Canvas for FarCanvas<'_> {
         if cx < 0 || cz < 0 || cx >= FW as i32 || cz >= FW as i32 || cy < 1 || cy >= self.ny - 1 {
             return;
         }
+        if self.protected[cz as usize] & (1u64 << cx) != 0 {
+            return;
+        }
         let i = cy as usize * FW2 + cz as usize * FW + cx as usize;
         let old = self.blocks[i] as u16;
         if soft && old != id::AIR {
@@ -169,7 +181,7 @@ impl Canvas for FarCanvas<'_> {
             // sample with the end of the trunk. Keep its silhouette.
             if l == 2
                 && (id::LANTERN_LOG..=id::FEN_LOG).contains(&old)
-                && block == old - id::LANTERN_LOG + id::LANTERN_LEAF
+                && (block == old - id::LANTERN_LOG + id::LANTERN_LEAF || matches!(block, id::BLOSSOM_LEAF..=id::PLUM_LEAF))
                 && self.blocks[i - FW2] == old as u8
                 && self.blocks[i + FW2] == 0
             {
@@ -177,7 +189,7 @@ impl Canvas for FarCanvas<'_> {
             }
             return;
         }
-        if stem || matches!(block, id::LANTERN_LEAF..=id::FEN_LEAF | id::LUMEN_CAP) {
+        if canopy::is_tree(block) {
             if old != id::AIR && !canopy::is_tree(old) {
                 return;
             }
@@ -220,7 +232,8 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
     let half = step as f64 * 0.5;
     let wx = |i: i32| (cx as i64 * 32 + i as i64) as f64 * step as f64 + half;
     let wz = |i: i32| (cz as i64 * 32 + i as i64) as f64 * step as f64 + half;
-    let s = surface(g.seed, wx(-(pad as i32)), wz(-(pad as i32)), step as f64, n);
+    let mut s = g.surface(wx(-(pad as i32)), wz(-(pad as i32)), step as f64, n);
+    let sites = if level == 1 { super::ruins::prepare(g, &mut s) } else { Vec::new() };
     let heights = relief::cliffs(g.seed, &s, pad);
     // Keep edit heights separate so they cannot bend adjacent natural terrain.
     let mut built: Vec<(i32, u8)> = Vec::new();
@@ -367,7 +380,7 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
             let h = mix(px, 5, pz, g.seed);
             let steep = rise > cliff_at(b) || s.rough[k] > 7.0 && rise > 1.6;
             let (mut cap, fill, depth) = skin(g, b, heights[k].floor(), steep, blotch(s.patch[k], h));
-            if t < SEA && (id::SUN_SWARD..=id::SNOW_SWARD).contains(&cap) {
+            if t < SEA && crate::block::is_sward(cap) {
                 cap = fill;
             }
             let mut put = |y: i32, b: u16| {
@@ -428,11 +441,11 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
 
     let mut rime = Vec::new();
     if trees {
-        let mut c = FarCanvas { blocks: &mut blocks, level, ox: cx * 32 - 1, oy: y0, oz: cz * 32 - 1, ny: ny as i32, foliage: Vec::new() };
+        let mut c = FarCanvas { blocks: &mut blocks, protected: [0; FW], level, ox: cx * 32 - 1, oy: y0, oz: cz * 32 - 1, ny: ny as i32, foliage: Vec::new() };
         // The entire origin lattice, including the halo, can be underwater.
         if s.h.iter().any(|&h| h >= 0.0) {
             flora::origins(g.seed, &s, |x, z, i, t, h| {
-                if edit(i).is_some() {
+                if edit(i).is_some() || super::ruins::clearing(&sites, x, z) {
                     return;
                 }
                 let base = relief::ground(&s, &heights, i, layer_height);
@@ -452,8 +465,17 @@ pub fn generate_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option
                 }
             });
         }
-        if level == 1 {
-            super::ruins::stamp(g, &s, &mut c);
+        if !sites.is_empty() && !built.is_empty() {
+            for (z, mask) in c.protected.iter_mut().enumerate() {
+                for x in 0..FW {
+                    if edit(at(x, z)).is_some() {
+                        *mask |= 1u64 << x;
+                    }
+                }
+            }
+        }
+        for site in &sites {
+            super::ruins::build(site, &mut c);
         }
         c.ground_stamps();
     }
@@ -556,7 +578,7 @@ fn realm_far(g: &Generator, level: u32, cx: i32, cz: i32, changes: Option<&Overl
             }
         });
     }
-    let mut c = FarCanvas { blocks: &mut blocks, level, ox, oy: y0, oz, ny: ny as i32, foliage: Vec::new() };
+    let mut c = FarCanvas { blocks: &mut blocks, protected: [0; FW], level, ox, oy: y0, oz, ny: ny as i32, foliage: Vec::new() };
     // stamp already includes the reach of every neighbouring feature.
     realms::stamp(g, (ox + 1) * step, (oz + 1) * step, CS as i32 * step, level, &mut c);
     for (i, top, block) in built {

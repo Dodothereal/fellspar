@@ -5,6 +5,12 @@
 use super::surface::{Biome, Surface};
 use crate::block::id;
 use crate::noise::{mix, unit};
+use glam::IVec3;
+
+mod groves;
+mod outcrop;
+pub use groves::Species;
+pub use outcrop::Outcrop;
 
 /// Largest horizontal reach of any feature, in blocks.
 pub const REACH: i32 = 8;
@@ -22,6 +28,26 @@ pub trait Canvas {
     fn put(&mut self, x: i32, y: i32, z: i32, block: u16, soft: bool);
 }
 
+/// Keep branch calculations in small local coordinates, even very far from
+/// spawn. Only the destination knows which part crosses a column boundary.
+struct Plot<'a, C> {
+    canvas: &'a mut C,
+    origin: IVec3,
+}
+
+impl<C: Canvas> Plot<'_, C> {
+    fn block(&mut self, offset: IVec3, b: u16, soft: bool) {
+        let p = self.origin + offset;
+        self.canvas.put(p.x, p.y, p.z, b, soft);
+    }
+}
+
+impl<C: Canvas> Canvas for Plot<'_, C> {
+    fn put(&mut self, x: i32, y: i32, z: i32, b: u16, soft: bool) {
+        self.block(IVec3::new(x, y, z), b, soft);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tree {
     Lantern,
@@ -33,6 +59,8 @@ pub enum Tree {
     Shroom,
     Boulder,
     Spire,
+    Canopy(Species),
+    Outcrop(Outcrop),
 }
 
 /// What grows at a candidate point, if anything.
@@ -59,6 +87,20 @@ pub fn choose(b: Biome, grove: f32, h: u32) -> Option<Tree> {
         Biome::OchreDunes => (0.006, if pick < 0.5 { Tree::Spire } else { Tree::Boulder }),
         Biome::Stairlands => (0.018, if pick < 0.4 { Tree::Boulder } else { Tree::Lantern }),
         Biome::Saltpans => (0.007, Tree::Spire),
+        Biome::BlossomVale => (0.075 + 0.25 * thick, if pick < 0.06 { Tree::Canopy(Species::Thorn) } else { Tree::Canopy(Species::Cherry) }),
+        Biome::Amberwood => (0.15 + 0.35 * thick, if pick < 0.13 { Tree::Cinder } else { Tree::Canopy(Species::Amber) }),
+        Biome::WillowMarsh => (0.07 + 0.16 * thick, if pick < 0.14 { Tree::Fen } else { Tree::Canopy(Species::Willow) }),
+        Biome::HeatherMoors => (0.025 + 0.05 * thick, if pick < 0.62 { Tree::Outcrop(Outcrop::Tor) } else { Tree::Canopy(Species::Thorn) }),
+        Biome::CloudForest => (0.14 + 0.23 * thick, if pick < 0.18 { Tree::Shroom } else if pick < 0.37 { Tree::Dusk } else { Tree::Canopy(Species::Cloud) }),
+        Biome::MoonGrove => (0.085 + 0.24 * thick, if pick < 0.17 { Tree::Shroom } else { Tree::Canopy(Species::Moon) }),
+        Biome::Sunsteppe => (0.015 + 0.085 * thick * thick, Tree::Canopy(Species::Acacia)),
+        Biome::RedCanyon => (0.018 + 0.035 * thick, Tree::Outcrop(Outcrop::Hoodoo)),
+        Biome::GlassDesert => (0.015 + 0.06 * thick * thick, Tree::Outcrop(Outcrop::Glass)),
+        Biome::AshBarrens => (0.035 + 0.055 * thick, Tree::Outcrop(Outcrop::Basalt)),
+        Biome::SilverTaiga => (0.1 + 0.31 * thick, if pick < 0.12 { Tree::Rime } else { Tree::Canopy(Species::Silver) }),
+        Biome::GlacierBasin => (0.018 + 0.075 * thick, Tree::Outcrop(Outcrop::Serac)),
+        Biome::ChalkDowns => (0.015 + 0.055 * thick * thick, if pick < 0.47 { Tree::Outcrop(Outcrop::Chalk) } else { Tree::Canopy(Species::Thorn) }),
+        Biome::MossKarst => (0.085 + 0.16 * thick, if pick < 0.55 { Tree::Outcrop(Outcrop::Karst) } else { Tree::Canopy(Species::Cloud) }),
         _ => return None,
     };
     (r < density).then_some(tree)
@@ -134,6 +176,8 @@ pub fn grow(c: &mut impl Canvas, t: Tree, x: i32, y: i32, z: i32, hash: u32) {
     let mut r = Rng(hash | 1);
     let (fx, fz) = (x as f32, z as f32);
     match t {
+        Tree::Canopy(species) => Plot { canvas: c, origin: IVec3::new(x, y, z) }.tree(species, hash, &mut r),
+        Tree::Outcrop(kind) => Plot { canvas: c, origin: IVec3::new(x, y, z) }.outcrop(kind, hash),
         Tree::Lantern => {
             // A flat-topped umbrella on a leaning trunk.
             let h = 6 + r.below(4);
@@ -406,6 +450,36 @@ pub fn cover(b: Biome, grove: f32, patch: u32, h: u32) -> u16 {
                 id::AIR
             }
         }
-        _ => id::AIR,
+        _ => {
+            // A common ground layer with a companion plant that waxes and
+            // wanes in patches. Keep some of it between drifts as well.
+            let (base, companion, density, share, rare) = match b {
+                Biome::BlossomVale => (id::SUN_GRASS, id::STARFLOWER, 0.38, 0.13, id::BRAMBLEBERRY),
+                Biome::Amberwood => (id::EMBER_GRASS, id::FIREWEED, 0.27, 0.11, id::BRAMBLEBERRY),
+                Biome::WillowMarsh => (id::REED, id::COTTON_GRASS, 0.43, 0.36, id::GLOWCAP),
+                Biome::HeatherMoors => (id::HEATHER, id::COTTON_GRASS, 0.5, 0.16, id::BRAMBLEBERRY),
+                Biome::CloudForest => (id::CAVE_FERN, id::DUSK_GRASS, 0.48, 0.25, id::GLOWCAP),
+                Biome::MoonGrove => (id::DUSK_GRASS, id::STARFLOWER, 0.33, 0.27, id::DUSKBELL),
+                Biome::Sunsteppe => (id::SUN_GRASS, id::AGAVE, 0.22, 0.12, id::DRY_SHRUB),
+                Biome::RedCanyon => (id::DRY_SHRUB, id::AGAVE, 0.057, 0.24, id::FIREWEED),
+                Biome::GlassDesert => (id::DRY_SHRUB, id::CRYSTAL_SPRIG, 0.014, 0.25, id::AGAVE),
+                Biome::AshBarrens => (id::DRY_SHRUB, id::FIREWEED, 0.044, 0.31, id::EMBER_POPPY),
+                Biome::SilverTaiga => (id::SNOW_COVER, id::FROST_TUFT, 0.51, 0.19, id::COTTON_GRASS),
+                Biome::GlacierBasin => (id::SNOW_COVER, id::FROST_TUFT, 0.3, 0.025, id::CRYSTAL_SPRIG),
+                Biome::ChalkDowns => (id::SUN_GRASS, id::SKYFLAX, 0.32, 0.075, id::SUNBELL),
+                Biome::MossKarst => (id::CAVE_FERN, id::TEAL_GRASS, 0.39, 0.42, id::HEATHER),
+                _ => return id::AIR,
+            };
+            if r < density * (1.0 + grove * 0.4) {
+                if (k as f32) < 256.0 * if drift { 0.75 } else { share } { companion } else { base }
+            } else if r > 0.997 {
+                rare
+            } else {
+                id::AIR
+            }
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;

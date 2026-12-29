@@ -4,7 +4,7 @@ mod population;
 mod realm;
 pub use realm::Realm;
 
-use crate::block::{self, FACE_DIR, Model, Shape, State, id, id_of, meta_of, reg, with_meta};
+use crate::block::{self, FACE_DIR, Model, Shape, State, id, id_of, is_sward, meta_of, reg, with_meta};
 use crate::chunk::*;
 use crate::creature::{Creature, Deed, FlowField, Kind, Scene, birth_seed, step_all};
 use crate::fluid;
@@ -504,12 +504,11 @@ impl Sim {
                         let needs_update = match i {
                             id::BARLEY | id::EMBERROOT | id::BLUEBEAN | id::TILLED | id::TILLED_WET => true,
                             id::LOAM => r.absorb[id_of(col.get(lx, y+1, lz)) as usize] == 0,
-                            id::SUN_SWARD..=id::SNOW_SWARD => {
+                            i if is_sward(i) => {
                                 let up = col.get(lx, y+1, lz);
                                 r.opaque(up) || crate::mesh::fluid_in(up).is_some()
                             },
-                            id::LANTERN_LEAF | id::DUSK_LEAF | id::CINDER_LEAF | id::RIME_LEAF | id::FEN_LEAF => loaded.edited != 0,
-                            _ => false,
+                            _ => loaded.edited != 0 && r.flags(i) & block::F_LEAVES != 0,
                         };
                         needs_update.then_some((p.x * 32 + lx as i32, y, p.z * 32 + lz as i32, h >> 16))
                     });
@@ -547,14 +546,14 @@ impl Sim {
             id::LOAM if self.world.light_at(x, y + 1, z) & 15 >= 9 && r.absorb[id_of(up) as usize] == 0 => {
                 let (dx, dy, dz) = ((h & 3) as i32 - 1, (h >> 2 & 3) as i32 - 1, (h >> 4 & 3) as i32 - 1);
                 let n = id_of(self.world.get(x + dx, y + dy, z + dz));
-                if (id::SUN_SWARD..=id::SNOW_SWARD).contains(&n) {
+                if is_sward(n) {
                     self.world.set(x, y, z, n);
                 }
             }
-            i if (id::SUN_SWARD..=id::SNOW_SWARD).contains(&i) && (r.opaque(up) || crate::mesh::fluid_in(up).is_some()) => {
+            i if is_sward(i) && (r.opaque(up) || crate::mesh::fluid_in(up).is_some()) => {
                 self.world.set(x, y, z, id::LOAM);
             }
-            id::LANTERN_LEAF | id::DUSK_LEAF | id::CINDER_LEAF | id::RIME_LEAF | id::FEN_LEAF if self.world.column(x, z).is_some_and(|c| c.edited != 0)
+            _ if r.flags(s) & block::F_LEAVES != 0 && self.world.column(x, z).is_some_and(|c| c.edited != 0)
                 && !self.leaf_is_fed(x, y, z) => {
                 self.shatter((x, y, z), s, &Stack::EMPTY, true);
             }
@@ -1038,7 +1037,8 @@ impl Sim {
                 if let Some(h) = hit.filter(|h| h.face != 3) {
                     let s = self.world.get(h.block[0], h.block[1], h.block[2]);
                     let over = self.world.get(h.block[0], h.block[1] + 1, h.block[2]);
-                    let soil = id_of(s) == id::LOAM || (id::SUN_SWARD..=id::TEAL_SWARD).contains(&id_of(s));
+                    let ground = id_of(s);
+                    let soil = ground == id::LOAM || (is_sward(ground) && ground != id::SNOW_SWARD);
                     if soil && (over == id::AIR || reg().def(over).replaceable) {
                         if over != id::AIR {
                             self.shatter((h.block[0], h.block[1] + 1, h.block[2]), over, &Stack::EMPTY, true);
@@ -1945,6 +1945,34 @@ mod tests {
         assert_eq!((s.world.get(12, 0, 10), s.world.get(12, 1, 10)), (id::AIR, id::AIR));
         let doors: u16 = s.creatures.iter().filter(|c| c.item.id == id::DOOR).map(|c| c.item.n).sum();
         assert_eq!(doors, 1);
+    }
+
+    #[test]
+    fn regional_swards_can_be_tilled_and_sown_but_snow_stays_frozen() {
+        let mut s = sim();
+        aim(&mut s, DVec3::new(12.5, 0.0, 10.5));
+        for tool in [it::FLINT_SPADE, it::FLINT_SICKLE] {
+            for b in id::HEATHER_SWARD..=id::ASH_SWARD {
+                s.world.set(12, -1, 10, b);
+                s.busy = 0.0;
+                s.player.pack.slots[0] = Stack::new(tool, 1);
+                s.interact();
+                assert_eq!(s.world.get(12, -1, 10), id::TILLED);
+                assert_eq!(s.player.holding().wear, 1);
+                s.busy = 0.0;
+                s.player.pack.slots[0] = Stack::new(it::BARLEY_SEED, 1);
+                s.interact();
+                assert_eq!(s.world.get(12, 0, 10), id::BARLEY);
+                assert!(s.player.holding().is_empty());
+                s.world.set(12, 0, 10, id::AIR);
+            }
+            s.world.set(12, -1, 10, id::SNOW_SWARD);
+            s.player.pack.slots[0] = Stack::new(tool, 1);
+            s.busy = 0.0;
+            s.interact();
+            assert_eq!(s.world.get(12, -1, 10), id::SNOW_SWARD);
+            assert_eq!(s.player.holding().wear, 0);
+        }
     }
 
     #[test]

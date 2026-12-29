@@ -40,6 +40,33 @@ fn house_blocks_are_placeable_in_shape_and_craftable_in_wander() {
 }
 
 #[test]
+fn regional_masonry_and_textiles_spend_their_local_ingredients() {
+    use Station::{Bench, Loom};
+    assert_eq!(smelt(id::PUMICE), smelt(id::SAND));
+    assert_eq!(smelt(id::SHALE), smelt(id::CLAY));
+    let check = |station, out, quantity: u16, inputs: &[(ItemId, u16)]| {
+        let r = recipe(out);
+        let mut pack = Inventory::default();
+        for &(id, n) in inputs {
+            pack.add(Stack::new(id, n));
+        }
+        assert_eq!(Crafting::new(&pack, &[Station::Hand]).status(r), CraftStatus::Away);
+        assert_eq!(Crafting::new(&pack, &[station]).status(r), CraftStatus::Ready);
+        assert!(r.craft(&mut pack));
+        assert_eq!(pack.count(out), quantity as u32);
+        assert!(inputs.iter().all(|&(i, _)| pack.count(i) == 0));
+    };
+    check(Bench, id::ROSE_BRICK, 4, &[(id::ROSESTONE, 2), (id::JASPER, 2)]);
+    check(Bench, id::AZURE_TILE, 4, &[(id::OCHRE_BRICK, 4), (id::VERDIGRIS, 1)]);
+    check(Bench, id::LIME_PLASTER, 4, &[(id::TRAVERTINE, 1), (id::SAND, 3)]);
+    check(Bench, id::SUNBELL_MOSAIC, 4, &[(id::LIME_PLASTER, 4), (id::SUNBELL, 1), (id::STARFLOWER, 1)]);
+    check(Loom, id::FELT_WHITE, 2, &[(id::COTTON_GRASS, 3), (it::FIBRE, 1)]);
+    check(Loom, id::FELT_RED, 4, &[(id::FELT_WHITE, 4), (id::FIREWEED, 1)]);
+    check(Loom, id::FELT_INDIGO, 4, &[(id::FELT_WHITE, 4), (id::HEATHER, 1)]);
+    check(Loom, id::FELT_MOSS, 4, &[(id::FELT_WHITE, 4), (id::AGAVE, 1)]);
+}
+
+#[test]
 fn two_logs_three_reeds_and_scree_bootstrap_the_first_pick() {
     let mut pack = Inventory::default();
     for (b, n) in [(id::LANTERN_LOG, 2), (id::REED, 3), (id::SCREE, 3)] {

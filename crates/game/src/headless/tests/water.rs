@@ -123,7 +123,9 @@ fn the_near_plane_does_not_cut_a_hole_in_the_surface_when_emerging() {
     let cfg = StreamConfig { detail: 4.0, horizon: 768.0, ..Default::default() };
     let mut st = Studio::new(2026, w, h, cfg, q);
     let s = Scene {
-        eye: DVec3::new(-319.5, -0.15, -895.5),
+        // Deep water keeps the reflected bottom dark enough to distinguish
+        // it from the sky, including with full world reflections enabled.
+        eye: DVec3::new(-1799.5, -0.15, 1700.5),
         pitch: 89.9f32.to_radians(), days: 0.38, clock: 35.0,
         ..Default::default()
     };

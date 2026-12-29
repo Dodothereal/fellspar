@@ -1,6 +1,6 @@
 //! Items, tools and what blocks drop.
 
-use crate::block::{Shape, State, Tool, id, id_of, meta_of, reg};
+use crate::block::{Shape, State, Tool, id, id_of, is_sward, meta_of, reg};
 use std::sync::LazyLock;
 
 /// Block ids double as item ids; everything else starts at [`FIRST_ITEM`].
@@ -310,7 +310,7 @@ pub fn drops(s: State, held: &Stack, mut roll: impl FnMut() -> f32) -> Vec<Stack
     match b {
         id::AIR | id::WATER | id::EMBERFLOW | id::UNDERBONE | id::PUSHER_HEAD | id::WAYSTONE_TOP => Vec::new(),
         id::FELLSTONE => one(id::RUBBLE),
-        id::SUN_SWARD | id::DUSK_SWARD | id::EMBER_SWARD | id::MIRE_SWARD | id::TEAL_SWARD | id::SNOW_SWARD | id::TILLED | id::TILLED_WET => one(id::LOAM),
+        i if is_sward(i) || matches!(i, id::TILLED | id::TILLED_WET) => one(id::LOAM),
         id::GLOWMOSS => {
             let mut v = one(id::DARKFELL);
             v.extend(some(it::LUMEN_DUST, 0, 1, roll()));
@@ -327,7 +327,7 @@ pub fn drops(s: State, held: &Stack, mut roll: impl FnMut() -> f32) -> Vec<Stack
         id::STARSTEEL_SEAM => one(it::RAW_STARSTEEL),
         id::CRYSTAL_SPRIG => some(it::FELLSPAR, 0, 1, roll()),
         id::LUMEN_CAP | id::HANGING_VINE => some(it::LUMEN_DUST, 1, 2, roll()),
-        id::LANTERN_LEAF | id::DUSK_LEAF | id::CINDER_LEAF | id::RIME_LEAF | id::FEN_LEAF => {
+        _ if matches!(reg().def(s).shape, Shape::Leaves) => {
             if sickle {
                 one(b)
             } else {
@@ -360,9 +360,9 @@ pub fn drops(s: State, held: &Stack, mut roll: impl FnMut() -> f32) -> Vec<Stack
                 Vec::new()
             }
         }
-        // Cut the plants intact for loom dyes. Bare hands still strip fibre.
-        id::REED | id::SEA_RIBBON if sickle => one(b),
-        id::REED => some(it::FIBRE, 1, 2, roll()),
+        // A sickle keeps dye and textile plants intact. Bare hands strip fibre.
+        id::REED | id::SEA_RIBBON | id::COTTON_GRASS | id::AGAVE if sickle => one(b),
+        id::REED | id::COTTON_GRASS | id::AGAVE => some(it::FIBRE, 1, 2, roll()),
         id::BRAMBLEBERRY => some(it::BRAMBLEBERRIES, 2, 4, roll()),
         id::SEA_RIBBON => one(it::FIBRE),
         id::BARLEY => {
@@ -412,9 +412,25 @@ mod tests {
     }
 
     #[test]
+    fn regional_blocks_are_placeable_in_shape_and_respect_wander_drops() {
+        let options = catalogue();
+        let sickle = Stack::new(it::FLINT_SICKLE, 1);
+        for b in id::HEATHER_SWARD..=id::ROSE_BRICK {
+            assert!(options.contains(&b));
+            assert_eq!(item(b).does, Use::Place(b));
+            let drop = if is_sward(b) { id::LOAM } else { b };
+            assert_eq!(drops(b, &sickle, || 0.5), [Stack::new(drop, 1)]);
+        }
+        for b in id::BLOSSOM_LEAF..=id::PLUM_LEAF {
+            assert!(drops(b, &Stack::EMPTY, || 0.5).is_empty());
+            assert_eq!(drops(b, &Stack::EMPTY, || 0.0), [Stack::new(it::HAFT, 1), Stack::new(it::FIBRE, 1)]);
+        }
+    }
+
+    #[test]
     fn cutting_dyes_keeps_bare_hand_fibre_available() {
         let sickle = Stack::new(it::FLINT_SICKLE, 1);
-        for plant in [id::REED, id::SEA_RIBBON] {
+        for plant in [id::REED, id::SEA_RIBBON, id::COTTON_GRASS, id::AGAVE] {
             assert_eq!(drops(plant, &sickle, || 0.9), [Stack::new(plant, 1)]);
             assert_eq!(drops(plant, &Stack::EMPTY, || 0.0), [Stack::new(it::FIBRE, 1)]);
         }

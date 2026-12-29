@@ -331,6 +331,7 @@ fn restored_edits_have_outlines_before_movement_and_survive_unload() {
 #[test]
 fn realm_outlines_compare_saved_and_live_edits_to_the_original_until_eviction() {
     use crate::block::id;
+    use crate::worldgen::Dimension;
     use crate::worldgen::far::UNCHANGED;
 
     // Both columns contain generated landmarks that must stay out of the overlay.

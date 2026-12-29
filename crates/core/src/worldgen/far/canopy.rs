@@ -2,10 +2,11 @@
 //! of independently point sampling narrow logs and broad masses of leaves.
 
 use super::{Biome, FW, FW2, FarCanvas, Tree, flora, id, mix, reg};
+use flora::{Outcrop, Species};
 
 #[inline]
 pub(super) fn is_tree(b: u16) -> bool {
-    matches!(b, id::LANTERN_LOG..=id::FEN_LEAF | id::LUMEN_CAP | id::LUMEN_STEM)
+    matches!(b, id::LANTERN_LOG..=id::FEN_LEAF | id::LUMEN_CAP | id::LUMEN_STEM | id::BLOSSOM_LEAF..=id::PLUM_LEAF)
 }
 
 fn species(t: Tree) -> Option<(u16, u16)> {
@@ -16,7 +17,8 @@ fn species(t: Tree) -> Option<(u16, u16)> {
         Tree::Rime => (id::RIME_LOG, id::RIME_LEAF),
         Tree::Fen => (id::FEN_LOG, id::FEN_LEAF),
         Tree::Shroom => (id::LUMEN_STEM, id::LUMEN_CAP),
-        Tree::Boulder | Tree::Spire => return None,
+        Tree::Canopy(s) => s.materials(),
+        Tree::Boulder | Tree::Spire | Tree::Outcrop(_) => return None,
     })
 }
 
@@ -27,7 +29,8 @@ fn radius(t: Tree) -> f32 {
         Tree::Fen => 4.6,
         Tree::Rime | Tree::Cinder => 3.3,
         Tree::Shroom => 2.6,
-        Tree::Boulder | Tree::Spire => 0.0,
+        Tree::Canopy(s) => s.radius(),
+        Tree::Boulder | Tree::Spire | Tree::Outcrop(_) => 0.0,
     }
 }
 
@@ -96,13 +99,53 @@ pub(super) fn check_support(f: &mut super::FarColumn) {
 }
 
 impl FarCanvas<'_> {
+    /// Sample the same ledges as the playable rock. Keep the centre of a
+    /// narrow pinnacle even when all of the sample points miss its tip.
+    fn outcrop(&mut self, kind: Outcrop, x: i32, base: i32, z: i32, hash: u32) {
+        let step = 1 << self.level;
+        let cx = (x >> self.level) - self.ox;
+        let cz = (z >> self.level) - self.oz;
+        let offset = |v| (v & (step - 1)) - step / 2;
+        let (fx, fz) = (offset(x), offset(z));
+        if self.level == 3 && (matches!(kind, Outcrop::Tor | Outcrop::Chalk) || fx * fx + fz * fz > 9) {
+            return;
+        }
+        kind.courses(hash, |p, w, block, keep_tip| {
+            let cy = base + (p.y >> self.level) - self.oy;
+            if cy < 1 || cy >= self.ny - 1 {
+                return;
+            }
+            let (u, v) = (fx + p.x, fz + p.z);
+            let cells = |offset: i32| {
+                let first = -((w - offset) >> self.level);
+                let last = (offset + w) >> self.level;
+                if keep_tip { first.min(0)..=last.max(0) } else { first..=last }
+            };
+            for dz in cells(v) {
+                for dx in cells(u) {
+                    if !(1..FW as i32 - 1).contains(&(cx + dx)) || !(1..FW as i32 - 1).contains(&(cz + dz)) {
+                        continue;
+                    }
+                    let (a, b) = (dx * step - u, dz * step - v);
+                    if !(keep_tip && dx == 0 && dz == 0) && a * a + b * b > w * w + w / 2 {
+                        continue;
+                    }
+                    let i = cy as usize * FW2 + (cz + dz) as usize * FW + (cx + dx) as usize;
+                    self.blocks[i] = block as u8;
+                }
+            }
+        });
+    }
+
     /// Draw connected horizontal sections of the tree. Radii are in world
     /// blocks, with the original sub-voxel root offset retained, so two trees
     /// snapping to adjacent cells do not have identical crowns.
     pub(super) fn tree(&mut self, t: Tree, x: i32, base: i32, z: i32, hash: u32) {
         let step = 1 << self.level;
         let Some((wood, leaf)) = species(t) else {
-            if self.level <= 2 {
+            if let Tree::Outcrop(kind) = t {
+                self.outcrop(kind, x, base, z, hash);
+            } else if self.level <= 2 {
                 flora::grow(self, t, x, base * step, z, hash);
             }
             return;
@@ -123,6 +166,7 @@ impl FarCanvas<'_> {
             Tree::Rime => 11 + pick(9),
             Tree::Fen => 9 + pick(4),
             Tree::Shroom => 6 + pick(5),
+            Tree::Canopy(s) => s.dimensions(hash).0,
             _ => unreachable!(),
         };
         let cx = (x >> self.level) - self.ox;
@@ -138,6 +182,12 @@ impl FarCanvas<'_> {
         } else if t == Tree::DuskElder {
             fx += 0.5;
             fz += 0.5;
+        } else if self.level < 3 && matches!(t, Tree::Canopy(Species::Acacia | Species::Thorn)) {
+            // A sub-cell lean can shift the rounded crown, but should not
+            // discard the whole plant when just its root cell survives.
+            let angle = crate::noise::unit(first) * std::f32::consts::TAU;
+            fx += angle.cos();
+            fz += angle.sin();
         }
         let height = ((height + (step - 1) / 2) / step).max(if self.level < 3 { 2 } else { 1 });
         if cy < 1 || cy + height >= self.ny {
@@ -147,6 +197,7 @@ impl FarCanvas<'_> {
             Tree::Lantern | Tree::Fen => height - ((3 + step / 2) / step).max(1),
             Tree::Shroom => height - 1,
             Tree::Rime => 1,
+            Tree::Canopy(s) => (s.dimensions(hash).1 + step / 2) / step,
             _ => (height * 2 + 1) / 5,
         }
         .max(1)
@@ -191,6 +242,15 @@ impl FarCanvas<'_> {
                 Tree::Cinder => 2.9 + 0.9 * size - 1.5 * a * a,
                 Tree::Rime => (3.6 - 3.2 * a) * if y & 1 == 0 { 0.72 } else { 1.0 },
                 Tree::Fen => 4.7 - 0.9 * a,
+                Tree::Canopy(s) => s.radius() * match s {
+                    Species::Cherry => 1.0 - 0.35 * a * a,
+                    Species::Amber => 1.0 - 0.6 * a * a,
+                    Species::Willow => 1.0 - 0.4 * a.powi(4),
+                    Species::Cloud => 1.0 - 0.36 * a,
+                    Species::Moon => 1.0 - 0.38 * a,
+                    Species::Acacia | Species::Thorn => 1.0 - 0.09 * a,
+                    Species::Silver => (1.0 - 0.78 * a) * if (y - stem) & 1 == 0 { 1.0 } else { 0.68 },
+                },
                 _ => unreachable!(),
             };
             let reach = (width / step as f32 + 0.5) as i32;
@@ -202,6 +262,12 @@ impl FarCanvas<'_> {
                     let (u, v) = ((dx * step) as f32 - fx, (dz * step) as f32 - fz);
                     if (dx == 0 && dz == 0) || u * u + v * v <= width * width {
                         put(cx + dx, y, cz + dz, leaf);
+                        if t == Tree::Canopy(Species::Willow) && y == stem && u * u + v * v > 14.0 {
+                            let drop = ((mix(dx, 29, dz, hash) >> 28) as i32 % 5 / step).min(stem - 1);
+                            for k in 1..=drop {
+                                put(cx + dx, y - k, cz + dz, leaf);
+                            }
+                        }
                     }
                 }
             }
@@ -285,6 +351,40 @@ impl FarCanvas<'_> {
                 let plank = id::LANTERN_PLANK + (b - id::LANTERN_LOG);
                 if let Some(post) = reg().fence_of(plank).and_then(|v| u8::try_from(v).ok()) {
                     self.blocks[i] = post;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_crowns_keep_their_height_and_species_over_off_centre_roots() {
+        use Species::*;
+        for s in [Cherry, Amber, Willow, Cloud, Moon, Acacia, Silver, Thorn] {
+            for level in 1..=3 {
+                let step = 1 << level;
+                let ny = 20;
+                let mut blocks = vec![0; ny * FW2];
+                for dx in 0..step {
+                    blocks.fill(0);
+                    let i = 12 * FW + 12;
+                    blocks[i] = id::LOAM as u8;
+                    let mut c = FarCanvas { blocks: &mut blocks, protected: [0; FW], level, ox: 0, oy: -1, oz: 0, ny: ny as i32, foliage: Vec::new() };
+                    let hash = mix(dx, 57, step, 821);
+                    c.tree(Tree::Canopy(s), 12 * step + dx, 0, 12 * step + step / 2, hash);
+                    c.ground_stamps();
+                    let stack = blocks.as_chunks::<FW2>().0.iter().skip(1).map(|row| row[i] as u16);
+                    let h = stack.clone().take_while(|&b| b != id::AIR).count();
+                    if level == 3 && (dx as f32 + 0.5 - step as f32 * 0.5).abs() > s.radius() {
+                        continue;
+                    }
+                    let expected = ((s.dimensions(hash).0 + (step - 1) / 2) / step).max(if level < 3 { 2 } else { 1 });
+                    assert_eq!(h as i32, expected, "{s:?} L{level} {dx}");
+                    assert_eq!(stack.take(h).next_back(), Some(s.materials().1), "{s:?} L{level} {dx}");
                 }
             }
         }

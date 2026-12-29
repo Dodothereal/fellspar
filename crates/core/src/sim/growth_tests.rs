@@ -69,6 +69,40 @@ fn homestead() -> Sim {
 }
 
 #[test]
+fn regional_turf_spreads_to_lit_loam_and_recedes_under_cover() {
+    let mut s = Sim::new(crate::physics::tests::stage(0), Player::new(DVec3::ZERO, Mode::Wander));
+    for b in id::HEATHER_SWARD..=id::ASH_SWARD {
+        s.world.set(9, -1, 8, b);
+        for cover in [id::WATER, id::FELLSTONE] {
+            s.world.set(8, -1, 8, id::LOAM);
+            // Select the neighbour one block east at the same elevation.
+            s.random_tick(8, -1, 8, 2 | (1 << 2) | (1 << 4));
+            assert_eq!(s.world.get(8, -1, 8), b);
+            s.world.set(8, 0, 8, cover);
+            s.random_tick(8, -1, 8, 0);
+            assert_eq!(s.world.get(8, -1, 8), id::LOAM);
+            s.world.set(8, 0, 8, id::AIR);
+        }
+    }
+}
+
+#[test]
+fn regional_leaves_share_support_across_canopies_and_decay_without_timber() {
+    let mut s = Sim::new(crate::physics::tests::stage(0), Player::new(DVec3::ZERO, Mode::Wander));
+    s.world.set(8, 4, 8, id::LANTERN_LOG);
+    s.world.set(9, 4, 8, id::LANTERN_LEAF);
+    for b in id::BLOSSOM_LEAF..=id::PLUM_LEAF {
+        s.world.set(10, 4, 8, b);
+        s.random_tick(10, 4, 8, 0);
+        assert_eq!(s.world.get(10, 4, 8), b);
+        s.world.set(9, 4, 8, id::AIR);
+        s.random_tick(10, 4, 8, 0);
+        assert_eq!(s.world.get(10, 4, 8), id::AIR);
+        s.world.set(9, 4, 8, id::LANTERN_LEAF);
+    }
+}
+
+#[test]
 fn leaf_search_matches_v2_on_timber_boundaries_and_disconnected_canopies() {
     let mut w=crate::physics::tests::stage(1);
     // Construct a solid canopy to exercise the exact 575-point queue maximum.

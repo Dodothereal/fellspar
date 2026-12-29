@@ -1,5 +1,44 @@
 use super::*;
 
+#[test]
+fn distant_inn_keeps_a_replaced_roof_and_a_demolished_bay() {
+    use super::super::ruins::{Ruin, nearest};
+    use std::sync::Arc;
+
+    let g = Generator::new(2026);
+    let site = nearest(&g, Ruin::OrchardInn, 0, 0).unwrap();
+    // Sample the centre of an L1 cell, so all four blocks in its footprint
+    // have to respect the same edit when the inn is drawn again.
+    let (x, z) = (site.x | 1, site.z | 1);
+    let p = ColPos::of_block(x, z);
+    let (u, v) = ((x & 31) as usize, (z & 31) as usize);
+    let j = v * CS + u;
+    let original = super::super::column::generate(&g, p);
+    let roof = Skyline::natural(&original).top[j] as i32 - 1;
+    assert!(roof > site.y + 5);
+    assert!(Skyline::of(&g, &original).is_none());
+    for (y, material) in [(roof, id::FELT_RED), (site.y - 1, id::MARBLE_TILE)] {
+        let line = Skyline::from_saved(&g, p, |c| {
+            for h in y..=roof {
+                let section = Arc::make_mut(&mut c.blocks[section_of(h).unwrap()]);
+                section.set(vi(u, (h & 31) as usize, v), if h == y { material } else { id::AIR });
+            }
+            Arc::make_mut(&mut c.sky)[j] = c.scan_sky(u, v);
+            Ok::<_, ()>(1 << section_of(y).unwrap())
+        }).unwrap().unwrap();
+        assert_eq!(line.top.iter().filter(|&&t| t != UNCHANGED).count(), 1);
+        let overlay = Overlay::default();
+        overlay.write().unwrap().insert(p, Arc::new(line));
+        let far = generate_far(&g, 1, p.x >> 1, p.z >> 1, Some(&overlay));
+        let cell = |w: i32| ((w >> 1) & 31) as usize + 1;
+        let i = cell(z) * FW + cell(x);
+        let rows = far.blocks.as_chunks::<FW2>().0;
+        let top = rows.iter().rposition(|r| r[i] != id::AIR as u8).unwrap();
+        assert_eq!(rows[top][i], material as u8);
+        assert_eq!(top as i32 + far.sy0 * 32, coarse_height((y + 1) as f32, 2.0));
+    }
+}
+
 /// Compare every near block in a 64 by 64 patch against the distant cell
 /// covering that block. Using only coarse centres misses disappearing banks,
 /// overhanging crowns and island edges. The reference is the playable column,
@@ -73,7 +112,9 @@ fn banks_crowns_and_hanging_shelves_keep_their_footprints() {
     };
     check(&[(16, -12)], |_, b| b == id::WATER || b == id::ICE, [0.97, 0.92, 0.84, 0.70]);
     check(&[(-10, 18), (45, -51)], |y, _| y > 140, [0.97, 0.94, 0.89, 0.78]);
-    let (both, same) = check(&[(34, -45), (36, -48), (39, -50)], |_, b| reg().flags(b) & F_LEAVES != 0 || b == id::LUMEN_CAP, [0.79, 0.70, 0.54, 0.39]);
+    // The old Duskwood transect is now sparse Moon Grove. Include an
+    // interior of each of the dense forest types in the coverage sample.
+    let (both, same) = check(&[(-100, 100), (46, -130), (30, -140), (156, -138), (60, -16), (34, -45)], |_, b| reg().flags(b) & F_LEAVES != 0 || b == id::LUMEN_CAP, [0.79, 0.70, 0.54, 0.39]);
     for i in 0..4 {
         assert!(same[i] * 100 >= both[i] * 90, "L{} changed tree species", i + 1);
     }
@@ -90,7 +131,7 @@ fn off_centre_stems_reach_the_crown_and_borrow_no_side_rails() {
                 let mut blocks = vec![0; (CS + 2) * FW2];
                 let i = 12 * FW + 12;
                 blocks[i] = id::LOAM as u8;
-                let mut c = FarCanvas { blocks: &mut blocks, level, ox: 0, oy: -1, oz: 0, ny: CS as i32 + 2, foliage: Vec::new() };
+                let mut c = FarCanvas { blocks: &mut blocks, protected: [0; FW], level, ox: 0, oy: -1, oz: 0, ny: CS as i32 + 2, foliage: Vec::new() };
                 c.tree(t, 12 * step + dx, 0, 12 * step, 0x4ab35);
                 c.ground_stamps();
                 let mut stack = blocks.as_chunks::<FW2>().0.iter().skip(1).map(|row| row[i] as u16).take_while(|&b| b != id::AIR);
@@ -107,7 +148,7 @@ fn detached_stamp_is_pruned_but_a_short_root_gap_is_repaired() {
     let mut blocks = vec![0; (CS + 2) * FW2];
     let i = 12 * FW + 12;
     blocks[FW2 + i] = id::CHALK as u8;
-    let mut c = FarCanvas { blocks: &mut blocks, level: 2, ox: 0, oy: 0, oz: 0, ny: CS as i32 + 2, foliage: Vec::new() };
+    let mut c = FarCanvas { blocks: &mut blocks, protected: [0; FW], level: 2, ox: 0, oy: 0, oz: 0, ny: CS as i32 + 2, foliage: Vec::new() };
     for x in [48, 80] {
         c.put(x, 12, 48, id::DUSK_LOG, false);
         c.put(x + 2, 16, 50, id::DUSK_LEAF, true);

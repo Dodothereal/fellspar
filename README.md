@@ -32,6 +32,32 @@ Choose **New world**. **Wander** starts with an empty satchel. **Shape** gives y
 
 The screenshots come from scripted play. The walkthroughs use a stocked hotbar and fixed 60 Hz input. In the live game the counter measures rendered frames.
 
+### Explore the expanded Surface
+
+**Start a new world in this build** to explore all 32 biomes and 19 kinds of landmark. Earlier saves keep their original terrain generator, even beyond the edge of the explored map. Keep new worlds in this build or later.
+
+Try seed `2026` in Shape mode. Press **/**, type `locate Windmill` and press **Enter** to mark a grain windmill on the compass and atlas. Follow the coast to the lighthouse, then try `/locate Orchard Inn` to find a warm room among fruit trees. Each search replaces the current pin. Use the same command with a biome name, such as `/locate Moss Karst`.
+
+<p>
+  <img src="docs/images/orchard-inn.png" width="49%" alt="A timber inn with striped awning and flowering trees among the autumn woods">
+  <img src="docs/images/lighthouse.png" width="49%" alt="A striped lighthouse, keeper's cottage and jetty above clear shallows">
+</p>
+
+| New biomes | Landmarks to look for |
+| --- | --- |
+| Blossom Vale, Amberwood, Chalk Downs | Grain windmill, Orchard inn, Glasshouse |
+| Willow Marsh, Cloud Forest, Moss Karst, Moon Grove | Apothecary, Forest archive, Moon shrine |
+| Sunsteppe, Red Canyon, Glass Desert, Ash Barrens | Caravanserai, Mosaic baths, Sun temple |
+| Heather Moors, Silver Taiga, Glacier Basin | Woodcutters' lodge, Bell abbey, Aurora beacon |
+| Kelp Forest, Prism Reef and the surrounding ocean | Lighthouse, Shipwreck, Tide temple |
+
+<p>
+  <img src="docs/images/red-canyon.png" width="49%" alt="Bands of red, gold and pink stone crossing the walls of Red Canyon">
+  <img src="docs/images/prism-reef.png" width="49%" alt="Sunlight on coral towers and bright blue crystals in Prism Reef">
+</p>
+
+Look for supplies in each landmark's coffer. Bring some stone home to try two new workbench recipes. Four pieces of Rosestone or Jasper make four Rose Bricks. Four Ochrestone Bricks and one Verdigris make four Azure Tiles.
+
 ### Watch the shore
 
 Hold **Z** to bring distant animals into focus. The view moves in smoothly and your mouse slows down for finer control. Release **Z** to return to your usual field of view. You can draw a bow while zoomed in.

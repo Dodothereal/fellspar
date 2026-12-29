@@ -328,15 +328,22 @@ fn distant_water_masks_match_individual_fluid_faces_at_edges_and_under_ice() {
 
 #[test]
 fn distant_rime_footprints_track_the_playable_forest() {
-    use crate::worldgen::{Generator, column::generate, far::generate_far};
+    use crate::worldgen::Generator;
     // Project the actual upward-facing quads onto the same one-block
     // grid as the playable trees. Sample a full L3 tile in Frostfell.
-    let g = Generator::new(9981);
-    let (cx, cz) = (-96, -56);
+    for (expanded, cx, cz) in [(false, -96, -56), (true, 120, -208)] {
+        let mut g = Generator::new(9981);
+        g.expanded = expanded;
+        check_rime_tile(&g, cx, cz);
+    }
+}
+
+fn check_rime_tile(g: &crate::worldgen::Generator, cx: i32, cz: i32) {
+    use crate::worldgen::{column::generate, far::generate_far};
     let mut near = vec![false; 256 * 256];
     for dz in 0..8 {
         for dx in 0..8 {
-            let c = generate(&g, ColPos::new(cx + dx, cz + dz));
+            let c = generate(g, ColPos::new(cx + dx, cz + dz));
             for z in 0..CS {
                 for x in 0..CS {
                     let y = c.sky[z * CS + x] as i32;
@@ -352,7 +359,7 @@ fn distant_rime_footprints_track_the_playable_forest() {
         let mut far = vec![false; near.len()];
         for dz in (0..8).step_by(1 << level) {
             for dx in (0..8).step_by(1 << level) {
-                let f = generate_far(&g, level, (cx + dx) >> level, (cz + dz) >> level, None);
+                let f = generate_far(g, level, (cx + dx) >> level, (cz + dz) >> level, None);
                 for (_, m) in mesh_far(&f) {
                     for q in &m.quads[m.start[2] as usize..m.start[3] as usize] {
                         if q.tex() != leaf { continue; }

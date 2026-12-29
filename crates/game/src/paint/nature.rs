@@ -8,13 +8,17 @@ use pixel::*;
 mod caves;
 mod crops;
 mod ground;
+mod minerals;
 mod pixel;
 mod plants;
 mod stone;
 mod trees;
+mod wilds;
 
 pub fn paint(t: Tex) -> Option<Art> {
     ground::paint(t)
+        .or_else(|| wilds::paint(t))
+        .or_else(|| minerals::paint(t))
         .or_else(|| stone::paint(t))
         .or_else(|| trees::paint(t))
         .or_else(|| plants::paint(t))
@@ -30,16 +34,18 @@ mod tests {
     #[test]
     fn natural_faces_have_distinct_drawings_and_expected_coverage() {
         let mut images = std::collections::HashSet::new();
-        for &t in &Tex::ALL[Fellstone as usize..=TilledWet as usize] {
+        let wilds = &Tex::ALL[HeatherSward as usize..=Agave as usize];
+        for &t in Tex::ALL[Fellstone as usize..=TilledWet as usize].iter().chain(wilds) {
             if matches!(t, LanternPlank | DuskPlank | CinderPlank | RimePlank | FenPlank) {
                 continue;
             }
             let a = paint(t).unwrap_or_else(|| panic!("missing {t:?}"));
             let count = a.alpha.iter().filter(|&&alpha| alpha > 0.42).count();
-            let leaf = matches!(t, LanternLeaf | DuskLeaf | CinderLeaf | RimeLeaf | FenLeaf);
+            let leaf = matches!(t, LanternLeaf | DuskLeaf | CinderLeaf | RimeLeaf | FenLeaf)
+                || (BlossomLeaf..=PlumLeaf).contains(&t);
             if leaf {
                 assert!((SIZE * SIZE / 2..SIZE * SIZE).contains(&count), "{t:?}");
-            } else if (SunGrass..=Bluebean3).contains(&t) {
+            } else if (SunGrass..=Bluebean3).contains(&t) || (Heather..=Agave).contains(&t) {
                 assert!((1..SIZE * SIZE).contains(&count), "{t:?}");
                 if !matches!(t, HangingVine | Mirepad) {
                     assert!(a.alpha[SIZE * (SIZE - 1)..].contains(&1.0), "floating {t:?}");
@@ -48,6 +54,23 @@ mod tests {
                 assert_eq!(count, SIZE * SIZE, "hole in {t:?}");
             }
             assert!(images.insert(a.bake().0), "duplicate {t:?}");
+        }
+    }
+
+    #[test]
+    fn wilds_cutouts_keep_their_silhouettes_at_eight_pixels() {
+        let mut silhouettes = std::collections::HashSet::new();
+        for &t in &Tex::ALL[BlossomLeaf as usize..=Agave as usize] {
+            let material = crate::paint::material(t);
+            let leaf = t <= PlumLeaf;
+            assert_eq!(material.sway, if leaf { 2.0 } else { 1.0 }, "{t:?}");
+            assert!(material.sheer > 0.0, "{t:?}");
+            let layer = crate::paint::bake(&crate::paint::paint(t));
+            let mask = layer.color[2].as_chunks::<4>().0.iter().map(|px| px[3] > 127).collect::<Vec<_>>();
+            let covered = mask.iter().filter(|&&b| b).count();
+            let expected = if leaf { 32..64 } else { 10..48 };
+            assert!(expected.contains(&covered), "{t:?} covers {covered}/64");
+            assert!(silhouettes.insert(mask), "duplicate silhouette for {t:?}");
         }
     }
 
@@ -72,6 +95,8 @@ mod tests {
         for t in [
             Fellstone, Darkfell, Chalk, Ochrestone, Basalt, Loam, Sand, OchreSand, Scree,
             SunSward, DuskSward, EmberSward, MireSward, TealSward,
+            HeatherSward, SageSward, RoseSward, MossSward, AmberSward, AshSward,
+            Rosestone, Verdigris, Pumice, Shale, Travertine, Jasper,
         ] {
             let layer = crate::paint::bake(&crate::paint::paint(t));
             let mip = &layer.color[2];
@@ -110,7 +135,10 @@ mod tests {
     #[test]
     fn exposed_banks_and_seams_keep_their_host_material() {
         let soil = paint(Loam).unwrap();
-        for t in [SunSwardSide, DuskSwardSide, EmberSwardSide, MireSwardSide, TealSwardSide, SnowSide] {
+        for t in [
+            SunSwardSide, DuskSwardSide, EmberSwardSide, MireSwardSide, TealSwardSide, SnowSide,
+            HeatherSwardSide, SageSwardSide, RoseSwardSide, MossSwardSide, AmberSwardSide, AshSwardSide,
+        ] {
             let bank = paint(t).unwrap();
             let below_roots = 20 * SIZE..;
             assert_eq!(bank.rgb[below_roots.clone()], soil.rgb[below_roots.clone()], "{t:?}");

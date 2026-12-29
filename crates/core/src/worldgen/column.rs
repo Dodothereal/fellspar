@@ -1,7 +1,7 @@
 //! Full-detail column generation: 32×32 blocks, bedrock to sky.
 
 use super::flora::{self, Canvas, Tree};
-use super::surface::{Biome, Surface, surface};
+use super::surface::{Biome, Surface};
 use super::{Dimension, Generator, blotch, cliff_at, is_rock, realms, ruins, skin};
 use crate::block::{id, reg};
 use crate::chunk::*;
@@ -94,7 +94,7 @@ impl Canvas for ColumnCanvas<'_> {
         let line = (lz as usize) << 5 | lx as usize;
         let i = layer(y) + line;
         let old = self.raw[i] as u16;
-        if soft && old != id::AIR && !(id::SUN_GRASS..=id::SNOW_COVER).contains(&old) {
+        if soft && old != id::AIR && !matches!(old, id::SUN_GRASS..=id::SNOW_COVER | id::HEATHER..=id::AGAVE) {
             return;
         }
         self.raw[i] = block as u8;
@@ -203,9 +203,15 @@ fn smooth_field(seed: u32, pos: ColPos, wl: [f64; 3], ny: usize, coarse: &mut Ve
 }
 
 pub fn generate(g: &Generator, pos: ColPos) -> Column {
+    generate_surveyed(g, pos).0
+}
+
+/// Return whether the height field alone cannot reproduce the natural skyline.
+/// Reuse the site survey rather than querying the placement grid a second time.
+pub(crate) fn generate_surveyed(g: &Generator, pos: ColPos) -> (Column, bool) {
     SCRATCH.with(|s| match g.dimension {
         Dimension::Surface => generate_in(g, pos, &mut s.borrow_mut()),
-        _ => realm_column(g, pos, &mut s.borrow_mut()),
+        _ => (realm_column(g, pos, &mut s.borrow_mut()), true),
     })
 }
 
@@ -289,9 +295,10 @@ fn realm_column(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     }
 }
 
-fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
+fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> (Column, bool) {
     let (wx0, wz0) = (pos.x * 32, pos.z * 32);
-    let s = surface(g.seed, (wx0 - PAD as i32) as f64 + 0.5, (wz0 - PAD as i32) as f64 + 0.5, 1.0, N);
+    let mut s = g.surface((wx0 - PAD as i32) as f64 + 0.5, (wz0 - PAD as i32) as f64 + 0.5, 1.0, N);
+    let sites = ruins::prepare(g, &mut s);
     let mut glow: Vec<u32> = Vec::new();
 
     // Ground heights for our own 32×32 footprint.
@@ -360,24 +367,21 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     };
     carve(g, pos, &s, lattice, raw, &ih, hi, &mut glow);
 
-    // Arid regions sit on warm layered stone.
+    // Regional bedrock continues down into ravines and shallow cave walls.
     for z in 0..CS {
         for x in 0..CS {
             let i = z * CS + x;
             let b = Biome::from_u8(s.biome[s.at(x + PAD, z + PAD)]);
-            if !b.arid() && b != Biome::Emberfall {
+            let depth = super::strata_depth(b);
+            if depth == 0 {
                 continue;
             }
             let t = ih[i] as i32;
-            let depth = if b == Biome::Stairlands { 70 } else { 34 };
+            let grove = s.grove[s.at(x + PAD, z + PAD)];
             for y in (t - depth).max(Y_MIN + 6)..t {
                 let j = layer(y) + i;
                 if is_rock(raw[j] as u16) {
-                    raw[j] = if b == Biome::Stairlands {
-                        g.bands[(y + (s.grove[s.at(x + PAD, z + PAD)] * 9.0) as i32) as usize & 63]
-                    } else {
-                        id::OCHRESTONE
-                    } as u8;
+                    raw[j] = super::stratum(g, b, y, grove) as u8;
                 }
             }
         }
@@ -404,7 +408,7 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
                 continue;
             }
             // A sheet of water smothers sward.
-            raw[j] = if t < SEA && (id::SUN_SWARD..=id::SNOW_SWARD).contains(&cap) { fill as u8 } else { cap as u8 };
+            raw[j] = if t < SEA && crate::block::is_sward(cap) { fill as u8 } else { cap as u8 };
             let depth = depth + (h >> 28 & 1) as i32;
             for _ in 0..depth.min(t - 6 - Y_MIN) {
                 j -= CS2;
@@ -456,12 +460,14 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
         if s.has_isles && s.isle_top[i] > s.isle_bottom[i] && h & 1 == 0 {
             let t = if h & 2 == 0 { Tree::Lantern } else { Tree::Dusk };
             flora::grow(&mut c, t, x, s.isle_top[i].floor() as i32, z, h);
-        } else {
+        } else if !ruins::clearing(&sites, x, z) {
             flora::grow(&mut c, t, x, s.h[i].floor() as i32, z, h);
         }
     });
-    ruins::stamp(g, &s, &mut c);
-    ground_cover(g, &s, &ih, &mut c);
+    for site in &sites {
+        ruins::build(site, &mut c);
+    }
+    ground_cover(g, &s, &ih, &mut c, &sites);
     let top = spans.iter().map(|s| s.top).max().unwrap();
 
     // Highest light-blocking cell per (x, z).
@@ -507,7 +513,8 @@ fn generate_in(g: &Generator, pos: ColPos, sc: &mut Scratch) -> Column {
     let blocks = std::array::from_fn(|i| {
         if i * CS >= used { air.clone() } else { Arc::new(Blocks::from_bytes(&raw[i * CS3..(i + 1) * CS3])) }
     });
-    Column { pos, blocks, sky: Arc::from(sky), biome: Arc::from(biome), wall, glow: Arc::new(glow), shade }
+    let col = Column { pos, blocks, sky: Arc::from(sky), biome: Arc::from(biome), wall, glow: Arc::new(glow), shade };
+    (col, !sites.is_empty())
 }
 
 /// Borrow bundle for the cave lattices.
@@ -907,7 +914,7 @@ fn isles(g: &Generator, s: &Surface, c: &mut ColumnCanvas) {
     }
 }
 
-fn ground_cover(g: &Generator, s: &Surface, ih: &[i16; CS2], c: &mut ColumnCanvas) {
+fn ground_cover(g: &Generator, s: &Surface, ih: &[i16; CS2], c: &mut ColumnCanvas, sites: &[ruins::Site]) {
     for z in 0..CS {
         for x in 0..CS {
             let i = z * CS + x;
@@ -922,8 +929,43 @@ fn ground_cover(g: &Generator, s: &Surface, ih: &[i16; CS2], c: &mut ColumnCanva
             let h = mix(wx, 77, wz, g.seed);
             let b = Biome::from_u8(s.biome[k]);
             if cell == id::WATER {
+                // Water in a bath, cistern or wreck is intentional. Kelp
+                // would otherwise overwrite the decking or a submerged prize.
+                if ruins::clearing(sites, wx, wz) { continue; }
                 let depth = SEA - t;
-                if b == Biome::Shoals && depth >= 3 {
+                if b == Biome::KelpForest && depth >= 4 {
+                    // Tall stands alternate with winding open lanes. Leave a
+                    // clear surface for swimmers and the ice above the tips.
+                    let density = (0.18 + s.patch[k] * 0.42 + s.grove[k] * 0.18).clamp(0.02, 0.46);
+                    if unit(h) < density {
+                        let top = (depth - 2).min(3 + (h >> 8 & 15) as i32);
+                        for y in 0..top {
+                            c.put(wx, t + y, wz, id::SEA_RIBBON, false);
+                        }
+                    } else if h & 63 == 0 {
+                        c.put(wx, t, wz, id::FAN_CORAL, false);
+                    }
+                } else if b == Biome::PrismReef && depth >= 3 {
+                    // Coral gardens grow around coloured mineral chimneys.
+                    let patch = blotch(s.patch[k], h);
+                    if patch < 85 && h >> 8 & 7 < 3 {
+                        let column = (depth - 2).min(1 + (h >> 16 & 3) as i32);
+                        let rock = if s.grove[k] > 0.0 { id::ROSESTONE } else { id::VERDIGRIS };
+                        for y in 0..column {
+                            c.put(wx, t + y, wz, rock, false);
+                        }
+                        let tip = match h >> 21 & 15 {
+                            0 => id::CRYSTAL_ROSE,
+                            1 => id::CRYSTAL_CYAN,
+                            _ => id::FAN_CORAL,
+                        };
+                        c.put(wx, t + column, wz, tip, false);
+                    } else if h & 15 < 5 {
+                        c.put(wx, t, wz, id::FAN_CORAL, false);
+                    } else if h & 15 == 6 {
+                        c.put(wx, t, wz, id::SEA_RIBBON, false);
+                    }
+                } else if b == Biome::Shoals && depth >= 3 {
                     if h & 15 < 3 {
                         c.put(wx, t, wz, id::FAN_CORAL, false);
                     } else if h & 15 < 6 {
@@ -936,7 +978,7 @@ fn ground_cover(g: &Generator, s: &Surface, ih: &[i16; CS2], c: &mut ColumnCanva
                     for y in 0..(depth - 2).min(2 + (h >> 8 & 7) as i32) {
                         c.put(wx, t + y, wz, id::SEA_RIBBON, false);
                     }
-                } else if (b == Biome::River || b == Biome::Mirefen) && depth <= 3 && h & 31 < 3 && s.heat[k] > -0.15 {
+                } else if matches!(b, Biome::River | Biome::Mirefen | Biome::WillowMarsh) && depth <= 3 && h & 31 < 3 && s.heat[k] > -0.15 {
                     c.put(wx, SEA, wz, id::MIREPAD, true);
                 }
                 continue;
@@ -944,8 +986,13 @@ fn ground_cover(g: &Generator, s: &Surface, ih: &[i16; CS2], c: &mut ColumnCanva
             if cell != id::AIR {
                 continue;
             }
-            let soil = (id::SUN_SWARD..=id::SNOW_SWARD).contains(&floor)
-                || matches!(floor, id::OCHRE_SAND | id::SAND | id::SALT | id::MUD);
+            let soil = crate::block::is_sward(floor)
+                || matches!(floor, id::OCHRE_SAND | id::SAND | id::SALT | id::MUD)
+                || matches!((b, floor),
+                    (Biome::MoonGrove, id::GLOWMOSS)
+                    | (Biome::GlacierBasin, id::SNOW | id::DEEP_ICE)
+                    | (Biome::RedCanyon, id::CLAY | id::JASPER | id::ROSESTONE)
+                    | (Biome::AshBarrens | Biome::GlassDesert, id::PUMICE | id::SHALE | id::VERDIGRIS));
             if !soil {
                 continue;
             }
@@ -979,11 +1026,35 @@ mod tests {
 
     #[test]
     fn shoals_are_filled_down_to_the_sculpted_seabed() {
-        let g = Generator::new(2026);
+        let mut g = Generator::new(2026);
+        // Keep the original regression point. The expanded coast grows
+        // a raised mineral reef here instead of the flat sandy bed.
+        g.expanded = false;
         let c = generate(&g, ColPos::of_block(-320, -896));
         assert_eq!(c.get(0, -11, 0), id::SAND);
         for y in -10..SEA {
             assert_eq!(crate::mesh::fluid_in(c.get(0, y, 0)), Some(id::WATER), "air below water at {y}");
+        }
+    }
+
+    #[test]
+    fn expanded_seabeds_have_no_trapped_air_under_the_surface() {
+        let g = Generator::new(2026);
+        for biome in [Biome::Shoals, Biome::KelpForest, Biome::PrismReef] {
+            let (x, z) = g.find_biome(biome, 0, 0, 8192).unwrap();
+            let c = generate(&g, ColPos::of_block(x, z));
+            let mut wet = 0;
+            for k in 0..CS2 {
+                let (u, v) = (k % CS, k / CS);
+                if c.biome[k] != biome as u8 { continue; }
+                for y in (Y_MIN..SEA).rev() {
+                    let b = c.get(u, y, v);
+                    if reg().solid(b) { break; }
+                    assert_eq!(crate::mesh::fluid_in(b), Some(id::WATER), "{biome:?} at {u},{y},{v}");
+                    wet += 1;
+                }
+            }
+            assert!(wet > CS2);
         }
     }
 

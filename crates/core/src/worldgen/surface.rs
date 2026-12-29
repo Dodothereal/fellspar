@@ -23,10 +23,26 @@ pub enum Biome {
     Frostfell,
     Crags,
     Whitecrown,
+    BlossomVale,
+    Amberwood,
+    WillowMarsh,
+    HeatherMoors,
+    CloudForest,
+    MoonGrove,
+    Sunsteppe,
+    RedCanyon,
+    GlassDesert,
+    AshBarrens,
+    SilverTaiga,
+    GlacierBasin,
+    ChalkDowns,
+    MossKarst,
+    KelpForest,
+    PrismReef,
 }
 
 impl Biome {
-    pub const ALL: [Biome; 16] = [
+    pub const ALL: [Biome; 32] = [
         Biome::Abyss,
         Biome::Shelf,
         Biome::Shoals,
@@ -43,10 +59,26 @@ impl Biome {
         Biome::Frostfell,
         Biome::Crags,
         Biome::Whitecrown,
+        Biome::BlossomVale,
+        Biome::Amberwood,
+        Biome::WillowMarsh,
+        Biome::HeatherMoors,
+        Biome::CloudForest,
+        Biome::MoonGrove,
+        Biome::Sunsteppe,
+        Biome::RedCanyon,
+        Biome::GlassDesert,
+        Biome::AshBarrens,
+        Biome::SilverTaiga,
+        Biome::GlacierBasin,
+        Biome::ChalkDowns,
+        Biome::MossKarst,
+        Biome::KelpForest,
+        Biome::PrismReef,
     ];
     #[inline(always)]
     pub fn from_u8(v: u8) -> Biome {
-        Self::ALL[(v & 15) as usize]
+        Self::ALL.get(v as usize).copied().unwrap_or(Self::Abyss)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -66,16 +98,32 @@ impl Biome {
             Biome::Frostfell => "Frostfell",
             Biome::Crags => "The Crags",
             Biome::Whitecrown => "Whitecrown",
+            Biome::BlossomVale => "Blossom Vale",
+            Biome::Amberwood => "Amberwood",
+            Biome::WillowMarsh => "Willow Marsh",
+            Biome::HeatherMoors => "Heather Moors",
+            Biome::CloudForest => "Cloud Forest",
+            Biome::MoonGrove => "Moon Grove",
+            Biome::Sunsteppe => "Sunsteppe",
+            Biome::RedCanyon => "Red Canyon",
+            Biome::GlassDesert => "Glass Desert",
+            Biome::AshBarrens => "Ash Barrens",
+            Biome::SilverTaiga => "Silver Taiga",
+            Biome::GlacierBasin => "Glacier Basin",
+            Biome::ChalkDowns => "Chalk Downs",
+            Biome::MossKarst => "Moss Karst",
+            Biome::KelpForest => "Kelp Forest",
+            Biome::PrismReef => "Prism Reef",
         }
     }
     pub fn is_water(self) -> bool {
-        matches!(self, Biome::Abyss | Biome::Shelf | Biome::Shoals | Biome::River)
+        matches!(self, Biome::Abyss | Biome::Shelf | Biome::Shoals | Biome::River | Biome::KelpForest | Biome::PrismReef)
     }
     pub fn cold(self) -> bool {
-        matches!(self, Biome::Frostfell | Biome::Whitecrown)
+        matches!(self, Biome::Frostfell | Biome::Whitecrown | Biome::SilverTaiga | Biome::GlacierBasin)
     }
     pub fn arid(self) -> bool {
-        matches!(self, Biome::OchreDunes | Biome::Saltpans | Biome::Stairlands)
+        matches!(self, Biome::OchreDunes | Biome::Saltpans | Biome::Stairlands | Biome::RedCanyon | Biome::GlassDesert | Biome::AshBarrens | Biome::Sunsteppe)
     }
 }
 
@@ -98,6 +146,9 @@ const MOUTH: Fractal = Fractal::new(116, 210.0, 2);
 const ISLE_REGION: Fractal = Fractal::new(117, 2800.0, 1);
 const ISLE: Fractal = Fractal::new(118, 260.0, 3);
 const ISLE_ALT: Fractal = Fractal::new(119, 1200.0, 1);
+// Cross-cut the much broader temperature and rain bands. The same wet climate
+// can have a cloud forest on one side of a valley and a plum grove on the other.
+const PROVINCE: Fractal = Fractal::new(120, 780.0, 2);
 
 const LAND: &[(f32, f32)] = &[
     (-0.60, -158.0),
@@ -203,6 +254,10 @@ fn any(v: &[f32], f: impl Fn(f32) -> bool) -> bool {
 /// Use `n = 4k + 1`: slow fields are sampled on every fourth point, and that
 /// width makes the last one land inside the grid, so neighbours agree exactly.
 pub fn surface(seed: u32, x0: f64, z0: f64, step: f64, n: usize) -> Surface {
+    sample(seed, x0, z0, step, n, true)
+}
+
+pub(super) fn sample(seed: u32, x0: f64, z0: f64, step: f64, n: usize, expanded: bool) -> Surface {
     debug_assert!(n % 4 == 1 || n < 16);
     let g = Grid2 { x0, z0, step, nx: n, nz: n };
     let m = n * n;
@@ -221,6 +276,10 @@ pub fn surface(seed: u32, x0: f64, z0: f64, step: f64, n: usize) -> Surface {
     field(&HEAT, seed, &g, warp, &mut heat);
     field(&WET, seed, &g, warp, &mut wet);
     field(&ODD, seed, &g, warp, &mut odd);
+    let mut province = buf();
+    if expanded {
+        field(&PROVINCE, seed, &g, warp, &mut province);
+    }
     let (mut hills, mut detail, mut grove, mut patch, mut mouth) = (buf(), buf(), buf(), buf(), buf());
     field(&HILLS, seed, &g, None, &mut hills);
     if step < 24.0 {
@@ -321,6 +380,37 @@ pub fn surface(seed: u32, x0: f64, z0: f64, step: f64, n: usize) -> Surface {
         if h > bed {
             h += (bed - h) * valley * valley * (3.0 - 2.0 * valley);
         }
+        // Blend relief before the jittered biome decision. Even a border
+        // dotted with outlying trees cannot produce a one-block-wide cliff.
+        let p = province[i];
+        if expanded {
+            let inland = smooth(2.0, 16.0, h) * (1.0 - valley);
+            if inland > 0.0 {
+                let rock = s.grove[i];
+                let high = smooth(0.06, 0.21, p);
+                let low = smooth(-0.06, -0.21, p);
+                let temp = heat[i] - (h - 45.0).max(0.0) * 0.0013;
+                let cold = smooth(-0.13, -0.235, temp);
+                let humid = smooth(0.045, 0.14, wet[i]) * (1.0 - cold);
+                // Channels cut flat floors between banded sandstone fins.
+                let gorge = smooth(0.135, 0.025, rock.abs());
+                let canyon = ar * high * (12.0 - gorge * (h * 0.65).min(42.0));
+                // Limestone towers have steep flanks and broad, rounded tops.
+                let towers = smooth(0.065, 0.225, rock) * (28.0 + 8.0 * hills[i]);
+                let karst = humid * high * (towers - 3.0);
+                // Scoured basins with ribs of ice and recessed blue floors.
+                let ice = cold * low * (smooth(0.10, 0.28, rock.abs()) * 9.0 - (h * 0.23).min(21.0));
+                // Wind scours shallow bowls into dry glass fields. Rolling chalk
+                // downs pick up the same folds where the climate is milder.
+                let folds = low * (1.0 - cold) * (1.0 - humid) * (hills[i] * 11.0 - rock.abs() * 5.0);
+                h += inland * (canyon + karst + ice + folds);
+            } else if h < -3.0 && h > -30.0 && p > 0.0 {
+                // A broken reef shelf stays below the intertidal zone.
+                let shelf = smooth(-30.0, -18.0, h) * smooth(-3.0, -10.0, h);
+                h += shelf * smooth(0.0, 0.12, p) * smooth(0.015, 0.095, heat[i])
+                    * (1.0 + 4.5 * smooth(-0.05, 0.10, s.grove[i]));
+            }
+        }
         s.h[i] = h.clamp(-178.0, 430.0);
 
         // Biome choice is jittered so borders dissolve instead of forming lines.
@@ -367,7 +457,7 @@ pub fn surface(seed: u32, x0: f64, z0: f64, step: f64, n: usize) -> Surface {
         } else {
             Biome::Sunmead
         };
-        s.biome[i] = biome as u8;
+        s.biome[i] = if expanded { province_biome(biome, p + jit, t, w, h, od) } else { biome } as u8;
         let rough = mt * smooth(0.42, 0.72, ridge[i]) * 15.0 * smooth(40.0, 90.0, h) + w_mesa * 6.0 * (1.0 - valley);
         s.rough[i] = if rough > 0.8 { rough } else { 0.0 };
         s.max_rough = s.max_rough.max(s.rough[i]);
@@ -401,8 +491,54 @@ pub fn surface(seed: u32, x0: f64, z0: f64, step: f64, n: usize) -> Surface {
     s
 }
 
+/// Branch within an established climate, keeping sea, river and land distinct.
+/// Small-scale patches alter the margin, never the relief of the province.
+#[inline]
+fn province_biome(base: Biome, p: f32, t: f32, w: f32, h: f32, odd: f32) -> Biome {
+    use Biome::*;
+    match base {
+        Shoals if p > 0.045 && h < -2.0 => PrismReef,
+        Shelf | Shoals if (-44.0..-5.0).contains(&h) && t > -0.2 && p < -0.065 => KelpForest,
+        Mirefen if p > -0.01 => WillowMarsh,
+        Frostfell | Whitecrown if p < -0.11 => GlacierBasin,
+        Frostfell if p > 0.065 => SilverTaiga,
+        Crags if t < -0.15 && p < -0.08 => GlacierBasin,
+        OchreDunes | Saltpans | Stairlands if p > 0.115 => RedCanyon,
+        OchreDunes | Saltpans | Stairlands if p < -0.12 => GlassDesert,
+        OchreDunes | Stairlands if t > 0.23 && odd > -0.03 => AshBarrens,
+        Emberfall if p < -0.155 => AshBarrens,
+        Emberfall if w < 0.0 && p > 0.0 => Sunsteppe,
+        Emberfall if p > 0.12 => Amberwood,
+        Duskwood if p > 0.16 => MossKarst,
+        Duskwood if p < -0.17 => MoonGrove,
+        Duskwood if h > 49.0 || (w > 0.19 && odd < -0.06) => CloudForest,
+        Duskwood if p > 0.045 && t > -0.06 => BlossomVale,
+        Duskwood if p < -0.065 && t > -0.045 => Amberwood,
+        Sunmead | Highlands if p < -0.14 => ChalkDowns,
+        Highlands if p > 0.035 => HeatherMoors,
+        Sunmead if p > 0.12 && t < -0.07 => HeatherMoors,
+        Sunmead if p > 0.09 => BlossomVale,
+        Sunmead if w < -0.14 && t > 0.0 => Sunsteppe,
+        _ => base,
+    }
+}
+
 /// Search outward from a point for the middle of a biome.
 pub fn find_biome(seed: u32, want: Biome, x: i32, z: i32, reach: i32) -> Option<(i32, i32)> {
+    search(seed, true, want, x, z, reach)
+}
+
+impl super::Generator {
+    /// Locate an interior patch in this world's version of the Surface.
+    pub fn find_biome(&self, want: Biome, x: i32, z: i32, reach: i32) -> Option<(i32, i32)> {
+        if self.dimension != super::Dimension::Surface || (!self.expanded && want as u8 >= Biome::BlossomVale as u8) {
+            return None;
+        }
+        search(self.seed, self.expanded, want, x, z, reach)
+    }
+}
+
+fn search(seed: u32, expanded: bool, want: Biome, x: i32, z: i32, reach: i32) -> Option<(i32, i32)> {
     const STEP: i32 = 64;
     const N: i32 = 33;
     let tile = STEP * (N - 1);
@@ -415,9 +551,16 @@ pub fn find_biome(seed: u32, want: Biome, x: i32, z: i32, reach: i32) -> Option<
                     continue;
                 }
                 let (ox, oz) = (x + tx * tile - tile / 2, z + tz * tile - tile / 2);
-                let s = surface(seed, ox as f64, oz as f64, STEP as f64, N as usize);
+                let s = sample(seed, ox as f64, oz as f64, STEP as f64, N as usize, expanded);
                 for iz in 2..N as usize - 2 {
                     for ix in 2..N as usize - 2 {
+                        if s.biome[s.at(ix, iz)] != want as u8 {
+                            continue;
+                        }
+                        let (u, v) = (ox + ix as i32 * STEP, oz + iz as i32 * STEP);
+                        if (u - x).abs().max((v - z).abs()) > reach {
+                            continue;
+                        }
                         // Prefer spots well inside: count matching neighbours.
                         let mut score = 0;
                         for dz in 0..5 {
@@ -425,8 +568,16 @@ pub fn find_biome(seed: u32, want: Biome, x: i32, z: i32, reach: i32) -> Option<
                                 score += (s.biome[(iz + dz - 2) * N as usize + ix + dx - 2] == want as u8) as i32;
                             }
                         }
-                        if s.biome[iz * N as usize + ix] == want as u8 && best.is_none_or(|b| score > b.0) {
-                            best = Some((score, (ox + ix as i32 * STEP, oz + iz as i32 * STEP)));
+                        if best.is_none_or(|b| score > b.0) {
+                            // Narrow coves and mountain edges can move between
+                            // map scales. Confirm against the actual column grid.
+                            let ox = (u & !31) - 8;
+                            let oz = (v & !31) - 8;
+                            let fine = sample(seed, ox as f64 + 0.5, oz as f64 + 0.5, 1.0, 49, expanded);
+                            if fine.biome[fine.at((u - ox) as usize, (v - oz) as usize)] == want as u8 {
+                                best = Some((score, (u, v)));
+                                if score == 25 { return Some((u, v)); }
+                            }
                         }
                     }
                 }
@@ -442,6 +593,21 @@ pub fn find_biome(seed: u32, want: Biome, x: i32, z: i32, reach: i32) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_provinces_occur_and_round_trip_through_the_atlas() {
+        let mut g = crate::worldgen::Generator::new(2026);
+        for b in Biome::ALL {
+            assert_eq!(Biome::from_u8(b as u8), b);
+            let (x, z) = g.find_biome(b, 0, 0, 12_288).unwrap_or_else(|| panic!("missing {b:?}"));
+            let col = g.surface(x as f64 - 7.5, z as f64 - 7.5, 1.0, 49);
+            assert_eq!(Biome::from_u8(col.biome[col.at(8, 8)]), b);
+            let name = b.name();
+            assert_eq!(Biome::ALL.iter().filter(|v| v.name() == name).count(), 1);
+        }
+        g.expanded = false;
+        assert!(g.find_biome(Biome::GlassDesert, 0, 0, 8192).is_none());
+    }
 
     #[test]
     fn detail_levels_agree() {

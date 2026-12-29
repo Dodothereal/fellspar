@@ -64,4 +64,11 @@ textures! {
     // House walls, roofing, paving and fittings
     LimePlaster, TimberFrame, Joinery, BoundBeam, BeamAcross, BeamEnd, ClayRoof, SlateShingle,
     RiverPaving, SunbellMosaic, Parquet, WovenRushes, LatticeGlass, Wicklight, Bookshelf,
+    // Wilds and their worked finishes
+    HeatherSward, HeatherSwardSide, SageSward, SageSwardSide, RoseSward, RoseSwardSide,
+    MossSward, MossSwardSide, AmberSward, AmberSwardSide, AshSward, AshSwardSide,
+    Rosestone, Verdigris, Pumice, Shale, Travertine, Jasper,
+    BlossomLeaf, GoldLeaf, WillowLeaf, SilverLeaf, PlumLeaf,
+    Heather, Fireweed, CottonGrass, Starflower, Agave,
+    AzureTile, RoseBrick,
 }

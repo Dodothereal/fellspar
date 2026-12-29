@@ -133,17 +133,19 @@ fn build() -> Vec<Recipe> {
     add(Building, Bench, id::MARBLE_TILE, 4, &[(&[id::MARBLE], 4)]);
     add(Building, Bench, id::MARBLE_POLISHED, 2, &[(&[id::MARBLE], 2), (&[it::SUNMETAL_BAR], 1)]);
     add(Building, Bench, id::CINDER_BRICK, 4, &[(&[id::CINDERROCK], 4)]);
+    add(Building, Bench, id::ROSE_BRICK, 4, &[(&[id::ROSESTONE, id::JASPER], 4)]);
+    add(Building, Bench, id::AZURE_TILE, 4, &[(&[id::OCHRE_BRICK], 4), (&[id::VERDIGRIS], 1)]);
     add(Building, Bench, id::THATCH, 2, &[(&[it::BARLEY_SHEAF, it::FIBRE], 4)]);
 
     // House walls, roofing and paving. The two roof coverings and both
     // floorboards and pavers can also be cut into steps and half blocks.
-    add(Building, Bench, id::LIME_PLASTER, 4, &[(&[id::CHALK], 1), (&[id::SAND, id::OCHRE_SAND], 3)]);
+    add(Building, Bench, id::LIME_PLASTER, 4, &[(&[id::CHALK, id::TRAVERTINE], 1), (&[id::SAND, id::OCHRE_SAND], 3)]);
     add(Building, Bench, id::TIMBER_FRAME, 4, &[(&[id::LIME_PLASTER], 2), (PLANKS, 2)]);
     add(Building, Bench, id::BOUND_BEAM, 4, &[(PLANKS, 4), (&[it::COPPER_BAR], 1)]);
     add(Building, Bench, id::CLAY_ROOF, 4, &[(&[id::OCHRE_BRICK], 4)]);
     add(Building, Bench, id::SLATE_SHINGLE, 4, &[(&[id::BASALT, id::RUBBLE], 4), (&[it::COAL], 1)]);
     add(Building, Bench, id::RIVER_PAVING, 4, &[(&[id::SCREE, id::RUBBLE], 3), (&[id::SAND, id::OCHRE_SAND], 1)]);
-    add(Building, Bench, id::SUNBELL_MOSAIC, 4, &[(&[id::LIME_PLASTER], 4), (&[id::SUNBELL], 1), (&[id::SKYFLAX], 1)]);
+    add(Building, Bench, id::SUNBELL_MOSAIC, 4, &[(&[id::LIME_PLASTER], 4), (&[id::SUNBELL], 1), (&[id::SKYFLAX, id::STARFLOWER], 1)]);
     add(Building, Bench, id::PARQUET, 4, &[(PLANKS, 4)]);
     add(Building, Bench, id::WOVEN_RUSHES, 2, &[(&[it::FIBRE], 4)]);
     add(Building, Bench, id::LATTICE_GLASS, 4, &[(&[id::GLASS], 4), (&[it::COPPER_BAR], 1)]);
@@ -181,9 +183,17 @@ fn build() -> Vec<Recipe> {
     add(Home, Bench, id::HATCH, 2, &[(PLANKS, 5)]);
     add(Home, Bench, id::LADDER, 4, &[(&[it::HAFT], 7)]);
     add(Home, Loom, id::BEDROLL, 1, &[(FELTS, 2), (&[it::DOWN], 4), (&[it::CORD], 2)]);
-    add(Home, Loom, id::FELT_WHITE, 2, &[(&[it::DOWN], 3), (&[it::FIBRE], 1)]);
-    for (f, dye) in [(id::FELT_GREY, id::MOONTHISTLE), (id::FELT_INK, it::COAL), (id::FELT_RED, id::EMBER_POPPY), (id::FELT_OCHRE, id::SUNBELL), (id::FELT_MOSS, id::REED), (id::FELT_TEAL, id::SEA_RIBBON), (id::FELT_INDIGO, id::DUSKBELL)] {
-        add(Home, Loom, f, 4, &[(&[id::FELT_WHITE], 4), (&[dye], 1)]);
+    add(Home, Loom, id::FELT_WHITE, 2, &[(&[it::DOWN, id::COTTON_GRASS], 3), (&[it::FIBRE], 1)]);
+    for (f, dyes) in [
+        (id::FELT_GREY, &[id::MOONTHISTLE][..]),
+        (id::FELT_INK, &[it::COAL]),
+        (id::FELT_RED, &[id::EMBER_POPPY, id::FIREWEED]),
+        (id::FELT_OCHRE, &[id::SUNBELL]),
+        (id::FELT_MOSS, &[id::REED, id::AGAVE]),
+        (id::FELT_TEAL, &[id::SEA_RIBBON]),
+        (id::FELT_INDIGO, &[id::DUSKBELL, id::HEATHER]),
+    ] {
+        add(Home, Loom, f, 4, &[(&[id::FELT_WHITE], 4), (dyes, 1)]);
     }
     add(Home, Bench, id::LANTERN_WARM, 2, &[(&[it::COPPER_BAR], 1), (&[id::GLASS], 1), (&[id::WICK], 1)]);
     add(Home, Bench, id::LANTERN_CYAN, 2, &[(&[it::COPPER_BAR], 1), (&[id::GLASS], 1), (&[it::LUMEN_DUST], 2)]);
@@ -218,9 +228,9 @@ pub fn smelt(i: ItemId) -> Option<(ItemId, f32)> {
         it::RAW_IRON => (it::IRON_BAR, 9.0),
         it::RAW_SUNMETAL => (it::SUNMETAL_BAR, 9.0),
         it::RAW_STARSTEEL => (it::STARSTEEL_BAR, 16.0),
-        id::SAND | id::OCHRE_SAND => (id::GLASS, 6.0),
+        id::SAND | id::OCHRE_SAND | id::PUMICE => (id::GLASS, 6.0),
         id::RUBBLE => (id::FELLSTONE, 6.0),
-        id::CLAY => (id::OCHRE_BRICK, 6.0),
+        id::CLAY | id::SHALE => (id::OCHRE_BRICK, 6.0),
         it::RAW_HAUNCH => (it::ROAST_HAUNCH, 7.0),
         it::RAW_FIN => (it::SMOKED_FIN, 6.0),
         it::ROOT => (it::ROAST_ROOT, 5.0),
@@ -262,6 +272,8 @@ mod tests {
             id::SKYFLAX, id::MOONTHISTLE, id::REED, id::GLOWCAP, id::SEA_RIBBON, id::SUN_GRASS, id::EMBER_GRASS,
             id::TEAL_GRASS, id::BRAMBLEBERRY, id::LUMEN_CAP, id::CRYSTAL_CYAN, id::CRYSTAL_ROSE, id::COAL_SEAM,
             id::COPPER_SEAM, id::IRON_SEAM, id::SUNMETAL_SEAM, id::FELLSPAR_SEAM, id::STARSTEEL_SEAM,
+            id::ROSESTONE, id::JASPER, id::VERDIGRIS, id::TRAVERTINE, id::PUMICE, id::SHALE,
+            id::COTTON_GRASS, id::HEATHER, id::FIREWEED, id::AGAVE, id::STARFLOWER,
         ];
         // Creature spoils are the only non-block inputs.
         let mut have: HashSet<ItemId> = [it::HIDE, it::DOWN, it::RAW_HAUNCH, it::RAW_FIN].into();

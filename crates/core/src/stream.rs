@@ -10,9 +10,9 @@ use crate::chunk::*;
 use crate::light::light_column;
 use crate::mesh::{Links, Patch, SectionMesh, Volume, mesh, mesh_far};
 use crate::world::{LightStack, Loaded, World};
-use crate::worldgen::column::generate;
+use crate::worldgen::column::generate_surveyed;
 use crate::worldgen::far::{MAX_LEVEL, Overlay, Skyline, generate_far};
-use crate::worldgen::{Dimension, Generator};
+use crate::worldgen::Generator;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::BinaryHeap;
@@ -318,7 +318,7 @@ pub struct Streamer {
     want_blocks: Apron,
 
     stage: FxHashMap<ColPos, Stage>,
-    /// Pristine outlines for resident Cinder and Aether columns only.
+    /// Pristine outlines for Surface landmarks and the two other realms.
     natural: FxHashMap<ColPos, Box<Skyline>>,
     meshing: FxHashSet<Node>,
     /// An edit arrived after a distant job could have sampled the overlay.
@@ -1026,13 +1026,13 @@ fn execute(s: &Shared, job: Job, cancelled: impl Fn() -> bool) -> Option<Done> {
     let c = &s.counters;
     Some(match job {
         Job::Generate(p) => {
-            let mut col = generate(&s.generator, p);
+            let (mut col, needs_outline) = generate_surveyed(&s.generator, p);
             if cancelled() {
                 return None;
             }
             // Keep just the visible height and material (3 KiB), including
             // generated structures, before the loader replaces any sections.
-            let natural = (s.generator.dimension != Dimension::Surface).then(|| Skyline::natural(&col));
+            let natural = needs_outline.then(|| Skyline::natural(&col));
             let edited = match (s.edits)(&mut col) {
                 Ok(mask) => mask,
                 Err(e) => return Some(Done::ReadFailed(p, e.to_string())),

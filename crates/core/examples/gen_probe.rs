@@ -19,13 +19,14 @@ fn main() {
             }
             return;
         }
-        Some("--hash") => return hashes(),
+        Some("--hash") => return hashes(true),
+        Some("--legacy-hash") => return hashes(false),
         None => (),
-        _ => panic!("usage: gen_probe [--near [rounds] | --hash]"),
+        _ => panic!("usage: gen_probe [--near [rounds] | --hash | --legacy-hash]"),
     }
     let g = Generator::new(2026);
     // Biome census over a wide area.
-    let mut count = [0usize; 16];
+    let mut count = [0usize; Biome::ALL.len()];
     let mut hs = vec![];
     for i in 0..400 {
         let s = surface(g.seed, (i % 20) as f64 * 900.0 - 9000.0, (i / 20) as f64 * 900.0 - 9000.0, 28.0, 33);
@@ -75,7 +76,7 @@ fn near() {
     }
 }
 
-fn hashes() {
+fn hashes(expanded: bool) {
     for seed in [0, 2026, 0xDEAD_1234_CAFE_0008] {
         let mut sums = [DefaultHasher::new(), DefaultHasher::new(), DefaultHasher::new()];
         // Alternate dimensions on the same scratch buffer. Include landmarks,
@@ -87,7 +88,8 @@ fn hashes() {
                 ColPos::new((i - 128) * 9187, (i * 43 % 127 - 63) * 9011)
             };
             for (d, h) in Dimension::ALL.into_iter().zip(&mut sums) {
-                let g = Generator::in_dimension(seed, d);
+                let mut g = Generator::in_dimension(seed, d);
+                g.expanded = expanded;
                 let c = generate(&g, pos);
                 for b in &c.blocks {
                     match &**b {

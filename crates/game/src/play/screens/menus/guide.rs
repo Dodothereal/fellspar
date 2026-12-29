@@ -46,7 +46,7 @@ const PAGES: [Page; GUIDE_PAGES] = [
     Page { title: "Travel", landscape: Dimension::Surface, entries: [
         (Item(id::WAYSTONE), "Cross between dimensions", "Press M within eight blocks of home, or use a waystone.", "Choose another dimension and confirm the journey."),
         (Item(id::CRYSTAL_CYAN), "Find the way back", "Your pack travels with you. Each dimension remembers", "where you left. Return to the Surface from anywhere."),
-        (Item(id::LANTERN_CYAN), "Mark a trail", "Drag the atlas to pan. Scroll to zoom. Right click a", "place to pin it on the compass. Choose Clear to unpin."),
+        (Item(id::LANTERN_CYAN), "Mark a trail", "Right click the atlas to pin a place on the compass.", "On the Surface, try /locate Windmill or /locate Abbey."),
         (Item(it::HIDE_COAT), "Recover a fallen pack", "Follow the pack marker after you respawn. Drops last", "five minutes of active time in that dimension."),
     ] },
     Page { title: "Cinderdeep", landscape: Dimension::Cinder, entries: [
