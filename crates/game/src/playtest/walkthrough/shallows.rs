@@ -29,7 +29,9 @@ fn settle(t: &mut Tester) {
 #[ignore = "requires a GPU and exercises handheld gear, wildlife, water and stereo audio"]
 fn through_the_shallows() {
     let (root, mut w) = prepare();
-    let bay = DVec3::new(-319.5, 0.0, -895.5);
+    // Dive in the channel west of the raised reef. Leave room for the
+    // player's feet below the camera at the bottom of the descent.
+    let bay = DVec3::new(-329.5, 0.0, -895.5);
     let center = sandbar(&mut w, bay);
     reef(&mut w, bay, center);
     surface(&mut w, center);

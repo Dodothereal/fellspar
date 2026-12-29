@@ -30,12 +30,22 @@ impl Particles {
                 id::EMBERFLOW if self.f() < 0.25 && w.get(c.x, c.y + 1, c.z) == id::AIR => {
                     self.sparks(mid + DVec3::Y * 0.4, 1, 0.5, 2.2, 0xFF9A3C, 1.6, 0.05, 2.0);
                 }
-                i @ (id::LANTERN_LEAF | id::DUSK_LEAF | id::CINDER_LEAF) if self.f() < 0.05 && w.get(c.x, c.y - 1, c.z) == id::AIR => {
+                i @ (id::LANTERN_LEAF | id::DUSK_LEAF | id::CINDER_LEAF | id::BLOSSOM_LEAF..=id::PLUM_LEAF) => {
+                    let petal = i == id::BLOSSOM_LEAF;
+                    let chance = if petal { 0.16 } else { 0.05 };
+                    if self.f() >= chance || w.get(c.x, c.y - 1, c.z) != id::AIR { continue; }
+                    let at = mid - DVec3::Y * 0.55;
+                    if i == id::PLUM_LEAF && night {
+                        self.sparks(at, 1, 0.16, -0.22, 0xD6ACFF, 4.0, 0.05, 0.18);
+                        continue;
+                    }
                     let layer = reg().tex[i as usize][0] as u32;
-                    let vel = vec3(self.n() * 0.5, -0.5, self.n() * 0.5);
+                    let mut vel = vec3(self.n() * 0.5, -0.5, self.n() * 0.5);
+                    if petal { vel.x += 0.8; }
                     let leaf = Form::Leaf { layer, u: self.f() * 0.8, v: self.f() * 0.8 };
                     let spin = self.f() * TAU;
-                    self.list.push(Speck { gravity: 0.7, drag: 0.9, spin, ..Speck::new(leaf, mid - DVec3::Y * 0.55, vel, 6.0, 0.13) });
+                    let size = if petal { 0.085 } else { 0.13 };
+                    self.list.push(Speck { gravity: 0.7, drag: 0.9, spin, ..Speck::new(leaf, at, vel, 6.0, size) });
                 }
                 id::GLOWCAP | id::GLOWMOSS | id::HANGING_VINE | id::DUSKBELL if self.f() < 0.35 => {
                     self.sparks(mid + DVec3::Y * 0.3, 1, 0.12, 0.10, 0x7CF5DC, 3.2, 0.030, -0.03);
@@ -47,21 +57,60 @@ impl Particles {
                         self.drift(realm, p);
                     }
                 }
-                id::AIR if realm == Dimension::Surface && night && self.f() < 0.035
-                    && (-1..4).contains(&(c.y - w.sky_at(c.x, c.z))) => {
-                    let biome = w.biome_at(c.x, c.z);
-                    if !biome.cold() && !biome.arid() {
-                        let hue = match biome {
-                            Biome::Mirefen => 0x7CF5CF,
-                            Biome::Emberfall => 0xFFCE65,
-                            _ => 0xDEFA87,
-                        };
-                        self.sparks(p, 1, 0.35, 0.05, hue, 4.0, 0.035, -0.02);
+                id::WATER | id::SEA_RIBBON | id::FAN_CORAL if realm == Dimension::Surface && self.f() < 0.02 => {
+                    let tint = match w.biome_at(c.x, c.z) {
+                        Biome::KelpForest => 0x93EBA8,
+                        Biome::PrismReef => if self.f() < 0.5 { 0x78F5FF } else { 0xFFA8CD },
+                        _ => continue,
+                    };
+                    // Leave a cell overhead so plankton stays below the waves.
+                    if fellspar_core::mesh::fluid_in(w.get(c.x, c.y + 1, c.z)) == Some(id::WATER) {
+                        self.sparks(p, 1, 0.08, 0.18, tint, 3.2, 0.035, -0.04);
                     }
+                }
+                id::AIR if realm == Dimension::Surface && self.f() < 0.035
+                    && (-1..4).contains(&(c.y - w.sky_at(c.x, c.z))) => {
+                    self.surface_air(w.biome_at(c.x, c.z), p, night);
                 }
                 _ => {}
             }
         }
+    }
+
+    fn surface_air(&mut self, biome: Biome, p: DVec3, night: bool) {
+        // Wind carries grit sideways, while ash and loose powder settle.
+        // Dust takes the local light, so it darkens naturally at night.
+        let drift = match biome {
+            Biome::RedCanyon => Some((0xDA8961, 0.02)),
+            Biome::Sunsteppe => Some((0xE2C37E, 0.0)),
+            Biome::AshBarrens => Some((0xA29B9F, 0.36)),
+            Biome::SilverTaiga => Some((0xD4E7F5, 0.28)),
+            Biome::ChalkDowns if !night => Some((0xF5EAC9, 0.09)),
+            Biome::HeatherMoors if !night => Some((0xEAC2E0, 0.11)),
+            _ => None,
+        };
+        if let Some((tint, fall)) = drift {
+            let vel = vec3(0.55 + self.f() * 0.45, self.n() * 0.08 - fall, -0.18);
+            let mut dust = Speck::new(Form::Dust, p, vel, 2.8, 0.04 + self.f() * 0.04);
+            dust.spin = self.f() * TAU;
+            dust.tint = rgb(tint);
+            self.list.push(dust);
+            return;
+        }
+        let hue = match biome {
+            Biome::GlassDesert => 0x7DF5DA,
+            Biome::GlacierBasin => 0xC2F3FF,
+            Biome::MoonGrove => 0xD6ACFF,
+            Biome::KelpForest | Biome::PrismReef => return,
+            _ if !night || biome.cold() || biome.arid() => return,
+            Biome::Mirefen | Biome::WillowMarsh => 0x7CF5CF,
+            Biome::Emberfall | Biome::Amberwood => 0xFFCE65,
+            Biome::BlossomVale => 0xFFB4C3,
+            Biome::CloudForest | Biome::MossKarst => 0xA0F6BA,
+            Biome::HeatherMoors => 0xE8B4F7,
+            _ => 0xDEFA87,
+        };
+        self.sparks(p, 1, 0.35, 0.05, hue, 4.0, 0.035, -0.02);
     }
 
     fn drift(&mut self, realm: Dimension, pos: DVec3) {
@@ -163,4 +212,23 @@ pub(super) fn wrap_height(x: f64) -> f64 {
     // Preserve the sign of -0 % 26 and of exact negative multiples.
     if r == 0.0 { return 0.0f64.copysign(x); }
     if r < 0.0 { r + 26.0 } else { r }
+}
+
+#[test]
+fn surface_accents_follow_the_ground_and_time_of_day() {
+    let mut effects = Particles::default();
+    for b in [Biome::Sunmead, Biome::KelpForest, Biome::PrismReef] {
+        effects.surface_air(b, DVec3::ZERO, false);
+    }
+    effects.surface_air(Biome::KelpForest, DVec3::ZERO, true);
+    assert_eq!(effects.len(), 0);
+    effects.surface_air(Biome::AshBarrens, DVec3::ZERO, false);
+    effects.surface_air(Biome::HeatherMoors, DVec3::ZERO, false);
+    effects.surface_air(Biome::HeatherMoors, DVec3::ZERO, true);
+    effects.surface_air(Biome::MoonGrove, DVec3::ZERO, true);
+    assert_eq!(effects.len(), 4);
+    assert!(matches!(effects.list[0].form, Form::Dust) && effects.list[0].vel.y < 0.0);
+    assert!(matches!(effects.list[1].form, Form::Dust));
+    assert!(matches!(effects.list[2].form, Form::Spark));
+    assert_ne!(effects.list[2].tint, effects.list[3].tint);
 }

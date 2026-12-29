@@ -432,9 +432,8 @@ fn faces(v: &Volume, w: &mut Work, leaves: bool) {
                 }
                 // Where turf steps down one block at a time, let it flow over the
                 // edge instead of showing a stripe of soil on every step.
-                let turf = side && (id::SUN_SWARD..=id::SNOW_SWARD).contains(&b);
-                if turf && (v.far || (id::SUN_SWARD..=id::SNOW_SWARD).contains(&v.blocks[front - P2])) {
-                    return r.tex[b as usize][2] as u32;
+                if side && is_sward(id_of(b)) && (v.far || is_sward(id_of(v.blocks[front - P2]))) {
+                    return r.tex[id_of(b) as usize][2] as u32;
                 }
                 r.face_tex(b, face) as u32
             });
@@ -871,7 +870,7 @@ fn others(v: &Volume, w: &mut Work) {
                         let t = r.face_tex(s, 0) as u32;
                         let h = mix(v.origin[0] + x as i32, 7, v.origin[2] + z as i32, 0xB10C);
                         // Grasses wander and vary in height; tended or stacked plants stand still.
-                        let wild = (id::SUN_GRASS..=id::FROST_TUFT).contains(&i);
+                        let wild = matches!(i, id::SUN_GRASS..=id::FROST_TUFT | id::COTTON_GRASS);
                         let (jx, jz, ht) = if wild {
                             ((h & 3) as i32 - 1, (h >> 2 & 3) as i32 - 1, 6 + (h >> 4 & 3) as i32)
                         } else {
@@ -1422,6 +1421,26 @@ mod tests {
         let solid_leaves = shade(&v, f, 1, P, 0);
         assert_eq!(solid_leaves.light, closed.light);
         assert_eq!(solid_leaves.mat, closed.mat);
+    }
+
+    #[test]
+    fn turf_flows_over_mixed_sward_steps_but_leaves_exposed_banks() {
+        for (upper, lower) in [(id::HEATHER_SWARD, id::SUN_SWARD), (id::SUN_SWARD, id::ASH_SWARD)] {
+            let mut v = volume(|x, y, z| match (x, y, z) {
+                (10, 5, 10) => upper,
+                (11, 4, 10) => lower,
+                _ => id::AIR,
+            });
+            let side = |m: &SectionMesh, face| {
+                m.quads.iter().find(|q| q.face() == face && q.origin()[1] == 40).unwrap().tex()
+            };
+            let near = mesh(&v);
+            let top = reg().face_tex(upper, 2) as u32;
+            assert_eq!(side(&near, 0), top);
+            assert_eq!(side(&near, 1), reg().face_tex(upper, 1) as u32);
+            v.far = true;
+            assert_eq!(side(&mesh(&v), 1), top);
+        }
     }
 
     #[test]

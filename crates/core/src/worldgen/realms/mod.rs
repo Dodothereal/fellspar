@@ -203,15 +203,7 @@ impl Generator {
     /// Callers handle map visibility and any fog of exploration.
     pub fn landmarks(&self, x: i32, z: i32, extent: i32, mut visit: impl FnMut(i32, i32, &'static str)) {
         if self.dimension == Dimension::Surface {
-            use super::ruins::{Ruin, near};
-            near(self, x, z, x + extent, z + extent, |s| {
-                visit(s.x, s.z, match s.kind {
-                    Ruin::Circle => "Stone circle",
-                    Ruin::Tower => "Broken tower",
-                    Ruin::Camp => "Wayfarers' camp",
-                    Ruin::Vault => "Buried vault",
-                });
-            });
+            super::ruins::near(self, x, z, x + extent, z + extent, |s| visit(s.x, s.z, s.kind.name()));
         } else {
             sites(self, x, z, extent, |s| {
                 visit(s.x, s.z, match s.kind {

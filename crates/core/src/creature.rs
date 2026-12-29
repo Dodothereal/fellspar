@@ -660,7 +660,15 @@ pub fn step_all(all: &mut Vec<Creature>, s: &Scene) -> Vec<Deed> {
 pub fn who_lives_here(b: Biome, y: i32, sky: u16, light: u16, night: bool, water: bool, roll: u32) -> Option<Kind> {
     let r = roll & 0xFF;
     if water {
-        return (sky > 3 || (b.is_water() && y < 0)).then_some(if r < 82 { Kind::Ribbonray } else { Kind::Glimmerfin });
+        // Rays skim the bed beneath the kelp. Smaller fins school among
+        // the coral fans and in the shallows around willow roots.
+        let rays = match b {
+            Biome::KelpForest => 144,
+            Biome::PrismReef => 40,
+            Biome::WillowMarsh => 16,
+            _ => 82,
+        };
+        return (sky > 3 || (b.is_water() && y < 0)).then_some(if r < rays { Kind::Ribbonray } else { Kind::Glimmerfin });
     }
     if sky < 4 {
         if light > 6 {
@@ -676,11 +684,20 @@ pub fn who_lives_here(b: Biome, y: i32, sky: u16, light: u16, night: bool, water
     }
     if night && light < 6 {
         return Some(match b {
-            Biome::Duskwood | Biome::Mirefen if r < 90 => Kind::Thornling,
+            Biome::Duskwood | Biome::Mirefen | Biome::WillowMarsh | Biome::CloudForest | Biome::MossKarst if r < 90 => Kind::Thornling,
             Biome::Duskwood if r < 130 => Kind::Lanternmoth,
+            Biome::MoonGrove if r < 160 => Kind::Lanternmoth,
+            Biome::GlassDesert | Biome::AshBarrens if r < 64 => Kind::Shardback,
             _ => Kind::Gloam,
         });
     }
+    // Weight groups 4:3:1. The survey reuses this roll for each member
+    // so a flock can follow a strip of suitable terrain.
+    let residents = |common, regular, rare| match r {
+        0..=127 => common,
+        128..=223 => regular,
+        _ => rare,
+    };
     Some(match b {
         Biome::Sunmead | Biome::Emberfall | Biome::Highlands => match r {
             0..=83 => Kind::Bramblehart,
@@ -695,7 +712,7 @@ pub fn who_lives_here(b: Biome, y: i32, sky: u16, light: u16, night: bool, water
             _ => Kind::Frostfox,
         },
         Biome::Mirefen => if r < 165 { Kind::Stiltstrider } else { Kind::Lanternmoth },
-        Biome::Beach | Biome::River | Biome::Abyss | Biome::Shelf | Biome::Shoals => {
+        Biome::Beach | Biome::River | Biome::Abyss | Biome::Shelf | Biome::Shoals | Biome::KelpForest | Biome::PrismReef => {
             if r < 160 { Kind::Stiltstrider } else { Kind::Sailwing }
         }
         Biome::Frostfell | Biome::Whitecrown | Biome::Crags => match r {
@@ -706,6 +723,24 @@ pub fn who_lives_here(b: Biome, y: i32, sky: u16, light: u16, night: bool, water
         Biome::OchreDunes | Biome::Saltpans | Biome::Stairlands => {
             if r < 134 { Kind::Tuftling } else { Kind::Sailwing }
         }
+        Biome::BlossomVale => residents(Kind::Tuftling, Kind::Bramblehart, Kind::Lanternmoth),
+        Biome::Amberwood => residents(Kind::Bramblehart, Kind::Mossback, Kind::Tuftling),
+        Biome::WillowMarsh => match r {
+            0..=199 => Kind::Stiltstrider,
+            200..=235 => Kind::Lanternmoth,
+            _ => Kind::Mossback,
+        },
+        Biome::HeatherMoors => residents(Kind::Tuftling, Kind::Bramblehart, Kind::Frostfox),
+        Biome::CloudForest => residents(Kind::Bramblehart, Kind::Lanternmoth, Kind::Mossback),
+        Biome::MoonGrove => residents(Kind::Lanternmoth, Kind::Bramblehart, Kind::Frostfox),
+        Biome::Sunsteppe => residents(Kind::Tuftling, Kind::Sailwing, Kind::Bramblehart),
+        Biome::RedCanyon | Biome::GlassDesert | Biome::AshBarrens => {
+            if r < 168 { Kind::Sailwing } else { Kind::Tuftling }
+        }
+        Biome::SilverTaiga => residents(Kind::Frostfox, Kind::Tuftling, Kind::Bramblehart),
+        Biome::GlacierBasin => residents(Kind::Frostfox, Kind::Sailwing, Kind::Tuftling),
+        Biome::ChalkDowns => residents(Kind::Mossback, Kind::Tuftling, Kind::Sailwing),
+        Biome::MossKarst => residents(Kind::Mossback, Kind::Bramblehart, Kind::Lanternmoth),
     })
 }
 
@@ -727,6 +762,27 @@ mod tests {
 
     pub(super) fn scene<'a>(w: &'a World, player: DVec3, flow: &'a FlowField, tick: u64) -> Scene<'a> {
         Scene { world: w, player, prey: true, flow, night: true, dt: 0.05, tick }
+    }
+
+    #[test]
+    fn surface_residents_stay_peaceful_by_day_and_swimmers_favour_their_habitat() {
+        for b in Biome::ALL {
+            let mut kinds = std::collections::HashSet::new();
+            for roll in 0..256 {
+                let kind = who_lives_here(b, 5, 15, 0, false, false, roll).unwrap();
+                assert!(!kind.traits().hostile && !kind.traits().swims, "{b:?}: {kind:?}");
+                kinds.insert(kind);
+            }
+            assert!(kinds.len() >= 2, "{b:?}");
+        }
+        let rays = |b| (0..256).filter(|&roll| {
+            let kind = who_lives_here(b, -8, 0, 0, true, true, roll).unwrap();
+            assert!(kind.traits().swims);
+            kind == Kind::Ribbonray
+        }).count();
+        assert!(rays(Biome::KelpForest) > rays(Biome::Shelf));
+        assert!(rays(Biome::PrismReef) < rays(Biome::Shelf));
+        assert_eq!(who_lives_here(Biome::WillowMarsh, -8, 0, 0, true, true, 0), None);
     }
 
     #[test]

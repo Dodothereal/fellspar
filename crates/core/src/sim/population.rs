@@ -221,7 +221,7 @@ impl Sim {
             }
             Dimension::Aether if matches!(floor, id::DUSK_PLANK | id::LANTERN_PLANK) => Kind::Sailwing,
             // Only undressed ground, ice and seams. No roofs, logs or machinery.
-            _ if !matches!(floor, id::FELLSTONE..=id::MARBLE | id::CINDERROCK..=id::GLOWMOSS) => return None,
+            _ if !matches!(floor, id::FELLSTONE..=id::MARBLE | id::CINDERROCK..=id::GLOWMOSS | id::HEATHER_SWARD..=id::JASPER) => return None,
             Dimension::Surface if peaceful && (sky < 4 || (night && roll.is_multiple_of(4))) => Kind::Lanternmoth,
             Dimension::Surface => who_lives_here(b, y, sky, glow, night && !peaceful, false, roll)?,
             Dimension::Cinder if !peaceful && glow <= 11 && roll % 8 < 5 => {
@@ -277,6 +277,15 @@ impl Sim {
 
 fn full_water(s: State) -> bool {
     s == id::WATER || crate::mesh::submerged(id_of(s))
+}
+
+#[test]
+fn wild_swards_and_rocks_allow_spawns_but_new_building_blocks_do_not() {
+    let mut sim = Sim::new(crate::physics::tests::stage(0), Player::new(DVec3::ZERO, Mode::Shape));
+    for floor in (id::HEATHER_SWARD..=id::JASPER).chain([id::AZURE_TILE, id::ROSE_BRICK]) {
+        sim.world.set(12, -1, 12, floor);
+        assert_eq!(sim.habitat(12, 4, 12, 110, true).is_some(), floor <= id::JASPER, "floor {floor}");
+    }
 }
 
 #[cfg(test)]

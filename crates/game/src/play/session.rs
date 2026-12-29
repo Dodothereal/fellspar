@@ -22,7 +22,7 @@ use fellspar_core::world::World;
 use fellspar_core::chunk::ColPos;
 use fellspar_core::worldgen::{Dimension, Generator};
 use fellspar_core::worldgen::far::Skyline;
-use fellspar_core::worldgen::surface::{Biome, surface};
+use fellspar_core::worldgen::surface::Biome;
 use glam::{DVec3, Mat4, Quat, Vec2, Vec3, Vec4, vec2, vec3};
 use std::io;
 use std::path::Path;
@@ -94,7 +94,7 @@ fn find_start(g: &Generator) -> DVec3 {
         // Golden-angle spiral outward.
         let (a, r) = (i as f64 * 2.399_963, 14.0 * (i as f64).sqrt());
         let (x, z) = ((a.cos() * r * 2.0).floor(), (a.sin() * r * 2.0).floor());
-        let s = surface(g.seed, x + 0.5, z + 0.5, 1.0, 5);
+        let s = g.surface(x + 0.5, z + 0.5, 1.0, 5);
         let b = Biome::from_u8(s.biome[0]);
         let flat = s.h.iter().fold((f32::MAX, f32::MIN), |(l, h), &v| (l.min(v), h.max(v)));
         if matches!(b, Biome::Sunmead | Biome::Emberfall | Biome::Duskwood | Biome::Highlands) && s.h[0] > 4.0 && flat.1 - flat.0 < 2.5 {

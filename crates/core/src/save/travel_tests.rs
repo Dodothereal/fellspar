@@ -43,6 +43,7 @@ fn legacy_world_survives_a_crossing_and_reload() {
     let before = fs::read(dir.join("land/-1_-1.fsr")).unwrap();
     let mut sim = Vault::restore(Vault::header(dir).unwrap());
     assert_eq!(sim.dimension(), Surface);
+    assert!(!sim.world.generator.expanded);
     assert_eq!(sim.tick, 871);
     assert_eq!(sim.player.pack.count(it::FELLSPAR), 17);
     assert!(sim.player.flying);
@@ -58,6 +59,7 @@ fn legacy_world_survives_a_crossing_and_reload() {
     assert!(back.crossing(2026, Surface).is_none());
     back.landing = false;
     let back = back.crossing(2026, Surface).unwrap();
+    assert!(!back.world.generator.expanded);
     assert_eq!(back.player.pos, home);
     assert!(back.player.flying);
     assert!(matches!(&back.machines[&(-54,8,-18)], Machine::Kiln { slots, .. } if slots.count(it::IRON_BAR) == 4));
@@ -65,6 +67,37 @@ fn legacy_world_survives_a_crossing_and_reload() {
     assert_ne!(v.apply(&mut c), 0);
     assert_eq!(c.get((-51 & 31) as usize, 8, (-12 & 31) as usize), id::STARSTEEL_PLATE);
     assert_eq!(fs::read(dir.join("land/-1_-1.fsr")).unwrap(), before);
+}
+
+#[test]
+fn terrain_version_survives_checkpoints_and_first_and_return_crossings() {
+    let Temp(ref dir) = Temp::new("terrain-version");
+    let v = Vault::open(dir).unwrap();
+    let home = Sim::new(World::new(67), Player::new(DVec3::ZERO, Mode::Wander));
+    let mut cinder = home.crossing(67, Cinder).unwrap();
+    cinder.landing = false;
+    v.other(Cinder).unwrap().save("Terrain", 67, &mut cinder).unwrap();
+    let path = dir.join("world.json");
+    let old = unmarked_header(dir);
+    for expanded in [true, false] {
+        // Pre-expansion 0.3 saves already used the current checkpoint format.
+        if !expanded { fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap(); }
+        let header = Vault::header(dir).unwrap();
+        assert_eq!(header.backup_version(), None);
+        let mut sim = Vault::restore(header);
+        assert_eq!(sim.world.generator.expanded, expanded);
+        for dimension in [Surface, Aether, Cinder] {
+            sim = sim.crossing(67, dimension).unwrap();
+            assert_eq!(sim.world.generator.expanded, expanded);
+            sim.landing = false;
+            v.other(dimension).unwrap().save("Terrain", 67, &mut sim).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(json["expanded"], expanded);
+            assert!(json["away"].as_array().unwrap().iter().all(|r| r["expanded"] == expanded));
+            sim = Vault::restore(Vault::header(dir).unwrap());
+            assert_eq!(sim.world.generator.expanded, expanded);
+        }
+    }
 }
 
 #[test]
@@ -134,7 +167,7 @@ fn older_block_dictionary_is_append_only_even_after_repeated_edits() {
     let Temp(ref dir) = Temp::new("dictionary");
     let mut keys: Vec<_> = reg().defs.iter().map(|b| b.key.clone()).collect();
     keys.swap(id::MARBLE as usize, id::CHALK as usize);
-    keys.pop();
+    keys.truncate(id::HEATHER_SWARD as usize);
     keys.push("retired_tile".into());
     fs::write(dir.join("blocks.json"), serde_json::to_vec(&keys).unwrap()).unwrap();
     let mut sim = Sim::new(World::new(123), Player::new(DVec3::ZERO, Mode::Wander));
@@ -142,17 +175,25 @@ fn older_block_dictionary_is_append_only_even_after_repeated_edits() {
     let v = Vault::open(dir).unwrap();
     let disk: Vec<String> = serde_json::from_slice(&fs::read(dir.join("blocks.json")).unwrap()).unwrap();
     assert_eq!(disk[..keys.len()], keys);
-    assert_eq!(disk.len(), keys.len() + 1);
+    let added = &reg().defs[id::HEATHER_SWARD as usize..];
+    assert!(disk[keys.len()..].iter().eq(added.iter().map(|b| &b.key)));
     for meta in [1, 2, 3] {
         let mut col = generate(&sim.world.generator, pos);
         let mark = with_meta(id::CHALK, meta);
-        Arc::make_mut(&mut col.blocks[6]).set(114, mark);
+        let section = Arc::make_mut(&mut col.blocks[6]);
+        section.set(114, mark);
+        for (i, id) in (id::HEATHER_SWARD..=id::ROSE_BRICK).enumerate() {
+            section.set(i, with_meta(id, meta));
+        }
         v.store(&col, 1 << 6);
         for _ in 0..2 { v.save("Preserve IDs", 123, &mut sim).unwrap(); }
         for vault in [&v, &Vault::open(dir).unwrap()] {
             let mut fresh = generate(&sim.world.generator, pos);
             assert_eq!(vault.apply(&mut fresh), 1 << 6);
             assert_eq!(fresh.blocks[6].get(114), mark);
+            for (i, id) in (id::HEATHER_SWARD..=id::ROSE_BRICK).enumerate() {
+                assert_eq!(fresh.blocks[6].get(i), with_meta(id, meta));
+            }
         }
     }
 }
@@ -215,10 +256,19 @@ fn check_expansion(dir: &Path) {
     assert!(keys.iter().eq(reg().defs.iter().map(|b| &b.key)));
 }
 
+fn unmarked_header(dir: &Path) -> serde_json::Value {
+    let mut h: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("world.json")).unwrap()).unwrap();
+    h.as_object_mut().unwrap().remove("expanded");
+    for realm in h["away"].as_array_mut().unwrap() {
+        realm.as_object_mut().unwrap().remove("expanded");
+    }
+    h
+}
+
 // Exercise the 0.2 wire format independently of the current writer.
 fn v02_header(dir: &Path) {
     let path = dir.join("world.json");
-    let mut h: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut h = unmarked_header(dir);
     h["checkpoint"] = 42.into();
     h["played"] = h.as_object_mut().unwrap().remove("played_at").unwrap();
     fs::write(path, serde_json::to_vec(&h).unwrap()).unwrap();
@@ -383,11 +433,13 @@ fn version_0_2_recovers_its_journal_and_expands_each_visited_dimension() {
     let (_guard, h, v) = Vault::open_world(dir).unwrap();
     assert_eq!(h.backup_version(), None);
     let sim = Vault::restore(h);
+    assert!(!sim.world.generator.expanded);
     let mut col = generate(&sim.world.generator, pos);
     assert_eq!(v.try_apply(&mut col).unwrap(), 1 << 6);
     assert_eq!(col.blocks[6].get(0), id::MARBLE);
     assert_eq!(col.blocks[6].get(1), id::WICKLIGHT);
     let home = sim.crossing(2026, Surface).unwrap();
+    assert!(!home.world.generator.expanded);
     let surface = v.other(Surface).unwrap();
     check_expansion(dir);
     let mut col = generate(&home.world.generator, ColPos::of_block(-51, -12));

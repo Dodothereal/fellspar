@@ -111,13 +111,20 @@ fn shot(args: &[String]) {
         let f: Vec<&str> = stop.trim().split(':').collect();
         let num = |k: usize, d: f64| f.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
         use fellspar_core::worldgen::ruins::{Ruin, nearest};
-        if let Some(k) = [Ruin::Circle, Ruin::Tower, Ruin::Camp, Ruin::Vault].into_iter().find(|k| format!("{k:?}").eq_ignore_ascii_case(f[0])) {
+        if let Some(k) = Ruin::ALL.into_iter().find(|k| format!("{k:?}").eq_ignore_ascii_case(f[0])) {
             let Some(s) = nearest(&generator, k, 0, 0) else { continue };
             // Stand back along the line of sight and look at it.
-            let (yaw, back) = (num(1, 30.0), num(5, 17.0));
+            // The new plans face local -Z before their quarter turn.
+            let (angle, distance, height) = match k {
+                Ruin::Circle | Ruin::Tower | Ruin::Camp | Ruin::Vault => (30.0, 17.0, 7.0),
+                Ruin::Shipwreck | Ruin::TideTemple => (200.0, 22.0, 11.0),
+                Ruin::Lighthouse | Ruin::Abbey | Ruin::Beacon | Ruin::MoonShrine => (204.0, 44.0, 22.0),
+                _ => (204.0, 34.0, 16.0),
+            };
+            let (yaw, back) = (num(1, angle + 90.0 * s.turn() as f64), num(5, distance));
             let (dx, dz) = (yaw.to_radians().sin() * back, -yaw.to_radians().cos() * back);
             let path = args[2].replace(".png", &format!("-{i:02}-{}.png", f[0].to_lowercase()));
-            let y = s.y as f64 + num(3, 7.0);
+            let y = s.y as f64 + num(3, height);
             take(s.x as f64 + 0.5 - dx, s.z as f64 + 0.5 - dz, Some(y), 0.0, yaw as f32, num(2, -14.0) as f32, num(4, 0.40), &path);
             continue;
         }
@@ -130,7 +137,12 @@ fn shot(args: &[String]) {
             continue;
         };
         let path = args[2].replace(".png", &format!("-{i:02}-{}.png", f[0].to_lowercase()));
-        take(x as f64 + 0.5, z as f64 + 0.5, None, num(3, 6.0), num(1, 0.0) as f32, num(2, -8.0) as f32, num(4, 0.40), &path);
+        // A floating island overhead should not hide the requested terrain.
+        let survey = generator.surface(x as f64 + 0.5, z as f64 + 0.5, 1.0, 5);
+        let up = num(3, 6.0);
+        let y = (survey.has_isles && survey.isle_top[0] > survey.isle_bottom[0])
+            .then(|| (survey.h[0].floor() as f64).max(0.0) + up);
+        take(x as f64 + 0.5, z as f64 + 0.5, y, up, num(1, 0.0) as f32, num(2, -8.0) as f32, num(4, 0.40), &path);
     }
 }
 

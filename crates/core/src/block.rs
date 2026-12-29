@@ -470,9 +470,48 @@ blocks! {
     BOOKSHELF => wood("Bookshelf", T::Joinery).front(T::Bookshelf),
 }
 
+// 206..=213 are the slabs and stairs generated for the house blocks.
+blocks! {
+    wilds, 214;
+    HEATHER_SWARD => sward("Heather Sward", T::HeatherSward, T::HeatherSwardSide),
+    SAGE_SWARD => sward("Sage Sward", T::SageSward, T::SageSwardSide),
+    ROSE_SWARD => sward("Rose Sward", T::RoseSward, T::RoseSwardSide),
+    MOSS_SWARD => sward("Moss Sward", T::MossSward, T::MossSwardSide),
+    AMBER_SWARD => sward("Amber Sward", T::AmberSward, T::AmberSwardSide),
+    ASH_SWARD => sward("Ash Sward", T::AshSward, T::AshSwardSide),
+
+    ROSESTONE => rock("Rosestone", T::Rosestone, 2.3, 0),
+    VERDIGRIS => rock("Verdigris", T::Verdigris, 2.5, 0),
+    PUMICE => rock("Pumice", T::Pumice, 1.1, 0),
+    SHALE => rock("Shale", T::Shale, 1.7, 0),
+    TRAVERTINE => rock("Travertine", T::Travertine, 1.8, 0),
+    JASPER => rock("Jasper", T::Jasper, 2.8, 0),
+
+    BLOSSOM_LEAF => leaf("Blossom Leaves", T::BlossomLeaf),
+    GOLD_LEAF => leaf("Golden Leaves", T::GoldLeaf),
+    WILLOW_LEAF => leaf("Willow Leaves", T::WillowLeaf),
+    SILVER_LEAF => leaf("Silver Leaves", T::SilverLeaf),
+    PLUM_LEAF => leaf("Plum Leaves", T::PlumLeaf),
+
+    HEATHER => plant("Heather", T::Heather),
+    FIREWEED => plant("Fireweed", T::Fireweed),
+    COTTON_GRASS => plant("Cotton Grass", T::CottonGrass),
+    STARFLOWER => plant("Starflower", T::Starflower),
+    AGAVE => plant("Agave", T::Agave),
+
+    AZURE_TILE => rock("Azure Tile", T::AzureTile, 1.6, 0),
+    ROSE_BRICK => rock("Rose Brick", T::RoseBrick, 2.4, 0),
+}
+
 /// Numeric ids of the hand-written blocks.
 pub mod id {
-    pub use super::{houses::*, original::*};
+    pub use super::{houses::*, original::*, wilds::*};
+}
+
+/// Turf blocks occur in two save-stable groups separated by the original shapes.
+#[inline(always)]
+pub const fn is_sward(b: u16) -> bool {
+    matches!(b, id::SUN_SWARD..=id::SNOW_SWARD | id::HEATHER_SWARD..=id::ASH_SWARD)
 }
 
 /// Blocks that also come as slabs, stairs and rails.
@@ -565,6 +604,7 @@ impl Registry {
         for (first, group, carvings) in [
             (id::AIR, original::defs(), CARVABLE),
             (id::LIME_PLASTER, houses::defs(), HOUSE_CARVABLE),
+            (id::HEATHER_SWARD, wilds::defs(), &[]),
         ] {
             assert_eq!(defs.len(), first as usize, "block group would renumber existing IDs");
             defs.extend(group);
@@ -979,6 +1019,53 @@ mod tests {
         for (i, key) in keys.iter().enumerate() {
             assert_eq!(reg().def(i as u16).key, *key, "block {i}");
         }
+    }
+
+    #[test]
+    fn house_and_wilds_save_ids_follow_the_original_shapes() {
+        let keys = [
+            "lime_plaster", "timber_frame", "bound_beam", "clay_roof", "slate_shingle", "river_paving",
+            "sunbell_mosaic", "parquet", "woven_rushes", "lattice_glass", "wicklight", "bookshelf",
+            "clay_roof_slab", "clay_roof_stair", "slate_shingle_slab", "slate_shingle_stair",
+            "river_paving_slab", "river_paving_stair", "parquet_slab", "parquet_stair",
+            "heather_sward", "sage_sward", "rose_sward", "moss_sward", "amber_sward", "ash_sward",
+            "rosestone", "verdigris", "pumice", "shale", "travertine", "jasper",
+            "blossom_leaf", "gold_leaf", "willow_leaf", "silver_leaf", "plum_leaf",
+            "heather", "fireweed", "cotton_grass", "starflower", "agave", "azure_tile", "rose_brick",
+        ];
+        for (i, key) in (194u16..).zip(keys) {
+            assert_eq!(reg().by_key(key), Some(i), "{key}");
+            assert_eq!(reg().def(i).key, key);
+        }
+    }
+
+    #[test]
+    fn wilds_have_byte_ids_and_complete_faces() {
+        use id::*;
+        let mut faces = std::collections::BTreeSet::new();
+        for i in HEATHER_SWARD..=ROSE_BRICK {
+            let d = reg().def(i);
+            assert!(u8::try_from(i).is_ok() && !d.hidden, "{}", d.key);
+            match i {
+                HEATHER_SWARD..=ASH_SWARD => {
+                    let [side, _, top, _, _, _] = d.tex;
+                    assert_ne!(top, side);
+                    assert_eq!(d.tex, [side, side, top, T::Loam, side, side]);
+                    assert_eq!((d.shape, d.tool, d.sound), (Shape::Cube, Tool::Spade, Sound::Sward));
+                }
+                BLOSSOM_LEAF..=PLUM_LEAF => {
+                    assert_eq!((d.shape, d.absorb, d.tool), (Shape::Leaves, 1, Tool::Sickle));
+                }
+                HEATHER..=AGAVE => {
+                    assert_eq!(d.shape, Shape::Cross);
+                    assert!(d.needs_floor && !d.solid);
+                }
+                _ => assert_eq!((d.shape, d.tool, d.sound), (Shape::Cube, Tool::Pick, Sound::Stone)),
+            }
+            faces.extend(d.tex);
+        }
+        faces.remove(&T::Loam);
+        assert!(faces.into_iter().eq(T::ALL[T::HeatherSward as usize..=T::RoseBrick as usize].iter().copied()));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The whole game without a window: input goes in, frames come out.
 
+mod locate;
 mod resolution;
 mod worlds;
 use worlds::WorldIndex;
@@ -859,6 +860,16 @@ impl Game {
                 sim.give(Stack::new(i, n));
                 format!("{n} {}", fellspar_core::item::item(i).name)
             }
+            Some("locate") => {
+                let p = sim.player.pos.floor().as_ivec3();
+                match locate::pin(&sim.world.generator, p.x, p.z, &w[1..].join(" ")) {
+                    Ok((name, x, z)) => {
+                        sim.pin = Some((x, z));
+                        format!("{name} pinned at X {x}, Z {z}.")
+                    }
+                    Err(message) => message.into(),
+                }
+            }
             Some("go") => match (num(1), num(2), num(3)) {
                 (Some(x), Some(y), Some(z)) => {
                     if x.abs().max(z.abs()) > 30_000_000.0 {
@@ -930,7 +941,7 @@ impl Game {
                     Err(reason) => reason,
                 }
             }
-            _ => "time, give, go, mode, sky, call, home, seed, dimension".into(),
+            _ => "time, give, go, locate, mode, sky, call, home, seed, dimension".into(),
         }
     }
 

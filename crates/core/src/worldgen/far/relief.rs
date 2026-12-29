@@ -205,22 +205,13 @@ pub(super) fn subsurface(g: &super::Generator, s: &Surface, k: usize, t: i32, st
     let b = Biome::from_u8(s.biome[k]);
     let (fill, depth) = soil;
     let soil = (depth + step / 2) / step;
-    let rock = if b == Biome::Stairlands {
-        70
-    } else if b.arid() || b == Biome::Emberfall {
-        34
-    } else {
-        0
-    };
+    let rock = super::super::strata_depth(b);
     for d in 1..=soil.max(rock / step) {
         let y = t - 1 - d;
         let material = if d <= soil {
             fill
-        } else if b == Biome::Stairlands {
-            let wy = y * step + step / 2;
-            g.bands[(wy + (s.grove[k] * 9.0) as i32) as usize & 63]
         } else {
-            id::OCHRESTONE
+            super::super::stratum(g, b, y * step + step / 2, s.grove[k])
         };
         put(y, material);
     }

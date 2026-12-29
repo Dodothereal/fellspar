@@ -12,6 +12,12 @@ pub(super) fn paint(t: Tex) -> Option<Art> {
         EmberSward | EmberSwardSide => meadow(t, [0x5D2635, 0x883530, 0xAC4A2D, 0xC76632, 0xDF833B, 0xF2AA55, 0xFFDC76]),
         MireSward | MireSwardSide => meadow(t, [0x254437, 0x3E603B, 0x53743A, 0x668639, 0x809B42, 0xA1B457, 0xC5D264]),
         TealSward | TealSwardSide => meadow(t, [0x19434C, 0x1A5F5E, 0x237B6A, 0x36967B, 0x53AD85, 0x79C897, 0xA9E9B3]),
+        HeatherSward | HeatherSwardSide => turf(HeatherSward, t != HeatherSward, [0x3B2955, 0x563476, 0x784D9C, 0x9861BA, 0xB87ED1, 0xDA9CF0, 0xFBD3FF]),
+        SageSward | SageSwardSide => turf(SageSward, t != SageSward, [0x304735, 0x4A6243, 0x68805A, 0x8B9F6A, 0xA5B87D, 0xC6D28E, 0xEEECB0]),
+        RoseSward | RoseSwardSide => turf(RoseSward, t != RoseSward, [0x17513A, 0x22713F, 0x349549, 0x58B853, 0x7ACE5B, 0xA7E778, 0xD5F79A]),
+        MossSward | MossSwardSide => turf(MossSward, t != MossSward, [0x32451A, 0x4E691C, 0x739421, 0x98B92A, 0xB3D534, 0xD6EE54, 0xF6FC8A]),
+        AmberSward | AmberSwardSide => turf(AmberSward, t != AmberSward, [0x693828, 0x94551F, 0xB97B21, 0xDFA32B, 0xF0BE38, 0xFFDB62, 0xFFF39A]),
+        AshSward | AshSwardSide => turf(AshSward, t != AshSward, [0x39413F, 0x555D51, 0x6E7865, 0x90967C, 0xABB093, 0xCED0AD, 0xF2EECF]),
         TilledTop | TilledWet => field(t == TilledWet),
         Sand | OchreSand => drifts(t == OchreSand),
         Snow | SnowSide => snow(t == SnowSide),
@@ -150,6 +156,102 @@ fn bank(p: &Palette) -> Art {
     fine(&mut a, p, 22, 4, &["...4", "..54", ".43", "33", "2", "2", "1"]);
     fine(&mut a, p, 29, 1, &[".54", "44", "32", ".2"]);
     dots(&mut a, p[5], &[(4, 0), (13, 1), (20, 2), (28, 1)]);
+    a
+}
+
+/// Carry the characteristic tufts of each carpet over the lip of the
+/// exposed bank. On top, scatter them across larger patches of shade.
+fn turf(kind: Tex, side: bool, colors: [u32; 7]) -> Art {
+    use Tex::*;
+    let p = palette(colors).map(|px| px.gloss(0.06));
+    let mut a = if side {
+        bank(&p)
+    } else {
+        tile(&p, [
+            "3322334443233343",
+            "4332234343233444",
+            "4433222333334433",
+            "3323443223443322",
+            "2233443234443232",
+            "2333332323322333",
+            "3443223443233344",
+            "4433223443322344",
+            "4323443334333332",
+            "2334432233234422",
+            "2233322332344432",
+            "3343323443323323",
+            "3444233443222333",
+            "2333223332334432",
+            "2323343223444322",
+            "3333443233322333",
+        ])
+    };
+    a.relief = 0.30;
+    let tuft: &[&str] = match kind {
+        HeatherSward => &["..5", ".643.5", "..4354", ".5443", "..32", "..1"],
+        SageSward => &["....55", "5..543", "45432", ".432", "..21"],
+        RoseSward => &["...54", "4..43", "4543.5", ".3434", "..221"],
+        MossSward => &["..554", ".54443", "443432", "33222", ".211"],
+        AmberSward => &["....6", "..554", "5.43.5", ".5434", ".432", ".21"],
+        AshSward => &["54.4", ".4354", "5.343", ".43322", "..21"],
+        _ => unreachable!(),
+    };
+    let fringe: &[&str] = match kind {
+        HeatherSward => &["544.4", "43443", "323.2", ".23", "..2", "..1"],
+        SageSward => &[".54", "543.4", "43.32", "3..2", "2"],
+        RoseSward => &["..5", "4544", ".343", "..22", "...2"],
+        MossSward => &["45444", "344433", ".32332", ".3221", "..21", "..2", "..1"],
+        AmberSward => &[".54.5", "43343", ".232.3", ".2..2", "1...2", "....1"],
+        AshSward => &[".54", "44334", ".3323", "2.21", "1..2"],
+        _ => unreachable!(),
+    };
+    if side {
+        for (x, y) in [(1, 2), (7, 5), (15, 3), (21, 5), (29, 2)] {
+            fine(&mut a, &p, x, y, fringe);
+        }
+    } else {
+        for (x, y) in [(31, 1), (12, 2), (23, 5), (5, 7), (15, 11), (27, 14), (3, 17), (11, 20), (22, 23), (6, 27), (18, 30)] {
+            fine(&mut a, &p, x, y, tuft);
+        }
+        let tips: &[&str] = match kind {
+            MossSward => &[".54", "443", "32"],
+            SageSward | AmberSward => &["...5", "..4", ".43", "32"],
+            AshSward => &["65", ".44", "..2"],
+            _ => &[".54", "43", "2"],
+        };
+        for (x, y) in [(8, 1), (19, 3), (1, 8), (12, 9), (30, 7), (23, 13), (9, 15), (16, 18), (30, 23), (1, 26), (14, 28), (25, 30)] {
+            fine(&mut a, &p, x, y, tips);
+        }
+    }
+
+    // Two-tone fallen petals, dry seed husks, or specks of pale lichen.
+    let accent = match kind {
+        RoseSward => palette([0x8F244A, 0xBA3764, 0xDC4D76, 0xF96B93, 0xFF9AAF, 0xFFC7CD, 0xFFF0E6]),
+        SageSward => palette([0x674D32, 0x967446, 0xAF8F54, 0xCDA461, 0xDFBC73, 0xF4D691, 0xFFEDB6]),
+        _ => p,
+    };
+    let fleck: &[&str] = match kind {
+        RoseSward => &[".65", "543", "32"],
+        HeatherSward => &[".6", "54", ".3"],
+        SageSward | AmberSward => &["..5", "54", "3"],
+        MossSward => &["55", "4.6"],
+        AshSward => &[".65", "54.4", "..3"],
+        _ => unreachable!(),
+    };
+    let points: &[(usize, usize)] = if side {
+        &[(4, 1), (12, 3), (23, 1), (29, 4)]
+    } else {
+        &[(4, 4), (18, 7), (26, 3), (6, 13), (24, 17), (2, 22), (15, 24), (27, 28)]
+    };
+    for (i, &(x, y)) in points.iter().enumerate() {
+        let detail = match (kind, i % 4) {
+            (RoseSward, 1) => &["54", ".42"] as &[&str],
+            (RoseSward, 2) => &["..6", ".54", "53", "3"],
+            (RoseSward, 3) if !side => &["5..54", "43..2"],
+            _ => fleck,
+        };
+        fine(&mut a, &accent, x, y, detail);
+    }
     a
 }
 

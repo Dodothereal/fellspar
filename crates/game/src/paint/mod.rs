@@ -33,7 +33,9 @@ pub fn material(t: Tex) -> Material {
         SunGrass | DuskGrass | EmberGrass | TealGrass | FrostTuft | Reed | Sunbell | Duskbell | EmberPoppy | Skyflax | Moonthistle
         | CaveFern | Brambleberry | Barley0 | Barley1 | Barley2 | Barley3 | Emberroot0 | Emberroot1 | Emberroot2 | Emberroot3
         | Bluebean0 | Bluebean1 | Bluebean2 | Bluebean3 | SeaRibbon | FanCoral => (1.0, 0.7),
-        LanternLeaf | DuskLeaf | CinderLeaf | RimeLeaf | FenLeaf => (2.0, 0.55),
+        Heather | Fireweed | CottonGrass | Starflower | Agave => (1.0, 0.7),
+        LanternLeaf | DuskLeaf | CinderLeaf | RimeLeaf | FenLeaf
+        | BlossomLeaf | GoldLeaf | WillowLeaf | SilverLeaf | PlumLeaf => (2.0, 0.55),
         HangingVine => (3.0, 0.5),
         _ => (0.0, 0.0),
     };
@@ -43,10 +45,16 @@ pub fn material(t: Tex) -> Material {
         Fellstone | Darkfell | Chalk | Ochrestone | Basalt | Cinderrock | Underbone | Scree => -0.09,
         Sand | OchreSand | Snow => -0.055,
         Marble | CoalSeam | CopperSeam | IronSeam | FellsparSeam | SunmetalSeam | StarsteelSeam => 0.055,
-        LanternLeaf | DuskLeaf | CinderLeaf | RimeLeaf | FenLeaf => 0.16,
+        HeatherSward | SageSward | RoseSward | MossSward | AmberSward | AshSward => -0.07,
+        HeatherSwardSide | SageSwardSide | RoseSwardSide | MossSwardSide | AmberSwardSide | AshSwardSide => 0.07,
+        Pumice | Verdigris => -0.075,
+        Rosestone | Shale | Travertine | Jasper => 0.06,
+        LanternLeaf | DuskLeaf | CinderLeaf | RimeLeaf | FenLeaf
+        | BlossomLeaf | GoldLeaf | WillowLeaf | SilverLeaf | PlumLeaf => 0.16,
+        Heather | Fireweed | CottonGrass | Starflower | Agave => 0.09,
         SunGrass | DuskGrass | EmberGrass | TealGrass => 0.12,
         FellBrick | ChalkBrick | OchreBrick | DarkBrick | BasaltBrick | Rubble | MossyBrick
-        | ClayRoof | SlateShingle | RiverPaving => 0.04,
+        | ClayRoof | SlateShingle | RiverPaving | RoseBrick => 0.04,
         LimePlaster | WovenRushes => 0.025,
         _ => 0.0,
     };

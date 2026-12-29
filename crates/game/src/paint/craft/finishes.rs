@@ -170,3 +170,69 @@ pub(super) fn glass(x: i32, y: i32) -> Px {
         finish(tint, if d < 8 { 0.35 } else { 0.38 }, 0.90).alpha(0.24)
     }
 }
+
+/// Painted cobalt slip under a clear glaze. Fold a single octant around
+/// the centre for the eight petals and let the corners form a second star
+/// where four tiles meet. Keep the specular streak on just one side.
+pub(super) fn azure_tile(x: i32, y: i32) -> Px {
+    let edge = x.min(31 - x).min(y.min(31 - y));
+    let (a, b) = (15 - x.min(31 - x), 15 - y.min(31 - y));
+    let (u, v) = (a.max(b), a.min(b));
+    let corner = 30 - u - v;
+    let (c, h) = match (u, v) {
+        _ if edge == 0 => return finish(0x263957, 0.13, 0.09),
+        _ if corner <= 3 => (0xFFD269, 0.39),
+        _ if corner == 4 => (0xFFFADE, 0.45),
+        _ if corner == 5 => (0x1767B8, 0.40),
+        (14, _) => (0x6CE4ED, 0.49),
+        (13, _) => (0x1B499B, 0.34),
+        (0..=1, _) => (0xFFF3AC, 0.56),
+        (2, 0..=1) => (0xFAB335, 0.51),
+        (2, 2) | (3, 0..=2) => (0x16387E, 0.40),
+        // Ivory ridges divide alternating sky-blue and turquoise petals.
+        (4..=11, _) if v == (11 - u).min(3) => (0xECFFFF, 0.51),
+        (4..=10, _) if v < (11 - u).min(3) => match v {
+            0 => (0x67E8EC, 0.54),
+            1 => (0x179DD0, 0.46),
+            _ => (0x1B68B5, 0.42),
+        },
+        _ if (8..=16).contains(&(u + v)) && u - v <= 2 => {
+            if u + v >= 15 || u - v == 2 {
+                (0xB9F5FA, 0.48)
+            } else if u == v {
+                (0x30CDD1, 0.50)
+            } else {
+                (0x0972B4, 0.43)
+            }
+        }
+        (10, 5) | (11, 4..=6) | (12, 5) => (0xFCE397, 0.48),
+        (11 | 12, 9..=12) => (0x198CC2, 0.42),
+        _ if (u + v) % 4 == 0 => (0x194DAF, 0.39),
+        _ => (0x143B94, 0.37),
+    };
+    let glaze = if matches!(x + y, 9 | 10 | 16) { blend(hex(c), hex(0xCCFCFF), 0.21) } else { hex(c) };
+    Px::new(glaze, h).gloss(0.82)
+}
+
+/// Staggered split rosestone with pale lime pointing. The warm and cool
+/// beds run through each individual brick and stop short of the joints.
+pub(super) fn rose_brick(x: i32, y: i32) -> Px {
+    const ROSE: [u32; 8] = [0x743446, 0x914051, 0xA8515B, 0xBF6268, 0xD57A78, 0xE99487, 0xF9B8A0, 0xFFDABC];
+    let row = y / 8;
+    let across = (x + (row & 1) * 8) % 32;
+    let (u, v) = (across % 16, y % 8);
+    let stone = (row * 2 + across / 16) as usize;
+    let base = [4, 3, 4, 5, 3, 4, 5, 4][stone];
+    let vein = (u + 3 * stone as i32) % 16;
+    let (shade, h) = match (u, v) {
+        (0, _) | (_, 0) => return finish(if (x + y) % 5 == 0 { 0xC29387 } else { 0xD8B19D }, 0.17, 0.05),
+        (1, 1) | (15, 7) | (1, 7) => (base - 2, 0.23),
+        (15, _) | (_, 7) => (base - 2, 0.29),
+        (1..=2, 2) | (1, _) | (_, 1) => (base + 1, 0.47),
+        _ if matches!((vein, v), (4..=8, 3) | (2..=4, 4) | (9..=11, 2)) => (base + 1, 0.48),
+        _ if matches!((vein, v), (4..=5, 5) | (12, 3)) => (base - 2, 0.34),
+        _ if v == 6 || (vein > 8 && v == 5) => (base - 1, 0.40),
+        _ => (base, 0.44),
+    };
+    finish(ROSE[shade], h, 0.15)
+}

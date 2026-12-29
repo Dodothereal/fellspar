@@ -164,12 +164,26 @@ fn surroundings(world: &World, eye: DVec3) -> (f32, f32) {
         let block = world.get(x, top - 1, z);
         let biome = world.biome_at(x, z);
         if fluid_in(block) == Some(id::WATER) {
-            water += near * if biome.is_water() { 1.0 } else { 0.65 };
+            // Still pools and kelp beds shelter the surface. Breakers
+            // carry farther along the exposed edge of a reef.
+            water += near * match biome {
+                Biome::WillowMarsh => 0.24,
+                Biome::KelpForest => 0.43,
+                Biome::PrismReef => 1.15,
+                _ if biome.is_water() => 1.0,
+                _ => 0.65,
+            };
         } else {
             let grove = match biome {
-                Biome::Duskwood | Biome::Emberfall => 0.75,
+                Biome::CloudForest => 0.90,
+                Biome::Duskwood | Biome::Emberfall | Biome::Amberwood => 0.75,
+                Biome::WillowMarsh | Biome::MoonGrove => 0.64,
+                Biome::BlossomVale => 0.56,
                 Biome::Mirefen => 0.52,
+                Biome::SilverTaiga | Biome::MossKarst => 0.42,
+                Biome::HeatherMoors => 0.24,
                 Biome::Highlands | Biome::Frostfell | Biome::Sunmead => 0.18,
+                Biome::ChalkDowns | Biome::Sunsteppe => 0.10,
                 _ => 0.0,
             };
             let leaves = reg().def(block).shape == Shape::Leaves;
@@ -211,6 +225,19 @@ mod tests {
         let light = std::array::from_fn(|_| Arc::new(Light::Uniform(15)));
         world.columns.insert(pos, Loaded { col: Arc::new(col), light: Some(Arc::new(light)), rev: 0, edited: 0, unsaved: false, shown: 0 });
         world
+    }
+
+    #[test]
+    fn shelter_changes_the_surf_and_canopy_mix() {
+        let eye = DVec3::new(16.5, 1.6, 16.5);
+        let surf = |b| surroundings(&patch(id::WATER, b), eye).0;
+        let canopy = |b| surroundings(&patch(id::LOAM, b), eye).1;
+        assert!(0.0 < surf(Biome::WillowMarsh) && surf(Biome::WillowMarsh) < surf(Biome::KelpForest));
+        assert!(surf(Biome::KelpForest) < surf(Biome::PrismReef));
+        assert!(canopy(Biome::Sunsteppe) < canopy(Biome::BlossomVale));
+        assert!(canopy(Biome::BlossomVale) < canopy(Biome::CloudForest));
+        assert_eq!(canopy(Biome::AshBarrens), 0.0);
+        assert_eq!(surroundings(&patch(id::PLUM_LEAF, Biome::MoonGrove), eye), (0.0, 1.0));
     }
 
     #[test]
