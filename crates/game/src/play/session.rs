@@ -239,6 +239,10 @@ impl Session {
         Session::assemble(sim, None, String::new(), seed, set, true)
     }
 
+    pub(super) fn cold(&self) -> bool {
+        self.here.is_some_and(|b| b.cold())
+    }
+
     pub fn is_backdrop(&self) -> bool {
         self.vault.is_none()
     }
@@ -505,6 +509,8 @@ impl Session {
             self.sounds = soundscape::Soundscape::default();
         } else if self.sim.player.dead {
             self.sounds.fallen(&self.sim.player);
+        } else if self.sim.fleet.current().is_some() {
+            self.sounds.seated(&self.sim.player);
         } else if let Some(a) = audio
             && travel_time > 0.0
             && let Some((cue, gain, pan)) = self.sounds.travel(&self.sim.player, travel_time as f32)
@@ -554,7 +560,7 @@ impl Session {
                 Some(p) => {
                     let d = p - eye;
                     let l = d.length();
-                    let (near, far) = if c == Cue::Blast { (54.0, 220.0) } else { (7.0, 64.0) };
+                    let (near, far) = if c == Cue::Vehicle(crate::audio::VehicleSound::Blast) { (54.0, 220.0) } else { (7.0, 64.0) };
                     let fall = (1.0 / (1.0 + (l / near).powi(2))) as f32 * (1.0 - (l / far).min(1.0)) as f32;
                     let pan = (d.dot(right) / l.max(1.5)) as f32;
                     a.play(c, gain * fall, pan, pitch);
@@ -665,7 +671,9 @@ impl Session {
                 }
                 Event::Swung => {
                     self.hands.consume = None;
-                    play(Cue::Swing, None, 1.0, 1.0);
+                    let slash = matches!(self.sim.player.holding().def().does,
+                        Use::Tool { tool: block::Tool::Blade | block::Tool::Sickle, .. });
+                    play(if slash { Cue::Slash } else { Cue::Swing }, None, 1.0, 1.0);
                     self.hands.swing = Some(0.0);
                 }
                 Event::Shot { at } => play(Cue::Shot, Some(at), 1.0, 1.0),

@@ -26,6 +26,8 @@ pub const UNLIT: u32 = 4;
 pub const WHOLE: u32 = 8;
 /// A solid cut from an icon. Each side picks up the colour at its own edge.
 pub const EXTRUDED: u32 = 16;
+/// Nine-slice the tile. The bevel keeps its width on a part of any shape.
+pub const PANEL: u32 = 32;
 
 pub fn rgb(c: u32) -> u32 {
     (c >> 16 & 255) | (c & 0xFF00) | (c & 255) << 16 | 0xFF00_0000
@@ -102,6 +104,12 @@ impl Stage {
     /// A box centred at `c`.
     pub fn cube(&mut self, c: Vec3, size: Vec3, layer: u32, tint: u32) {
         self.push(c, size, all_faces(layer), tint, Vec4::new(c.x * 0.37 + 0.31, c.y * 0.41 + 0.17, 1.0, 1.0), 0);
+    }
+
+    /// A box with a framed surface at `density` tiles per block. The skin
+    /// has to be opaque. Panels cast shadows without sampling a mask.
+    pub fn panel(&mut self, c: Vec3, size: Vec3, layer: u32, tint: u32, density: f32, glow: f32) {
+        self.push(c, size, all_faces(layer), tint, Vec4::new(0.0, 0.0, density, density), PANEL | ((glow * 255.0) as u32) << 8);
     }
 
     /// A box that glows. `glow` is 0..1.
@@ -233,7 +241,7 @@ impl Casters {
             if a.flags & (HAND | UNLIT) != 0 {
                 continue;
             }
-            let slot = if a.flags & CARD == 0 && solid_skin(a.layers) {
+            let slot = if a.flags & CARD == 0 && (a.flags & PANEL != 0 || solid_skin(a.layers)) {
                 front += 1;
                 front - 1
             } else {
@@ -433,7 +441,7 @@ mod tests {
 
     #[test]
     fn only_opaque_skin_boxes_take_the_depth_only_path() {
-        for skin in Skin::ALL {
+        for &skin in Skin::ALL {
             if solid_skin(all_faces(skin_layer(skin))) {
                 let art = crate::paint::items::paint_skin(skin);
                 assert!(art.alpha.iter().all(|&a| a == 1.0), "{skin:?}");

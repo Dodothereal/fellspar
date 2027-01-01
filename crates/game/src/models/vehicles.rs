@@ -77,22 +77,30 @@ fn part(s: &mut Stage, c: Vec3, size: Vec3, colour: u32) {
     s.cube(c, size, sk(Skin::Plain), rgb(colour));
 }
 
-// Panels use one complete tile so the seam follows the cut of the part.
+// Grilles, glass and dials use one complete tile, cut to the part.
 // Long, narrow carbon members use world-scale weave instead.
 fn panel(s: &mut Stage, c: Vec3, size: Vec3, skin: Skin, colour: u32) {
     s.push(c, size, all_faces(sk(skin)), rgb(colour), Vec4::new(0.0, 0.0, 1.0, 1.0), WHOLE);
 }
 
+// Bodywork keeps the same bevel, rivets and grain on a wing root as on a
+// wing mirror. The tile is framed by the face instead of stretched to it.
+const TEXELS: f32 = 1.5;
+
+fn framed(s: &mut Stage, c: Vec3, size: Vec3, skin: Skin, colour: u32) {
+    s.panel(c, size, sk(skin), rgb(colour), TEXELS, 0.0);
+}
+
 fn enamel(s: &mut Stage, c: Vec3, size: Vec3, colour: u32) {
-    panel(s, c, size, Skin::Enamel, colour);
+    framed(s, c, size, Skin::Enamel, colour);
 }
 
 fn airframe(s: &mut Stage, c: Vec3, size: Vec3, colour: u32) {
-    panel(s, c, size, Skin::Airframe, colour);
+    framed(s, c, size, Skin::Airframe, colour);
 }
 
 fn metal(s: &mut Stage, c: Vec3, size: Vec3, colour: u32) {
-    panel(s, c, size, Skin::Machined, colour);
+    framed(s, c, size, Skin::Machined, colour);
 }
 
 fn carbon(s: &mut Stage, c: Vec3, size: Vec3, colour: u32) {
@@ -104,7 +112,13 @@ fn vent(s: &mut Stage, c: Vec3, size: Vec3) {
 }
 
 fn glass(s: &mut Stage, c: Vec3, size: Vec3) {
-    panel(s, c, size, Skin::Canopy, 0xFFFFFF);
+    // The glints on both sides of a thick box split apart at grazing
+    // angles. Keep them on one thin sheet, with U along +Z on side glass.
+    if size.x < size.z {
+        decal(s, c, ry(-FRAC_PI_2), vec2(size.z, size.y), Skin::Canopy);
+    } else {
+        s.card(c, size.truncate(), sk(Skin::Canopy), !0);
+    }
 }
 
 fn decal(s: &mut Stage, c: Vec3, turn: Quat, size: glam::Vec2, skin: Skin) {

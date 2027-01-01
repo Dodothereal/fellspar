@@ -6,6 +6,11 @@ use fellspar_core::vehicle::{RELOAD, ROCKET_DELAY, STALL_SPEED, Vehicle, Vehicle
 const MINT: Ink = Ink::rgb(0x84F5D6);
 const HOT: Ink = Ink::rgb(0xFF8059);
 
+/// Keep amber instruments legible above bright sand, clouds and snow.
+fn instrument(ui: &mut Ui, r: Rect) {
+    ui.rect(r, LINE.a(0.91));
+}
+
 pub(super) fn prompt(ui: &mut Ui, gpu: &Gpu, sim: &Sim) -> bool {
     let Some(i) = sim.vehicle_target() else { return false };
     let v = sim.fleet.vehicles()[i];
@@ -44,7 +49,7 @@ pub(super) fn instruments(ui: &mut Ui, gpu: &Gpu, s: &Session, time: f32, scene:
     let v = s.sim.fleet.current()?;
     let x = 25.0;
     let tray = Rect::new(x, bottom - 111.0, 244.0, 111.0);
-    plate(ui, tray, 1.0);
+    instrument(ui, tray);
     let status = match v.kind {
         _ if v.waiting => "Loading",
         _ if v.boost => "Boost",
@@ -89,10 +94,16 @@ pub(super) fn instruments(ui: &mut Ui, gpu: &Gpu, s: &Session, time: f32, scene:
         Falcon => "W / S   Throttle      Mouse   Aim      A / D   Bank      Space / Shift   Climb & dive",
         Kestrel => "Space / Shift   Rise & land      WASD   Move      Mouse   Aim",
     };
+    // Both rows share one tray, level with the instruments on either side,
+    // so the keys stay legible over pale bodywork and bright ground.
+    const KEYS: &str = "R   Boost      C   Camera      X   Centre      M   Atlas      V   Exit";
     let w = ui.width(Face::Bold, 19.0, guide);
     let size = (19.0 * (ui.size.x - 590.0) / w).min(19.0);
-    label(ui, gpu, vec2(mid, bottom - 48.0), guide, size, IVORY, 0.93);
-    caption(ui, gpu, vec2(mid, bottom - 13.0), "R   Boost      C   Camera      X   Centre      M   Atlas      V   Exit", 18.0, AMBER);
+    let fit = size / 19.0;
+    let w = (w * fit).max(ui.width(Face::Bold, 18.0 * fit, KEYS)) + 28.0;
+    instrument(ui, Rect::new(mid - w * 0.5, bottom - 65.0, w, 65.0));
+    ui.text_mid(gpu, Face::Bold, size, vec2(mid, bottom - 46.0), IVORY, guide);
+    ui.text_mid(gpu, Face::Bold, 18.0 * fit, vec2(mid, bottom - 18.0), AMBER, KEYS);
     weapons(ui, gpu, s, v, scene);
     let top = if s.sim.player.mode == Mode::Wander {
         pips::draw(ui, gpu, &s.sim.player, Rect::new(mid - 288.0, bottom - 68.0, 576.0, 0.0), 1.85, time)
@@ -150,13 +161,13 @@ fn weapons(ui: &mut Ui, gpu: &Gpu, s: &Session, v: &Vehicle, scene: &Scene) {
     }
 
     let r = Rect::new(ui.size.x - 280.0, ui.size.y - 131.0, 255.0, 111.0);
-    plate(ui, r, 1.0);
+    instrument(ui, r);
     let at = vec2(r.x + 14.0, r.y + 10.0);
     if v.kind.aircraft() {
         let alt = format!("Alt  {:.0} m", v.at.pos.y);
         let rise = format!("{:+.1} m/s", v.vel.y);
         let panel = Rect::new(r.x, r.y - 41.0, r.w, 38.0);
-        plate(ui, panel, 1.0);
+        instrument(ui, panel);
         ui.text(gpu, Face::Bold, 21.0, vec2(at.x, panel.y + 8.0), IVORY, &alt);
         ui.text_right(gpu, Face::Bold, 19.0, vec2(r.x + r.w - 14.0, panel.y + 10.0), MINT, &rise);
     }

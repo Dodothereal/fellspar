@@ -331,6 +331,12 @@ impl Game {
         self.wheel_steps = 0.0;
         self.session.jump_queued = false;
         self.session.ride.release();
+        // An occluded window can lose its redraws indefinitely. Publish the
+        // stop here so the mixer never holds the last throttle during pause.
+        if let Some(a) = &mut self.audio {
+            a.engine(None, false, 0.0);
+            a.levels(self.settings.volume, self.settings.music, true);
+        }
         self.counter = FpsCounter::default();
         if matches!(self.screen, Screen::Satchel | Screen::Machine(_)) {
             self.close_bag();
@@ -435,10 +441,14 @@ impl Game {
         if let Some(a) = &self.audio {
             let hush = matches!(self.screen, Screen::Pause | Screen::ReadFailure | Screen::Guide(_) | Screen::Settings(true));
             a.dimension(self.session.sim.dimension());
-            a.engine(if self.screen == Screen::Play { self.session.sim.fleet.current() } else { None });
+            a.setting(self.session.is_backdrop(), self.session.cold());
             a.mix_levels(self.settings.volume, self.settings.music, self.settings.effects, self.settings.ambience, hush);
         }
 
+        if let Some(a) = &mut self.audio {
+            let driving = (self.screen == Screen::Play).then_some(&self.session.sim);
+            a.engine(driving, self.session.ride.nose, self.session.ride.controls.throttle);
+        }
         let playing = !self.session.is_backdrop();
         self.renderer.measure = self.figures && self.hud && self.screen == Screen::Play;
         let events = std::mem::take(&mut self.session.stream.events);
@@ -768,6 +778,7 @@ impl Game {
 
         if self.input.take(K::KeyE) || self.input.take(K::Tab) {
             self.screen = Screen::Satchel;
+            if let Some(a) = &mut self.audio { a.play(Cue::Satchel, 0.8, 0.0, 1.0); }
             // The key that opened it must not land in the search box.
             self.input.release_all();
             return Intent::default();

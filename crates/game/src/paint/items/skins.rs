@@ -33,7 +33,7 @@ pub enum Skin {
 }
 
 impl Skin {
-    pub const ALL: [Skin; 25] = [
+    pub const ALL: &'static [Skin] = &[
         Skin::Plain,
         Skin::Fluff,
         Skin::Pelt,

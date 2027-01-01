@@ -11,7 +11,7 @@ use crate::{
         skin_layer,
     },
     render::{
-        actors::{Actor, CARD, Stage, WHOLE},
+        actors::{Actor, CARD, PANEL, Stage, WHOLE},
         ui::portraits::{HEIGHT, WIDTH, halve},
     },
 };
@@ -26,6 +26,8 @@ struct Finish {
     base: Vec3,
     origin: Vec2,
     span: Vec2,
+    /// Extent of a framed panel in tiles.
+    frame: Option<Vec2>,
     swap: bool,
     shine: f32,
 }
@@ -47,7 +49,12 @@ impl Finish {
         };
         let window = vec2(a.uv.z, a.uv.w);
         let mut origin = vec2(a.uv.x, a.uv.y);
-        let span = if a.flags & WHOLE != 0 {
+        // Face corners run from zero to the full extent of the panel.
+        let frame = (a.flags & PANEL != 0).then(|| span.abs() * window);
+        let span = if let Some(frame) = frame {
+            origin = frame * 0.5;
+            span.signum() * frame
+        } else if a.flags & WHOLE != 0 {
             origin += window * 0.5;
             span.signum() * window
         } else {
@@ -68,6 +75,7 @@ impl Finish {
             base,
             origin,
             span,
+            frame,
             swap,
             shine,
         }
@@ -76,7 +84,10 @@ impl Finish {
     fn sample(&self, uv: Vec2) -> Option<Vec4> {
         let c = if let Some(art) = self.art {
             let uv = if self.swap { vec2(uv.y, uv.x) } else { uv };
-            let at = self.origin + (uv - 0.5) * self.span;
+            let mut at = self.origin + (uv - 0.5) * self.span;
+            if let Some(frame) = self.frame {
+                at = framed(at, frame);
+            }
             let p = (at.rem_euclid(Vec2::ONE) * SIZE as f32).as_uvec2();
             let index = p.y as usize % SIZE * SIZE + p.x as usize % SIZE;
             if art.alpha[index] < 0.42 {
@@ -91,6 +102,25 @@ impl Finish {
         };
         Some(c.min(Vec3::ONE).extend(1.0))
     }
+}
+
+/// Same nine-slice as `framed` in actors.wgsl.
+fn framed(uv: Vec2, span: Vec2) -> Vec2 {
+    let n = span * 32.0;
+    let p = (uv * 32.0).clamp(Vec2::ZERO, n);
+    let rim = if n.min_element() < 15.0 { 3.0 } else { 8.0 };
+    let axis = |p: f32, n: f32| {
+        let edge = if n < 3.5 { 0.0 } else { (n * 0.5).min(rim) };
+        let seam = if n < 7.0 { 1.0 } else { 0.0 };
+        if p < edge {
+            p + seam
+        } else if n - p < edge {
+            32.0 - seam - (n - p)
+        } else {
+            8.0 + (p - rim).rem_euclid(16.0)
+        }
+    };
+    vec2(axis(p.x, n.x), axis(p.y, n.y)) / 32.0
 }
 
 pub(super) fn paint(ui: &mut Ui, gpu: &Gpu, kind: VehicleKind, r: Rect) {

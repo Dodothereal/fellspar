@@ -149,7 +149,7 @@ mod tests {
 
     #[test]
     fn skin_layers_match_their_indices_and_only_masks_have_holes() {
-        for (index, skin) in Skin::ALL.into_iter().enumerate() {
+        for (index, skin) in Skin::ALL.iter().copied().enumerate() {
             assert_eq!(skin as usize, index);
             let art = paint_skin(skin);
             assert!(art.alpha.contains(&1.0));

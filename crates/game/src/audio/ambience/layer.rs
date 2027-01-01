@@ -54,8 +54,8 @@ impl Layer {
     }
 
     fn new(sr: f32, rate: f32, seed: u32, takes: impl Iterator<Item = Vec<f32>>) -> Self {
-        // Decode one take at a time before opening the stream. At most 24 MiB
-        // of PCM across seven full banks of four 14-second takes, even at 192 kHz.
+        // Decode one take at a time before opening the stream. At most 31 MiB
+        // of PCM across nine full banks of four 14-second takes, even at 192 kHz.
         let takes = takes.take(TAKES).filter(|v| v.len() >= 2).map(|v| {
             let mut pcm = Vec::with_capacity(v.len() + 1);
             pcm.extend(v.into_iter().map(|s| (s * 32_768.0).round() as i16));

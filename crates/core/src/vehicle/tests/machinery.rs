@@ -13,6 +13,61 @@ fn assert_door(s: &Sim, z: i32, kind: u16, meta: u16) {
 }
 
 #[test]
+fn quenching_waits_for_the_bumper_to_clear_then_retries_on_its_own() {
+    let pace = crate::fluid::pace(id::EMBERFLOW);
+    for (hot, stone) in [(id::EMBERFLOW, id::BASALT), (with_meta(id::EMBERFLOW, 2), id::CINDERROCK)] {
+        let mut s = mount(Roadster);
+        let p = (0, 0, -4);
+        assert!(s.fleet.blocks(p, stone));
+        // Contain the spring so no spreading water can wake the blocked
+        // cell. Driving away must be enough for the scheduled retry.
+        for (x, z) in [(-1, -3), (1, -3), (0, -2)] {
+            s.world.set(x, 0, z, id::FELLSTONE);
+        }
+        s.world.set(p.0, p.1, p.2, hot);
+        s.world.set(0, 0, -3, id::WATER);
+        let quenches = |s: &Sim| s.events.iter().filter(|e| matches!(e, Event::Quench { at } if *at == p)).count();
+        for _ in 0..=2 * pace {
+            s.step();
+            assert_eq!(s.world.get(p.0, p.1, p.2), hot);
+        }
+        assert_eq!(quenches(&s), 0);
+        assert!(s.world.changed.is_empty());
+        drive(&mut s, 0.8, GO);
+        assert!(!s.fleet.blocks(p, stone));
+        for _ in 0..=pace {
+            s.step();
+        }
+        assert_eq!(s.world.get(p.0, p.1, p.2), stone);
+        assert_eq!(quenches(&s), 1);
+        assert!(s.fleet.current().unwrap().clear(&s.world, &s.fleet, 0));
+    }
+}
+
+#[test]
+fn deferred_quench_rechecks_water_and_allows_drainage_inside_a_parked_hull() {
+    let mut s = field();
+    s.deploy_vehicle(plan(Rover), false).unwrap();
+    assert!(s.fleet.blocks((0, 0, -6), id::CINDERROCK));
+    // A spring below the stream touches its bottom face without spreading
+    // over the rest of the test floor.
+    let stream = with_meta(id::EMBERFLOW, 2);
+    s.world.set(0, -1, -6, id::WATER);
+    s.world.set(0, 0, -6, stream);
+    for _ in 0..=crate::fluid::pace(id::EMBERFLOW) {
+        s.step();
+    }
+    assert_eq!(s.world.get(0, 0, -6), stream);
+    s.world.set(0, -1, -6, id::FELLSTONE);
+    for _ in 0..=crate::fluid::pace(id::EMBERFLOW) {
+        s.step();
+    }
+    assert!(s.fleet.blocks((0, 0, -6), id::CINDERROCK));
+    assert_eq!(s.world.get(0, 0, -6), id::AIR);
+    assert!(!s.events.iter().any(|e| matches!(e, Event::Quench { .. })));
+}
+
+#[test]
 fn powered_door_waits_in_both_directions_and_the_driver_can_leave() {
     // At the rear bumper, the door along the far edge is clear. Either
     // direction of swing onto a side edge would catch the chassis.

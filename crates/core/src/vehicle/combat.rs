@@ -58,7 +58,11 @@ impl Vehicle {
 
 impl Sim {
     pub(super) fn drive_weapons(&mut self, v: &mut Vehicle, c: Controls, dt: f64) {
+        let empty = v.rockets == 0;
         v.cool_weapons(dt);
+        if empty && v.rockets > 0 {
+            self.events.push(Event::Vehicle(Effect::Reload));
+        }
         if !v.kind.aircraft() && c.horn && v.horn == 0.0 {
             v.horn = 0.64;
             self.events.push(Event::Vehicle(Effect::Horn));

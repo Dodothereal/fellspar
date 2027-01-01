@@ -1,23 +1,45 @@
 use super::*;
+use crate::audio::VehicleSound as Fx;
 
 impl Session {
     pub(in crate::play::session) fn vehicle_effect(&mut self, e: Effect, play: &mut impl FnMut(Cue, Option<DVec3>, f32, f32)) {
         match e {
-            Effect::Door => play(Cue::Place(Sound::Metal), None, 0.6, 0.88),
-            Effect::Horn => play(Cue::Horn, None, 0.63, 1.0),
-            Effect::Locked => play(Cue::Lock, None, 0.72, 1.0),
+            Effect::Door { kind, entering } => {
+                let latch = if kind.aircraft() { Fx::Canopy } else { Fx::Door };
+                play(Cue::Vehicle(latch), None, if entering { 0.32 } else { 0.46 }, if entering { 1.0 } else { 1.17 });
+                if entering {
+                    play(Cue::Vehicle(Fx::Starter(kind)), None, 0.79, 1.0);
+                }
+            }
+            Effect::Reload => play(Cue::Vehicle(Fx::Reload), None, 0.50, 1.0),
+            Effect::Horn => {
+                let truck = self.sim.fleet.current().is_some_and(|v| v.kind == Rover);
+                play(Cue::Vehicle(if truck { Fx::TruckHorn } else { Fx::Horn }), None, 0.66, 1.0);
+            }
+            Effect::Locked => play(Cue::Vehicle(Fx::Lock), None, 0.56, 1.0),
             Effect::Deploy(at) => {
                 self.particles.sparks(at + DVec3::Y * 0.1, 21, 2.8, 0.7, 0x7FEFDB, 0.48, 0.115, 0.55);
-                play(Cue::Craft, None, 0.73, 0.81);
+                // Boarding already plays a latch and starter over the deployment.
+                let gain = if self.sim.fleet.current().is_some() { 0.21 } else { 0.47 };
+                play(Cue::Vehicle(Fx::Deploy), Some(at), gain, 1.0);
             }
             Effect::Bump { at, strength } => {
                 self.shake = self.shake.max(strength * 0.46);
                 self.particles.dust(at + DVec3::Y * 0.1, 14, 3.2, 0xD5C9B4);
-                play(Cue::Land, None, strength, 0.64);
-                play(Cue::Break(Sound::Metal), None, strength * 0.8, 0.65);
+                play(Cue::Vehicle(Fx::Crash), None, strength, 1.12 - 0.23 * strength);
             }
             Effect::Fire { at, rocket } => {
-                play(if rocket { Cue::Rocket } else { Cue::Cannon }, None, 0.74, 1.0);
+                let pitch = match self.sim.fleet.current().map(|v| v.kind) {
+                    Some(Rover) => 0.88,
+                    Some(Falcon) => 1.08,
+                    Some(Kestrel) => 0.94,
+                    _ => 1.0,
+                };
+                if rocket {
+                    play(Cue::Vehicle(Fx::Rocket), None, 0.95, pitch);
+                } else {
+                    play(Cue::Vehicle(Fx::Cannon), None, 0.86, pitch);
+                }
                 if rocket {
                     self.particles.sparks(at, 11, 0.7, 0.1, 0xFFBD54, 0.18, 0.06, 0.0);
                 }
@@ -33,13 +55,16 @@ impl Session {
                     self.particles.explosion(at, material);
                     let near = (1.0 - at.distance(self.sim.player.pos) / 65.0).max(0.0) as f32;
                     self.shake = self.shake.max(near * 0.78);
-                    play(Cue::Blast, Some(at), 1.17, 1.0);
+                    play(Cue::Vehicle(Fx::Blast), Some(at), 1.24, 0.94 + near * 0.06);
+                    if removed > 10 {
+                        play(Cue::Break(Sound::Stone), Some(at), 0.72, 0.79);
+                    }
                 } else {
                     if removed != 0 {
                         self.particles.burst(at.floor().as_ivec3().to_array(), material);
                     }
                     self.particles.sparks(at, 7, 2.7, 0.9, 0xFFCA68, 0.25, 0.11, 6.0);
-                    play(Cue::Dig(Sound::Metal), Some(at), 0.7, 1.45);
+                    play(Cue::Vehicle(Fx::Impact), Some(at), 0.75, 1.0);
                 }
             }
         }

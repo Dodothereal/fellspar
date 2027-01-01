@@ -94,6 +94,8 @@ pub(super) struct Ambience {
     gusts: Layer,
     night: Layer,
     cavern: Layer,
+    cinders: Layer,
+    aerie: Layer,
     // Slow modulation at control rate, interpolated over 64 frames.
     level: [f32; 4],
     delta: [f32; 4],
@@ -126,6 +128,8 @@ impl Ambience {
             gusts: Layer::load("wind", sr, 5333),
             night: Layer::load("night", sr, 6473),
             cavern: Layer::load("cave", sr, 2179),
+            cinders: Layer::load("cinders", sr, 8741),
+            aerie: Layer::load("aerie", sr, 509),
             level: [0.0; 4],
             delta: [0.0; 4],
             wind: [0.0; 3],
@@ -242,7 +246,8 @@ impl Ambience {
         r += self.wind[1] * current + self.wind[2] * wash + self.rain[1] * rustle;
 
         if self.cinder > 0.0 {
-            let bed = self.rumble.run(n) * (0.010 + 0.009 * swell) + 0.006 * hiss;
+            self.cinders.mix(self.cinder * (0.067 + 0.034 * swell) * above, &mut l, &mut r);
+            let bed = self.rumble.run(n) * (0.007 + 0.006 * swell) + 0.002 * hiss;
             let (a, b) = self.bubble.next(self.sr, &mut self.seed, hiss);
             let steam = self.wind[2] * (0.018 + 0.018 * drift);
             l += self.cinder * (bed + steam + a);
@@ -252,7 +257,8 @@ impl Ambience {
             let a = self.flutes[0].run(n) * (0.002 + 0.006 * drift);
             let b = self.flutes[1].run(side) * (0.007 - 0.006 * drift);
             let lift = self.sky * (1.0 - air.cave * 0.70) * (0.55 + 0.45 * gust) * (1.0 + 0.62 * air.wind);
-            let airiness = 0.014 * air.wind * hiss;
+            self.aerie.mix(lift * 0.095 * above, &mut l, &mut r);
+            let airiness = 0.004 * air.wind * hiss;
             l += lift * (a + 0.32 * b + 0.070 * self.rain[1] + 0.025 * self.wind[2] + airiness);
             r += lift * (b + 0.32 * a + 0.040 * self.rain[1] - 0.062 * self.wind[2] + airiness);
         }
@@ -268,6 +274,7 @@ mod tests {
     fn recorded_environments_have_width_and_leave_room_for_the_score() {
         let mut a = Ambience::new(48_000.0);
         let quiet = Air::default();
+        assert!(a.cinders.available() && a.aerie.available());
         for (name, available, air) in [
             ("submerged", a.submerged.available(), Air { under: 1.0, ..quiet }),
             ("drift", a.shore.available(), Air { shore: 1.0, ..quiet }),
@@ -276,7 +283,14 @@ mod tests {
             ("wind", a.gusts.available(), Air { wind: 1.0, ..quiet }),
             ("night", a.night.available(), Air { crickets: 1.0, ..quiet }),
             ("cave", a.cavern.available(), Air { cave: 1.0, ..quiet }),
+            ("cinders", a.cinders.available(), quiet),
+            ("aerie", a.aerie.available(), quiet),
         ] {
+            let dimension = match name {
+                "cinders" => Dimension::Cinder,
+                "aerie" => Dimension::Aether,
+                _ => Dimension::Surface,
+            };
             if !available {
                 continue;
             }
@@ -284,7 +298,7 @@ mod tests {
             let (mut center, mut side, mut peak) = (0.0, 0.0, 0.0_f32);
             let frames = 48_000 * 24;
             for _ in 0..frames {
-                let (l, r) = a.next(&air, Dimension::Surface);
+                let (l, r) = a.next(&air, dimension);
                 center += ((l + r) * 0.5).powi(2);
                 side += ((l - r) * 0.5).powi(2);
                 peak = peak.max(l.abs()).max(r.abs());
@@ -313,7 +327,9 @@ mod tests {
             let mut energy = 0.0;
             for i in 0..frames {
                 let (l, r) = a.next(&air, realm);
-                let (x, y) = reference.next(&Air::default(), realm);
+                // Keep immersion identical. Only the shore and forest probes
+                // should become irrelevant on the far side of the portal.
+                let (x, y) = reference.next(&Air { under: air.under, ..Air::default() }, realm);
                 if i < 4_000 {
                     energy += (l - x).powi(2) + (r - y).powi(2);
                 }

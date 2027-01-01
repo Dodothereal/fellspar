@@ -91,6 +91,63 @@ fn zooming_past_a_target_releases_it_before_firing() {
 }
 
 #[test]
+fn seeker_drops_a_hidden_lock_and_guides_to_the_front_creature() {
+    let mut s = mount(Rover);
+    let far = s.player.pos - DVec3::Z * 60.0;
+    let eye = s.player.eye();
+    let aim = Some((eye, far + DVec3::Y * (Kind::Gloam.traits().body.height * 0.52) - eye));
+    let controls = Controls { aim, ..Default::default() };
+    s.creatures.push(Creature::new(Kind::Gloam, far, 71));
+    drive(&mut s, 0.4, controls);
+    assert!(s.fleet.track().is_some_and(|t| t.locked() && t.name == "Gloam"));
+
+    // The Gloam still has perfect alignment and the held-lock bonus.
+    // The taller Colossus is slightly off centre but covers the entire ray.
+    let near = s.player.pos + dvec3(0.7, 0.0, -22.0);
+    s.creatures.push(Creature::new(Kind::Colossus, near, 71));
+    drive(&mut s, HZ.recip(), controls);
+    let next = s.fleet.track().unwrap();
+    assert_eq!(next.name, "Colossus");
+    assert!(!next.locked(), "a new target must earn its own lock");
+    s.creatures.reverse();
+    drive(&mut s, 0.4, controls);
+    drive(&mut s, HZ.recip(), Controls { secondary: true, ..controls });
+    assert_eq!(s.fleet.shots[0].tracking.unwrap().name, "Colossus");
+    for _ in 0..7 {
+        s.tick_fleet();
+    }
+    assert!(s.events.iter().any(|e| matches!(e, Event::Wounded { kind: Kind::Colossus, .. })));
+    assert!(s.creatures.iter().any(|c| c.kind == Kind::Gloam && c.health == c.kind.traits().health));
+}
+
+#[test]
+fn off_axis_living_hitbox_can_hide_a_parked_vehicle() {
+    let mut s = field();
+    s.deploy_vehicle(plan(Rover), false).unwrap();
+    s.player.relocate(s.player.pos + DVec3::Z * 40.0);
+    s.deploy_vehicle(plan(Roadster), true).unwrap();
+    let centre = s.player.pos - DVec3::Z * 9.0;
+    drive(&mut s, 0.4, Controls::default());
+    assert!(s.fleet.track().is_some_and(|t| t.locked() && t.name == "Rover"));
+    // The edge of the projectile hitbox crosses the ray, but the centre
+    // is outside the seeker cone. It steps in on the launch frame.
+    s.creatures.push(Creature::new(Kind::Colossus, centre + DVec3::X * 1.31, 23));
+    fire(&mut s);
+    assert!(s.fleet.track().is_none());
+    assert!(s.fleet.shots[0].tracking.is_none());
+    drive(&mut s, 0.4, Controls::default());
+    assert!(s.fleet.track().is_none());
+
+    // Dead bodies, loose items and live creatures beyond the target
+    // cannot block the segment to the parked hull.
+    s.creatures[0].dead = true;
+    s.creatures.push(Creature::new(Kind::Falling, centre + DVec3::Y, 24));
+    s.creatures.push(Creature::new(Kind::Colossus, centre - DVec3::Z * 58.0, 25));
+    drive(&mut s, 0.4, Controls::default());
+    assert!(s.fleet.track().is_some_and(|t| t.locked() && t.name == "Rover"));
+}
+
+#[test]
 fn glass_and_underbone_block_acquisition_and_protected_cover_survives() {
     let mut s = mount(Falcon);
     let at = s.player.pos + DVec3::NEG_Z * 24.0;

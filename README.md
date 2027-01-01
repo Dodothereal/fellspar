@@ -19,7 +19,7 @@
 
 ## Play
 
-These links point to the latest published release. This guide covers Fellspar 0.4.0.
+These links point to the latest published release. This guide describes the source build, including features added since 0.4.0.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
@@ -161,6 +161,8 @@ Press **V** to get out, then look at a vehicle and press **V** or **right-click*
 
 ### Tune performance, motion and sound
 
+Music follows the time of day, weather and terrain. Listen for string and piano themes in the fields, quieter music underground, and separate scores for Cinderdeep and Skyreach. Returning from a quick detour picks up the piece where you left it. The soundtrack and sound effects [run offline](assets/audio/README.md).
+
 Press **Esc** and open **Settings**. The top-left FPS counter is on by default. **F3** shows more detail.
 
 - **Magnification** sets the strength of the Z lens from 1.5× to 8×. The default is 3.5×. Equipped items sit on the right. Only an empty slot shows your hand. **Hand sway** adjusts idle and walking motion. **Bob** controls camera movement.
@@ -177,9 +179,9 @@ Worlds and settings live in `%APPDATA%\Fellspar` on Windows and `~/Library/Appli
 
 Version 0.3.1 fills gaps under the water when generating seabeds, including unedited sections of existing worlds. Previously edited sections keep their saved blocks, including any old air pockets, so existing underwater rooms stay dry.
 
-When you first open a 0.1.0 or 0.2.0 world, the game makes a playable copy in `backup-v0.1.0` or `backup-v0.2.0` inside that world before upgrading it. If the name is taken by a different copy, a number is added. A failed backup stops the upgrade. Browsing the world list leaves the saves alone.
+Opening an older world creates a playable backup inside its folder before the game upgrades it. Saves from 0.1 and 0.2 use `backup-v0.1.0` and `backup-v0.2.0`. The 0.3 and 0.4 releases shared a save format, so both use `backup-v0.4.0`. If the name is taken by a different copy, a number is added. A failed backup stops the upgrade. Browsing the world list leaves the saves alone.
 
-Open the upgraded world with 0.3.0 or later. Earlier versions cannot read the new animals and building materials. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds` before using the older version. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.
+**Keep upgraded saves in this build or later.** The 0.4.0 release cannot open an upgraded save. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds` before using the older version. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.
 
 <p>
   <img src="docs/images/mirefen.jpg" width="49%" alt="Trees in the Mirefen">

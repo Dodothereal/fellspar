@@ -1,4 +1,4 @@
-//! Low, open targa. The split ivory stripe continues past the roll hoop
+//! Low, open targa. Twin ivory stripes run past the roll hoop
 //! onto the engine cover. The tail foil doubles as an air brake.
 use super::*;
 use wheel::Tyre;
@@ -7,6 +7,8 @@ const RED: u32 = 0xEB3843;
 const CHERRY: u32 = 0xA61C38;
 const CORAL: u32 = 0xF64A47;
 const CREAM: u32 = 0xFFF0CB;
+/// Centre and width, either side of the badge.
+const STRIPES: [(f32, f32); 2] = [(-0.137, 0.149), (0.137, 0.149)];
 
 pub(super) fn draw(s: &mut Stage, p: &Pose, d: Detail) {
     // Narrow the pan between the tyres. The full-width sections stop
@@ -40,7 +42,7 @@ fn nose(s: &mut Stage, p: &Pose, d: Detail) {
     enamel(s, vec3(0.0, 0.721, -1.939), vec3(1.381, 0.094, 0.342), CORAL);
     enamel(s, vec3(0.0, 0.79, -1.233), vec3(1.367, 0.092, 1.085), RED);
     enamel(s, vec3(0.0, 0.829, -0.835), vec3(1.629, 0.10, 0.41), CHERRY);
-    for (x, w) in [(-0.299, 0.189), (-0.124, 0.061)] {
+    for (x, w) in STRIPES {
         part(s, vec3(x, 0.842, -1.405), vec3(w, 0.018, 0.746), CREAM);
         part(s, vec3(x, 0.774, -1.937), vec3(w, 0.017, 0.341), CREAM);
         if d.near {
@@ -115,7 +117,10 @@ fn cabin(s: &mut Stage, p: &Pose, d: Detail) {
     enamel(s, vec3(0.0, 1.398, 0.571), vec3(1.614, 0.104, 0.213), RED);
     carbon(s, vec3(0.0, 0.907, 0.685), vec3(1.569, 0.219, 0.221), GRAPHITE);
     if !d.far {
-        glass(s, vec3(0.0, 1.181, 0.636), vec3(1.429, 0.354, 0.03));
+        // A split rear screen. One low pane would stretch the glints flat.
+        for x in SIDES {
+            glass(s, vec3(x * 0.357, 1.181, 0.636), vec3(0.714, 0.354, 0.03));
+        }
         if d.near {
             dashboard(s, vec3(0.0, 0.921, -0.358), p, d);
         }
@@ -177,8 +182,9 @@ fn door(s: &mut Stage, x: f32, d: Detail) {
 fn tail(s: &mut Stage, p: &Pose, d: Detail) {
     enamel(s, vec3(0.0, 0.572, 1.935), vec3(1.95, 0.601, 0.374), CHERRY);
     enamel(s, vec3(0.0, 0.868, 1.432), vec3(1.779, 0.133, 1.329), RED);
-    part(s, vec3(-0.296, 0.938, 1.444), vec3(0.189, 0.017, 1.29), CREAM);
-    part(s, vec3(-0.124, 0.938, 1.444), vec3(0.061, 0.017, 1.29), CREAM);
+    for (x, w) in STRIPES {
+        part(s, vec3(x, 0.938, 1.444), vec3(w, 0.017, 1.29), CREAM);
+    }
     carbon(s, vec3(0.0, 0.684, 2.118), vec3(1.871, 0.186, 0.065), INK);
     carbon(s, vec3(0.0, 0.304, 2.02), vec3(1.786, 0.17, 0.359), GRAPHITE);
     let lift = if p.brake { 1.0 } else { p.power * 0.45 };

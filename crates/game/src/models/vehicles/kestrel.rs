@@ -41,7 +41,11 @@ fn skid(s: &mut Stage, x: f32, d: Detail) {
         }
     }
     if d.near {
-        panel(s, vec3(u, 0.176, -0.955), vec3(0.223, 0.049, 1.193), Skin::Tread, ALLOY);
+        // Milled step with raised grip bars, clear of the two clamps.
+        metal(s, vec3(u, 0.166, -0.955), vec3(0.223, 0.039, 1.193), STEEL);
+        for z in [-1.335, -1.145, -0.955, -0.765, -0.575] {
+            part(s, vec3(u, 0.19, z), vec3(0.187, 0.019, 0.063), INK);
+        }
         for z in [-1.482, -0.428] {
             carbon(s, vec3(u, 0.138, z), vec3(0.167, 0.071, 0.122), INK);
         }

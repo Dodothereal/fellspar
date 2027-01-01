@@ -474,6 +474,14 @@ impl Sim {
                 continue;
             }
             let hot = id_of(s) == id::EMBERFLOW;
+            // Only wet emberflow can turn solid. Retry the cell on its normal
+            // clock so moving the hull or draining the water needs no edit.
+            if hot && self.fleet.blocks(p, if meta_of(s) == 0 { id::BASALT } else { id::CINDERROCK })
+                && FACE_DIR.iter().any(|d| crate::mesh::fluid_in(self.world.get(p.0 + d[0], p.1 + d[1], p.2 + d[2])) == Some(id::WATER))
+            {
+                self.schedule(p, fluid::pace(id::EMBERFLOW));
+                continue;
+            }
             if fluid::update(&mut self.world, p.0, p.1, p.2) {
                 let now = self.world.get(p.0, p.1, p.2);
                 if hot && reg().solid(now) {

@@ -2,6 +2,7 @@
 
 mod ambience;
 mod engine;
+pub use engine::VehicleSound;
 mod foley;
 pub mod music;
 mod patches;
@@ -13,7 +14,7 @@ use cpal::{FromSample, SampleFormat, SizedSample};
 use fellspar_core::worldgen::Dimension;
 use music::{Composer, MixerRoom, Mood, Room};
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock};
 pub use synth::Cue;
@@ -107,8 +108,10 @@ pub struct Dials {
     volume: AtomicU32,
     music: AtomicU32,
     effects: AtomicU32,
-    motor: AtomicU32,
+    motor: AtomicU64,
     ambience: AtomicU32,
+    title: AtomicU32,
+    cold: AtomicU32,
     wind: AtomicU32,
     rain: AtomicU32,
     shore: AtomicU32,
@@ -257,8 +260,9 @@ impl Audio {
         // A little variation in pressure and speed on repeated physical
         // actions. Keep pitched instruments and stacked pickups exact.
         let spread = match c {
-            Cue::Step(_) | Cue::Swim | Cue::Swing | Cue::Dig(_) => 0.055,
+            Cue::Step(_) | Cue::Swim | Cue::Swing | Cue::Slash | Cue::Dig(_) => 0.055,
             Cue::Break(_) | Cue::Place(_) | Cue::Equip | Cue::Draw | Cue::Shot | Cue::Splash | Cue::Voice(_) => 0.035,
+            Cue::Vehicle(effect) => effect.spread(),
             _ => 0.0,
         };
         let pitch = pitch * (1.0 + spread * (((self.roll >> 8) & 255) as f32 / 127.5 - 1.0));
@@ -296,11 +300,12 @@ impl Audio {
         self.levels(volume, music, hush);
     }
 
-    pub fn engine(&self, vehicle: Option<&fellspar_core::vehicle::Vehicle>) {
-        self.dials.motor.store(vehicle.map_or(0, engine::settings), Ordering::Relaxed);
+    /// Safe to call every frame. Repeated values leave the fade and score alone.
+    pub fn setting(&self, title: bool, cold: bool) {
+        self.dials.title.store(title as u32, Ordering::Relaxed);
+        self.dials.cold.store(cold as u32, Ordering::Relaxed);
     }
 
-    /// Safe to call every frame. Repeated values leave the fade and score alone.
     pub fn dimension(&self, dimension: Dimension) {
         let dial = &self.dials.dimension;
         if dial.load(Ordering::Relaxed) != dimension as u32 {
@@ -431,6 +436,7 @@ impl Mixer {
             let Ok(v) = self.recv.try_recv() else { break };
             self.enqueue(v);
         }
+        self.composer.journey = engine::score::theme(self.dials.motor.load(Ordering::Relaxed));
         let d = &self.dials;
         let mood = [Mood::Day, Mood::Night, Mood::Deep, Mood::Danger][d.mood.load(Ordering::Relaxed) as usize & 3];
         let dimension = match d.dimension.load(Ordering::Relaxed) {
@@ -438,10 +444,9 @@ impl Mixer {
             v if v == Dimension::Aether as u32 => Dimension::Aether,
             _ => Dimension::Surface,
         };
-        self.composer.set_mood(mood);
-        self.composer.set_dimension(dimension);
         let air =
             Air { wind: get(&d.wind), rain: get(&d.rain), shore: get(&d.shore), forest: get(&d.forest), cave: get(&d.cave), under: get(&d.under), crickets: get(&d.crickets) };
+        self.composer.listen(mood, dimension, air, d.title.load(Ordering::Relaxed) != 0, d.cold.load(Ordering::Relaxed) != 0);
         let levels = [get(&d.volume), get(&d.music), get(&d.effects), get(&d.ambience), 1.0 - get(&d.hush)];
         let channels = channels.max(1);
         d.frames.fetch_add(out.len().div_ceil(channels) as u32, Ordering::Relaxed);
@@ -472,6 +477,7 @@ impl Mixer {
         // Start at the saved balance under the master fade, even if a
         // sound is already queued for the first callback.
         if self.volume == 0.0 {
+            self.music.gain = music;
             self.effects.gain = effects;
             self.environment.gain = ambience;
         }
@@ -484,13 +490,14 @@ impl Mixer {
             self.duck += (duck - self.duck).clamp(-dt * 8.0, dt * 8.0);
 
             let (a, b) = self.ambience.next(air, dimension);
-            let (ml, mr) = self.composer.next();
+            // Pause the score once the short master ramp reaches silence.
+            let (ml, mr) = if self.duck == 0.0 { (0.0, 0.0) } else { self.composer.next() };
             let cave = self.ambience.cave();
             let send = 0.10 + cave * 0.40;
             let decay = 0.80 + 0.08 * cave;
             let (room_l, room_r) = self.room.run(
-                glam::Vec4::new(frame[0] * send, a * send, ml * 0.9, 0.0),
-                glam::Vec4::new(frame[1] * send, b * send, mr * 0.9, 0.0),
+                glam::Vec4::new(frame[0] * send, a * send, ml * 0.12, 0.0),
+                glam::Vec4::new(frame[1] * send, b * send, mr * 0.12, 0.0),
                 decay,
             );
             let (el, er) = (room_l.x, room_r.x);
@@ -531,12 +538,12 @@ pub fn export(dir: &std::path::Path) -> std::io::Result<()> {
     }
     for mood in [Mood::Day, Mood::Night, Mood::Deep] {
         let mut c = Composer::new(sr, 4242);
-        c.set_mood(mood);
+        c.listen(mood, Dimension::Surface, Air::default(), false, false);
         let mut room = Room::new(sr);
         let mut out = Vec::new();
         for _ in 0..(sr * 75.0) as usize {
             let (l, r) = c.next();
-            let (a, b) = room.run(l * 0.9, r * 0.9, 0.80);
+            let (a, b) = room.run(l * 0.12, r * 0.12, 0.80);
             out.extend([l + a * 0.6, r + b * 0.6]);
         }
         wav(&dir.join(format!("music-{mood:?}.wav")), &out, 2)?;

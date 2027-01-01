@@ -137,7 +137,8 @@ pub struct Controls {
 #[derive(Clone, Copy, Debug)]
 pub enum Effect {
     Deploy(DVec3),
-    Door,
+    Door { kind: VehicleKind, entering: bool },
+    Reload,
     Horn,
     Bump { at: DVec3, strength: f32 },
     Locked,

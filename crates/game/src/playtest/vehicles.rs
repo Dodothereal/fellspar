@@ -128,7 +128,17 @@ fn drive_fly_and_reopen() {
     t.press(K::KeyC);
     t.shot("05-nose");
     t.press(K::KeyC);
+    let (audio, mut mix) = crate::audio::Audio::offscreen();
+    t.game.audio = Some(audio);
+    t.frames(1);
+    let mut samples = vec![0.0; 24_000];
+    mix(&mut samples);
+    assert!(samples.iter().any(|s| s.abs() > 0.005));
     t.game.lost_focus();
+    // A minimized window does not render a frame to turn the engine off.
+    mix(&mut samples);
+    assert!(samples[16_000..].iter().all(|&s| s == 0.0));
+    t.game.audio = None;
     let stopped = driver(&t).at.pos;
     t.frames(4);
     assert_eq!(driver(&t).at.pos, stopped);

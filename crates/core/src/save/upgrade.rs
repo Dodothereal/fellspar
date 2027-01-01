@@ -15,7 +15,9 @@ impl Header {
         match self.checkpoint {
             Generation::V2(_) if self.legacy() => Some("0.1.0"),
             Generation::V2(_) => Some("0.2.0"),
-            Generation::V3 { .. } => None,
+            // 0.4.0 is the last reader of the shared 0.3/0.4 format.
+            Generation::V3 { .. } => Some("0.4.0"),
+            Generation::V4 { .. } => None,
         }
     }
 

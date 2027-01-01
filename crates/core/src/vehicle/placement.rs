@@ -117,8 +117,8 @@ impl Sim {
             if self.player.mode != Mode::Shape {
                 return Err("Only Shape can remove vehicles.");
             }
-            self.fleet.vehicles.swap_remove(i);
-            self.events.push(Event::Vehicle(Effect::Door));
+            let kind = self.fleet.vehicles.swap_remove(i).kind;
+            self.events.push(Event::Vehicle(Effect::Door { kind, entering: false }));
         } else {
             self.take_seat(i);
         }
@@ -134,7 +134,7 @@ impl Sim {
         self.player.yaw = v.at.yaw as f32;
         self.player.pitch = v.at.pitch as f32;
         self.player.flying = false;
-        self.events.push(Event::Vehicle(Effect::Door));
+        self.events.push(Event::Vehicle(Effect::Door { kind: v.kind, entering: true }));
     }
 
     pub fn leave_vehicle(&mut self) -> Result<(), &'static str> {
@@ -153,7 +153,7 @@ impl Sim {
         let delta = v.at.pos + DVec3::Y * (v.kind.size().y * 0.48) - p.eye();
         p.yaw = delta.x.atan2(-delta.z) as f32;
         p.pitch = delta.y.atan2(delta.with_y(0.0).length()) as f32;
-        self.events.push(Event::Vehicle(Effect::Door));
+        self.events.push(Event::Vehicle(Effect::Door { kind: v.kind, entering: false }));
         Ok(())
     }
 

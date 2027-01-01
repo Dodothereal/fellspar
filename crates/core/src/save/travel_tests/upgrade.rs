@@ -36,13 +36,55 @@ fn current_world_without_residents_rejects_numeric_checkpoint_readers_and_needs_
         let json: serde_json::Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(json["residents"].as_array().unwrap().len(), 0);
         assert!(serde_json::from_value::<u64>(json["checkpoint"].clone()).is_err());
-        assert!(json.get("played").is_none());
+        assert!(json.get("played").is_none() && json.get("played_at").is_none());
+        assert!(json["checkpoint"]["v4"].is_u64());
+        assert!(json["checkpoint"].get("v3").is_none());
         assert_eq!(summaries(&root)[0].1.name, "New");
         let (_guard, h, _) = Vault::open_world(&dir).unwrap();
         assert_eq!(h.backup_version(), None);
         assert_eq!(Vault::restore(h).player.pack.count(id::LIME_PLASTER), u32::from(n));
         assert!(!dir.join("backup-v0.1.0").exists() && !dir.join("backup-v0.2.0").exists());
     }
+}
+
+#[test]
+fn v3_upgrades_once_and_the_previous_writer_cannot_replay_v4() {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    #[allow(dead_code)]
+    enum Previous { V2(u64), V3 { v3: u64 } }
+
+    let Temp(ref dir) = Temp::new("v03-v04-migration");
+    let file = dir.join("world.json");
+    let mut sim = Sim::new(World::new(67), Player::new(DVec3::ZERO, Mode::Wander));
+    sim.player.pack.add(Stack::new(it::FELLSPAR, 17));
+    Vault::open(dir).unwrap().save("Original", 67, &mut sim).unwrap();
+    let mut h: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    h["checkpoint"] = serde_json::json!({"v3": 123});
+    h["played_at"] = h.as_object_mut().unwrap().remove("last_played").unwrap();
+    let original = serde_json::to_vec(&h).unwrap();
+    fs::write(&file, &original).unwrap();
+    assert!(serde_json::from_value::<Previous>(h["checkpoint"].clone()).is_ok());
+    let backup = dir.join("backup-v0.4.0");
+    assert_eq!(Vault::header(dir).unwrap().backup_version(), Some("0.4.0"));
+    assert!(!backup.exists());
+    {
+        let (_guard, h, v) = Vault::open_world(dir).unwrap();
+        assert_eq!(fs::read(backup.join("world.json")).unwrap(), original);
+        let mut sim = Vault::restore(h);
+        assert_eq!(sim.player.pack.count(it::FELLSPAR), 17);
+        sim.player.pack.add(Stack::new(it::FELLSPAR, 3));
+        v.save("New", 67, &mut sim).unwrap();
+    }
+    let (_guard, h, _) = Vault::open_world(dir).unwrap();
+    assert_eq!(h.backup_version(), None);
+    assert_eq!(Vault::restore(h).player.pack.count(it::FELLSPAR), 20);
+    assert_eq!(fs::read(backup.join("world.json")).unwrap(), original);
+    assert!(!dir.join("backup-v0.4.0-1").exists());
+    let current: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert!(serde_json::from_value::<Previous>(current["checkpoint"].clone()).is_err());
+    let newer = serde_json::json!({"v5": 456});
+    assert!(serde_json::from_value::<Generation>(newer).is_err());
 }
 
 #[test]

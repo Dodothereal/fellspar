@@ -1,7 +1,7 @@
 //! Coachwork and instrument tiles. The first eight surfaces are neutral
 //! inks, multiplied by the colour of the part in the actor pass. Relief
 //! follows the same pixel boundaries as the paint, including screw heads,
-//! pressed lips, individual tyre lugs and the backs of the radiator slats.
+//! chamfered lips, individual tyre lugs and the backs of the radiator slats.
 
 use super::{Art, Px, Skin, hex};
 
@@ -22,84 +22,70 @@ fn grain(x: i32, y: i32) -> u32 {
     ((x * 269 + y * 383 + x * y * 113) as u32).wrapping_mul(0x9E37_79B9) >> 29
 }
 
-fn screw(x: i32, y: i32) -> Px {
-    match (x, y) {
-        (0, 0) => metal(124, 0.17, 0.29),
-        (1, 0) | (0, 1) => metal(255, 0.37, 0.82),
-        _ => metal(173, 0.31, 0.53),
-    }
-}
-
-/// Clear coat on stamped panels. Two different bevels prevent the wide
-/// bonnet from reading as a flat screen even when the sun is behind it.
-fn enamel(x: i32, y: i32) -> Px {
+/// The cut edge of a framed panel: a dark shut line, a chamfer that catches
+/// the light from the upper left, and a soft return to the face.
+fn lip(x: i32, y: i32, gloss: f32) -> Option<Px> {
     let (a, b) = (x.min(31 - x), y.min(31 - y));
-    let sparkle = grain(x / 2, y / 2);
-    match (a, b) {
-        (_, 0) | (0, _) => metal(173, 0.09, 0.21),
-        (1, _) | (_, 1) if x < 30 && y < 30 => metal(255, 0.25, 0.68),
-        (1, _) | (_, 1) => metal(218, 0.18, 0.56),
-        (3..=4, 3..=4) => screw(x % 2, y % 2),
-        (_, 5) if (8..24).contains(&x) => metal(255, 0.23, 0.78),
-        _ => {
-            let shine = match (2 * x + y) % 46 {
-                5..=7 | 10..=18 => 8,
-                36..=44 => 0,
-                _ => 4,
-            };
-            metal(237 + shine + sparkle, 0.215, 0.62)
-        }
+    let (near, far) = if b <= a { (y < 16, b) } else { (x < 16, a) };
+    match (far, near) {
+        (0, _) => Some(metal(118, 0.05, 0.16)),
+        (1, true) => Some(metal(255, 0.3, gloss)),
+        (1, false) => Some(metal(183, 0.2, gloss)),
+        (2, true) => Some(metal(246, 0.26, gloss)),
+        (2, false) => Some(metal(217, 0.22, gloss)),
+        _ => None,
     }
 }
 
-/// Overlapping aircraft skins, offset flush fasteners and a small recessed
-/// inspection door with two catches. Small details share a restrained value
-/// range so the livery and silhouette still read on a distant plane.
+// The framed skins keep eight texels of rim. Everything in the middle
+// repeats every sixteen, so a seam there would show up as a stray line.
+
+/// Clear coat. Two soft reflections cross each panel at a shallow angle,
+/// with no marks small enough to be taken for a chip or a missing pixel.
+fn enamel(x: i32, y: i32) -> Px {
+    if let Some(edge) = lip(x, y, 0.72) {
+        return edge;
+    }
+    let shine = match (x + 2 * y).rem_euclid(16) {
+        0..=2 => 7,
+        3 | 15 => 4,
+        8..=10 => 0,
+        _ => 2,
+    };
+    metal(238 + shine, 0.235, 0.66)
+}
+
+/// Stressed aircraft skin. Flush rivets follow every edge at one pitch and
+/// the field between them stays clear for the livery and the roundels.
 fn airframe(x: i32, y: i32) -> Px {
-    let row = y % 16;
-    let u = (x + (y / 16) * 13) % 32;
-    if row == 0 || u == 0 {
-        return metal(136, 0.08, 0.16);
+    if let Some(edge) = lip(x, y, 0.55) {
+        return edge;
     }
-    if row == 1 || u == 1 {
-        return metal(255, 0.29, 0.54);
+    let (a, b) = (x.min(31 - x), y.min(31 - y));
+    let pitch = if b == 4 && a >= 4 { x } else if a == 4 { y } else { 1 };
+    if pitch.rem_euclid(4) == 0 {
+        return metal(206, 0.17, 0.6);
     }
-    if row == 14 && u % 5 == 3 || u == 3 && row % 5 == 3 {
-        return metal(162, 0.15, 0.61);
-    }
-    if (7..=19).contains(&x) && (5..=12).contains(&y) {
-        let (u, v) = (x - 7, y - 5);
-        let edge = u.min(12 - u).min(v.min(7 - v));
-        if edge == 0 {
-            return metal(169, 0.1, 0.32);
-        }
-        if v == 1 && (u == 3 || u == 9) {
-            return metal(112, 0.15, 0.47);
-        }
-        if u == 11 || v == 6 {
-            return metal(255, 0.26, 0.58);
-        }
-        return metal(213 + grain(x, y), 0.17, 0.51);
-    }
-    if y == 22 && (11..=17).contains(&x) || y == 24 && (11..=14).contains(&x) {
-        return metal(175, 0.23, 0.26);
-    }
-    metal(227 + (y / 16) as u32 * 9 + grain(x / 3, y / 2), 0.23, 0.46)
+    let sheet = if (x.div_euclid(2) + y.div_euclid(4)).rem_euclid(4) == 0 { 0 } else { 4 };
+    metal(236 + sheet, 0.235, 0.48)
 }
 
+/// Milled alloy: a cap screw in each corner and fine passes of the cutter.
 fn machined(x: i32, y: i32) -> Px {
-    let (u, v) = (x % 16, y % 16);
-    if u.min(v) == 0 {
-        return metal(107, 0.08, 0.2);
+    if let Some(edge) = lip(x, y, 0.8) {
+        return edge;
     }
-    if u == 1 || v == 1 {
-        return metal(250, 0.34, 0.79);
+    let corner = |v: i32| if v < 16 { v - 4 } else { v - 26 };
+    let (u, v) = (corner(x), corner(y));
+    if (0..2).contains(&u) && (0..2).contains(&v) {
+        return match (u, v) {
+            (0, 0) => metal(255, 0.38, 0.84),
+            (1, 1) => metal(132, 0.17, 0.3),
+            _ => metal(194, 0.3, 0.6),
+        };
     }
-    if matches!(u, 3..=4 | 12..=13) && matches!(v, 3..=4 | 12..=13) {
-        return screw(x % 2, y % 2);
-    }
-    let top = if (6..=9).contains(&v) { 17 } else { 0 };
-    metal(194 + top + 3 * grain(x / 8, y) + grain(x, y), 0.23, 0.71)
+    let pass = [6, 2, 4, 0, 5, 3, 6, 1][y.rem_euclid(8) as usize];
+    metal(208 + 3 * pass, 0.225 + 0.002 * pass as f32, 0.73)
 }
 
 fn tread(x: i32, y: i32) -> Px {
@@ -135,14 +121,20 @@ fn canopy(x: i32, y: i32) -> Px {
         return ink(0x475873, 0.27, 0.37);
     }
     if rim == 1 {
-        return ink(if y < 16 { 0xC5EEFA } else { 0x78A5C5 }, 0.36, 0.86);
+        return ink(if y < 16 { 0x91CBE2 } else { 0x6393B5 }, 0.36, 0.86);
     }
     if y <= 3 || y >= 28 {
-        return ink(0x7FBEDB, 0.2, 0.8);
+        return ink(if y <= 3 { 0x6098BA } else { 0x507D9D }, 0.2, 0.8);
     }
+    // Keep a two-texel gap between each reflection and its shorter echo
+    // so the stripes stay separate on low panes. Leave the visor clear.
     match x + y {
-        11..=12 | 16 | 39..=40 if y < 22 => ink(0xC9EFFC, 0.19, 0.9),
-        14..=15 | 43 if y < 20 => ink(0x9BD5F4, 0.19, 0.85),
+        10..=12 if y <= 6 => ink(0x9FD9F3, 0.19, 0.9),
+        10..=11 if y <= 9 => ink(0x72B6D8, 0.19, 0.83),
+        15..=16 if (8..=11).contains(&y) => ink(0x5084A6, 0.19, 0.76),
+        40..=42 if y <= 15 => ink(0x84C3E5, 0.19, 0.86),
+        41..=42 if y <= 19 => ink(0x609FC5, 0.19, 0.8),
+        45..=46 if y <= 19 => ink(0x5084A6, 0.19, 0.76),
         _ => clear(),
     }
 }
@@ -271,7 +263,7 @@ mod tests {
     #[test]
     fn built_panels_are_distinct_and_masks_keep_their_centres_open() {
         let mut distinct = HashSet::new();
-        for skin in Skin::ALL.into_iter().skip(Skin::Enamel as usize) {
+        for skin in Skin::ALL.iter().copied().skip(Skin::Enamel as usize) {
             let art = paint(skin);
             let coverage = art.alpha.iter().filter(|&&a| a == 1.0).count();
             assert!(art.rgb.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
