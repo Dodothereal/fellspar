@@ -6,9 +6,12 @@ use fellspar_core::item::{FIRST_ITEM, it};
 
 mod gear;
 mod provisions;
+mod relics;
+pub(crate) mod drill;
 mod resources;
 mod skins;
 
+pub(crate) use relics::relic_colors;
 pub use skins::{Skin, paint_skin};
 
 /// Six hand-picked inks from deepest shadow to glint. Only the light end of
@@ -112,7 +115,7 @@ fn icon(inks: &[Ramp], rows: &[&str]) -> Art {
 }
 
 pub fn count() -> usize {
-    (it::PAIL_EMBER - FIRST_ITEM + 1) as usize
+    (it::EMBER_DRILL - FIRST_ITEM + 1) as usize
 }
 
 pub fn paint(id: u16) -> Art {
@@ -120,6 +123,8 @@ pub fn paint(id: u16) -> Art {
         it::HAFT..=it::OLD_CORE => resources::paint(id),
         it::BRAMBLEBERRIES..=it::BARLEY_SHEAF => provisions::paint(id),
         it::FLINT_PICK..=it::PAIL_EMBER => gear::paint(id),
+        it::BRIAR_CLEAVER..=it::STAR_MANTLE => relics::paint(id),
+        it::EMBER_DRILL => drill::paint(),
         _ => Art::fill(0.0, |u, _| Px::new(if u < 0.5 { hex(0xFF00AA) } else { hex(0x101010) }, 0.0)),
     }
 }
@@ -128,7 +133,7 @@ pub fn paint(id: u16) -> Art {
 mod tests {
     use super::*;
     use crate::paint::brush::SIZE;
-    use fellspar_core::item::catalogue;
+    use fellspar_core::item::{Use, catalogue, item};
 
     #[test]
     fn icons_are_unique_cutouts_with_a_common_tool_grip() {
@@ -139,7 +144,7 @@ mod tests {
             let (pixels, _) = art.bake();
             assert!(seen.insert(pixels), "duplicate icon for {id}");
             assert!(art.alpha.contains(&0.0) && art.alpha.contains(&1.0), "invalid icon for {id}");
-            if (it::FLINT_PICK..=it::STARSTEEL_SICKLE).contains(&id) {
+            if matches!(item(id).does, Use::Tool { .. }) {
                 let grip = (12 * SIZE / 16) * SIZE + 4 * SIZE / 16;
                 assert_eq!(art.alpha[grip], 1.0, "missing grip for {id}");
             }
@@ -149,7 +154,7 @@ mod tests {
 
     #[test]
     fn skin_layers_match_their_indices_and_only_masks_have_holes() {
-        for (index, skin) in Skin::ALL.into_iter().enumerate() {
+        for (index, skin) in Skin::ALL.iter().copied().enumerate() {
             assert_eq!(skin as usize, index);
             let art = paint_skin(skin);
             assert!(art.alpha.contains(&1.0));

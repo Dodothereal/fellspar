@@ -44,6 +44,7 @@ struct Jump {
     grace: f64,
     buffered: f64,
     held: bool,
+    gliding: bool,
 }
 
 impl Jump {
@@ -81,6 +82,8 @@ pub struct Player {
     #[serde(skip)]
     pub breath: f32,
     pub pack: Inventory,
+    #[serde(default)]
+    pub journal: crate::sim::courts::Journal,
     pub gear: [Stack; 3],
     pub held: usize,
     pub mode: Mode,
@@ -109,6 +112,9 @@ pub struct Player {
     pub stride: f64,
     #[serde(skip)]
     heal: f64,
+    /// The Gale Boots charge stays spent through reloads and streaming stalls.
+    #[serde(default)]
+    gale_spent: bool,
     #[serde(skip)]
     jump: Jump,
     #[serde(skip)]
@@ -129,6 +135,7 @@ impl Player {
             starving: 0.0,
             breath: MAX_BREATH,
             pack: Inventory::default(),
+            journal: Default::default(),
             gear: [Stack::EMPTY; 3],
             held: 0,
             mode,
@@ -144,6 +151,7 @@ impl Player {
             dead: false,
             stride: 0.0,
             heal: 0.0,
+            gale_spent: false,
             jump: Jump::default(),
             scratch: Vec::new(),
         }
@@ -167,9 +175,19 @@ impl Player {
         self.pack.slots[self.held]
     }
 
+    pub fn gale_boots(&self) -> bool {
+        let boots = self.gear[crate::item::Slot::Boots as usize];
+        !boots.is_empty() && boots.id == crate::item::it::GALE_BOOTS
+    }
+
+    pub fn gliding(&self) -> bool {
+        self.jump.gliding && !self.contact.floor
+    }
+
     /// Share of damage that gear turns aside.
     pub fn guard(&self) -> f32 {
-        self.gear.iter().filter(|s| !s.is_empty()).map(|s| if let Use::Wear { guard, .. } = s.def().does { guard } else { 0.0 }).fold(0.0, |a, g| a + g).min(0.8)
+        let bonus = if self.journal.mastered() { 0.10 } else { 0.0 };
+        self.gear.iter().filter(|s| !s.is_empty()).map(|s| if let Use::Wear { guard, .. } = s.def().does { guard } else { 0.0 }).fold(bonus, |a, g| a + g).min(0.8)
     }
 
     /// Lose health. Returns `true` if the blow landed.
@@ -203,6 +221,7 @@ impl Player {
             return None;
         }
         self.last = self.pos;
+        self.jump.gliding = false;
         if !w.ready(self.pos.x.floor() as i32, self.pos.z.floor() as i32) {
             // Hold still until the ground exists.
             self.vel = DVec3::ZERO;
@@ -219,6 +238,7 @@ impl Player {
         let climbing = !self.flying && physics::climbable(w, self.pos);
         if self.flying || wet.is_some() || climbing {
             self.jump = Jump::default();
+            self.gale_spent = false;
         }
 
         let (sy, cy) = (self.yaw as f64).sin_cos();
@@ -275,13 +295,36 @@ impl Player {
                 let can_jump = self.contact.floor || (want.jump && self.vel.y == 0.0 && body.has_floor(w, self.pos));
                 self.vel.y -= 28.0 * dt;
                 self.vel.y = self.vel.y.max(-70.0);
-                grip = if self.contact.floor { 14.0 } else { 2.6 };
-                if self.jump.take(want.jump, can_jump, dt) {
+                let gust = want.jump && !self.jump.held && !self.gale_spent && self.gale_boots();
+                let takeoff = self.jump.take(want.jump, can_jump, dt);
+                if takeoff || gust {
+                    // A normal or coyote-time takeoff gets first priority.
+                    self.gale_spent = !takeoff;
+                    self.jump.buffered = 0.0;
                     jumped = true;
                     self.vel.y = 8.5;
                     if self.sprinting {
                         self.vel += dir * 1.1;
                     }
+                }
+                let mantle = self.gear[crate::item::Slot::Coat as usize];
+                self.jump.gliding = want.jump && !self.sneaking && !can_jump && self.vel.y < 0.0
+                    && !mantle.is_empty() && mantle.id == crate::item::it::STAR_MANTLE;
+                if self.jump.gliding {
+                    // Diving trades height for airspeed. Arrest a steep fall
+                    // gradually so a last-frame tap cannot cancel the impact.
+                    let dive = (-(self.pitch as f64).sin()).max(0.0);
+                    let descent = 2.15 + dive * 3.8;
+                    if self.vel.y < -descent {
+                        self.vel.y = (self.vel.y + 68.0 * dt).min(-descent);
+                    }
+                    speed = if self.sprinting { 15.0 } else { 10.5 } + dive * 7.5;
+                    grip = 3.6;
+                    // Remaining fall damage follows the speed bled off under
+                    // the sail. Releasing it starts a fresh ordinary fall.
+                    self.peak = self.peak.min(self.pos.y + self.vel.y.powi(2) / 56.0);
+                } else {
+                    grip = if self.contact.floor { 14.0 } else { 2.6 };
                 }
             }
             let goal = dir * speed;
@@ -336,6 +379,7 @@ impl Player {
         }
         let mut landed = None;
         if c.floor {
+            self.gale_spent = false;
             if !self.contact.floor {
                 let drop = self.peak - self.pos.y;
                 if drop > 0.4 {
@@ -378,7 +422,8 @@ impl Player {
         }
         let mut hit = false;
         if self.eyes_in == Some(id::WATER) {
-            self.breath -= dt;
+            let gift = self.journal.cleared(crate::worldgen::ruins::Ruin::Songwell);
+            self.breath -= if gift { dt * 0.5 } else { dt };
             if self.breath <= 0.0 {
                 self.breath = 0.8;
                 hit |= self.harm(2.0, false);
@@ -405,6 +450,7 @@ impl Player {
         self.peak = pos.y;
         self.contact = Contact::default();
         self.jump = Jump::default();
+        self.gale_spent = false;
         self.wading = None;
         self.eyes_in = None;
         self.sneaking = false;
@@ -435,6 +481,9 @@ impl Player {
         }
     }
 }
+
+#[cfg(test)]
+mod gale;
 
 #[cfg(test)]
 mod regression;

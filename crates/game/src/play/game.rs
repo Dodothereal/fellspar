@@ -1,6 +1,7 @@
 //! The whole game without a window: input goes in, frames come out.
 
 mod locate;
+mod records;
 mod resolution;
 mod worlds;
 use worlds::WorldIndex;
@@ -69,6 +70,8 @@ pub enum Screen {
     Pause,
     /// True if the guide was opened from the pause menu.
     Guide(bool),
+    Journal(bool),
+    Records(Pos),
     Satchel,
     Machine(Pos),
     Waystones(Pos),
@@ -98,6 +101,7 @@ pub struct Game {
     doomed: Option<usize>,
     atlas: Atlas,
     guide_page: usize,
+    adventures: screens::AdventureBook,
     line: String,
     past: Vec<String>,
     history: Option<usize>,
@@ -149,6 +153,7 @@ impl Game {
             doomed: None,
             atlas: Atlas::default(),
             guide_page: 0,
+            adventures: screens::AdventureBook::default(),
             line: String::new(),
             past: Vec::new(),
             history: None,
@@ -333,7 +338,7 @@ impl Game {
         if matches!(self.screen, Screen::Satchel | Screen::Machine(_)) {
             self.close_bag();
         }
-        if matches!(self.screen, Screen::Play | Screen::Console | Screen::Waystones(_) | Screen::Atlas) {
+        if matches!(self.screen, Screen::Play | Screen::Console | Screen::Records(_) | Screen::Waystones(_) | Screen::Atlas) {
             self.screen = Screen::Pause;
             self.session.sim.rest();
             self.session.sim.draw = 0.0;
@@ -392,7 +397,7 @@ impl Game {
                 self.session.camera(self.clock, &self.settings)
             }
             // Give players time to study the map and choose a destination.
-            Screen::Pause | Screen::ReadFailure | Screen::Guide(_) | Screen::Settings(true) | Screen::Atlas | Screen::Waystones(_) | Screen::Fallen => {
+            Screen::Pause | Screen::ReadFailure | Screen::Guide(_) | Screen::Journal(_) | Screen::Records(_) | Screen::Settings(true) | Screen::Atlas | Screen::Waystones(_) | Screen::Fallen => {
                 let eye = self.session.sim.player.eye();
                 self.session.stream_at(eye);
                 self.session.camera(self.clock, &self.settings)
@@ -429,9 +434,11 @@ impl Game {
         if let Err(e) = self.session.poll_autosave() {
             self.report(format!("Autosave failed. Retrying in ten seconds. {e}"));
         }
+        self.update_record(dt);
         if let Some(a) = &self.audio {
-            let hush = matches!(self.screen, Screen::Pause | Screen::ReadFailure | Screen::Guide(_) | Screen::Settings(true));
+            let hush = matches!(self.screen, Screen::Pause | Screen::ReadFailure | Screen::Guide(_) | Screen::Journal(_) | Screen::Settings(true));
             a.dimension(self.session.sim.dimension());
+            a.setting(self.session.is_backdrop(), self.session.cold());
             a.mix_levels(self.settings.volume, self.settings.music, self.settings.effects, self.settings.ambience, hush);
         }
 
@@ -524,6 +531,20 @@ impl Game {
         }
     }
 
+    fn open_journal(&mut self) {
+        self.adventures.open(&self.session.sim);
+        self.screen = Screen::Journal(self.screen == Screen::Pause);
+        self.input.release_all();
+    }
+
+    fn chart(&mut self) {
+        if let Some(message) = self.adventures.chart(&mut self.session.sim) {
+            self.session.say(message);
+            self.screen = Screen::Play;
+            self.input.release_all();
+        }
+    }
+
     fn open_guide(&mut self) {
         self.guide_page = screens::first_page(self.session.sim.dimension(), self.session.sim.player.mode);
         self.screen = Screen::Guide(self.screen == Screen::Pause);
@@ -583,6 +604,30 @@ impl Game {
                     self.screen = Screen::Play;
                 } else if self.input.take(K::KeyH) {
                     self.open_guide();
+                } else if self.input.take(K::KeyJ) {
+                    self.open_journal();
+                }
+                return Intent::default();
+            }
+            Screen::Records(at) => {
+                self.record_input(at, esc);
+                return Intent::default();
+            }
+            Screen::Journal(paused) => {
+                let count = fellspar_core::worldgen::ruins::Ruin::ADVENTURES.len();
+                if esc || self.input.take(K::KeyJ) {
+                    self.screen = if paused { Screen::Pause } else { Screen::Play };
+                    self.input.release_all();
+                } else if self.input.take(K::Enter) || self.input.take(K::NumpadEnter) {
+                    self.chart();
+                } else if self.input.take(K::ArrowUp) || self.input.take(K::ArrowLeft) {
+                    self.adventures.page = (self.adventures.page + count - 1) % count;
+                } else if self.input.take(K::ArrowDown) || self.input.take(K::ArrowRight) {
+                    self.adventures.page = (self.adventures.page + 1) % count;
+                } else if self.input.take(K::KeyK) {
+                    self.adventures.page = count - 1;
+                } else if let Some(i) = self.input.digit() {
+                    self.adventures.page = i;
                 }
                 return Intent::default();
             }
@@ -663,6 +708,10 @@ impl Game {
             return Intent::default();
         }
 
+        if self.input.take(K::KeyJ) {
+            self.open_journal();
+            return Intent::default();
+        }
         if self.input.take(K::KeyH) {
             self.open_guide();
             return Intent::default();
@@ -731,7 +780,7 @@ impl Game {
         let bow = s.bow(act, self.input.clicked[1], dt);
         let mut open = None;
         if !bow && (self.input.clicked[1] || act && s.sim.busy <= 0.0) {
-            open = s.sim.interact();
+            open = s.sim.use_button(self.input.clicked[1]);
         }
         if self.input.clicked[2] {
             self.pick_block();
@@ -743,6 +792,13 @@ impl Game {
             self.screen = match self.session.sim.machines.get(&at) {
                 Some(Machine::Waystone(_)) => Screen::Waystones(at),
                 Some(_) => Screen::Machine(at),
+                None if b == fellspar_core::block::id::GRAMOPHONE => {
+                    self.wheel_steps = 0.0;
+                    if let Some((source, i)) = self.session.playing && source == at {
+                        self.session.disc = i;
+                    }
+                    Screen::Records(at)
+                }
                 // Benches open the satchel, where nearby stations count.
                 None if b != 0 => Screen::Satchel,
                 None => Screen::Play,
@@ -753,6 +809,7 @@ impl Game {
 
         if self.input.take(K::KeyE) || self.input.take(K::Tab) {
             self.screen = Screen::Satchel;
+            if let Some(a) = &mut self.audio { a.play(Cue::Satchel, 0.8, 0.0, 1.0); }
             // The key that opened it must not land in the search box.
             self.input.release_all();
             return Intent::default();
@@ -952,6 +1009,7 @@ impl Game {
         let mut pick = Pick::None;
         let mut bag = BagEvent::None;
         let mut travel = Travel::Stay;
+        let mut record = screens::RecordAction::None;
         match self.screen {
             Screen::Title => {
                 let last = self.list.rows.first().map(|w| w.0.as_str());
@@ -977,7 +1035,12 @@ impl Game {
                 hud::draw(&mut self.ui, gpu, &self.session, false, t, None);
                 pick = screens::pause(&mut self.ui, gpu, &self.session.name);
             }
-            Screen::Guide(_) => pick = screens::guide(&mut self.ui, gpu, &mut self.guide_page),
+            Screen::Records(at) => {
+                let active = self.session.playing.filter(|&(source, _)| source == at).map(|(_, i)| i);
+                record = screens::records(&mut self.ui, gpu, &self.session.sim, self.session.disc, active, t);
+            }
+            Screen::Journal(_) => pick = screens::journal(&mut self.ui, gpu, &self.session.sim, &mut self.adventures),
+            Screen::Guide(_) => pick = screens::guide(&mut self.ui, gpu, &mut self.guide_page, self.session.sim.world.generator.has_vigils()),
             Screen::Satchel => bag = screens::satchel(&mut self.ui, gpu, &mut self.session, &mut self.bag),
             Screen::Machine(at) => bag = screens::machine(&mut self.ui, gpu, &mut self.session, &mut self.bag, at),
             Screen::Waystones(at) => travel = screens::travel(&mut self.ui, gpu, &self.session, &mut self.atlas, Some(at)),
@@ -1008,6 +1071,9 @@ impl Game {
             self.show_figures();
         }
 
+        if let Screen::Records(at) = self.screen {
+            self.record_action(at, record);
+        }
         if travel != Travel::Stay {
             self.tap();
             self.input.release_all();
@@ -1043,8 +1109,8 @@ impl Game {
             Pick::Back => {
                 if matches!(self.screen, Screen::Settings(_)) { self.save_settings(); }
                 self.screen = match self.screen {
-                    Screen::Settings(true) | Screen::Guide(true) => Screen::Pause,
-                    Screen::Pause | Screen::Guide(false) => Screen::Play,
+                    Screen::Settings(true) | Screen::Guide(true) | Screen::Journal(true) => Screen::Pause,
+                    Screen::Pause | Screen::Guide(false) | Screen::Journal(false) => Screen::Play,
                     _ => Screen::Title,
                 };
             }
@@ -1063,6 +1129,11 @@ impl Game {
             }
             Pick::Settings => self.screen = Screen::Settings(self.screen == Screen::Pause),
             Pick::Guide => self.open_guide(),
+            Pick::Journal => self.open_journal(),
+            Pick::Chart => self.chart(),
+            Pick::Recall => {
+                if self.session.sim.recall() { self.begin_arrival(); }
+            }
             Pick::Retry => {
                 self.session.retry_reads();
                 self.screen = Screen::Arriving;

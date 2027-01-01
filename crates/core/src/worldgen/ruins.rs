@@ -3,7 +3,12 @@
 //! Like trees, a ruin is decided entirely by its own position, so any column
 //! can draw its share without knowing about the others.
 
+mod citadels;
+mod courts;
 mod district;
+mod playhouses;
+mod wards;
+pub use courts::{court_at, routes};
 mod lowlands;
 mod sunlands;
 mod tides;
@@ -22,7 +27,7 @@ const CELL: i32 = 288;
 /// Furthest a ruin reaches from its centre.
 const REACH: i32 = 13;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Ruin {
     Circle,
     Tower,
@@ -43,15 +48,28 @@ pub enum Ruin {
     Shipwreck,
     TideTemple,
     Lighthouse,
+    BriarRing,
+    MirrorCloister,
+    ChimeGate,
+    Heartroot,
+    BrassMeridian,
+    TempestRoost,
+    Songwell,
+    LanternAscent,
+    StarLoom,
+    StarfallPalace,
+    Ironworks,
 }
 
 impl Ruin {
-    pub const ALL: [Ruin; 19] = [
+    pub const ALL: [Ruin; 28] = [
         Self::Circle, Self::Tower, Self::Camp, Self::Vault,
         Self::Windmill, Self::OrchardInn, Self::Glasshouse,
         Self::Caravanserai, Self::Bathhouse, Self::SunTemple,
         Self::Lodge, Self::Abbey, Self::Beacon, Self::MoonShrine, Self::Apothecary,
         Self::Archive, Self::Shipwreck, Self::TideTemple, Self::Lighthouse,
+        Self::BriarRing, Self::MirrorCloister, Self::ChimeGate, Self::Heartroot, Self::BrassMeridian,
+        Self::TempestRoost, Self::Songwell, Self::LanternAscent, Self::StarLoom,
     ];
 
     pub fn name(self) -> &'static str {
@@ -75,15 +93,26 @@ impl Ruin {
             Self::Shipwreck => "Shipwreck",
             Self::TideTemple => "Tide temple",
             Self::Lighthouse => "Lighthouse",
+            Self::BriarRing => "Briar Ring",
+            Self::MirrorCloister => "Mirror Cloister",
+            Self::ChimeGate => "Chime Gate",
+            Self::Heartroot => "Heartroot",
+            Self::BrassMeridian => "Brass Meridian",
+            Self::TempestRoost => "Tempest Roost",
+            Self::Songwell => "Songwell",
+            Self::LanternAscent => "Lantern Ascent",
+            Self::StarLoom => "Star Loom",
+            Self::StarfallPalace => "Starfall Palace",
+            Self::Ironworks => "Ironworks",
         }
     }
 
     fn regional(self) -> bool {
-        !matches!(self, Self::Circle | Self::Tower | Self::Camp | Self::Vault)
+        !matches!(self, Self::Circle | Self::Tower | Self::Camp | Self::Vault | Self::StarfallPalace | Self::Ironworks)
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Site {
     pub kind: Ruin,
     pub x: i32,
@@ -128,6 +157,7 @@ pub(super) fn near(g: &Generator, x0: i32, z0: i32, x1: i32, z1: i32, mut f: imp
         return;
     }
     district::near(g, x0, z0, x1, z1, &mut f);
+    courts::near(g, x0, z0, x1, z1, &mut f);
     for cz in (z0 - REACH).div_euclid(CELL)..=(z1 + REACH).div_euclid(CELL) {
         for cx in (x0 - REACH).div_euclid(CELL)..=(x1 + REACH).div_euclid(CELL) {
             if let Some((x, z, _)) = center(g, cx, cz)
@@ -141,12 +171,14 @@ pub(super) fn near(g: &Generator, x0: i32, z0: i32, x1: i32, z1: i32, mut f: imp
 
 /// Closest ruin of a kind, for tests and for finding one's way.
 pub fn nearest(g: &Generator, kind: Ruin, x: i32, z: i32) -> Option<Site> {
-    if g.dimension != super::Dimension::Surface || (kind.regional() && !g.expanded) {
+    if kind == Ruin::StarfallPalace { return g.starfall(); }
+    if kind == Ruin::Ironworks { return g.ironworks(); }
+    if g.dimension != super::Dimension::Surface || (kind.regional() && !g.expanded) || (kind.court() && !g.has_vigils()) {
         return None;
     }
     let mut best: Option<(i64, Site)> = None;
-    let cell = if kind.regional() { district::CELL } else { CELL };
-    let locate = if kind.regional() { district::site } else { site };
+    let cell = if kind.court() { courts::CELL } else if kind.regional() { district::CELL } else { CELL };
+    let locate = if kind.court() { courts::site } else if kind.regional() { district::site } else { site };
     let (cx, cz) = (x.div_euclid(cell), z.div_euclid(cell));
     for r in 0..=6400 / cell {
         for dz in -r..=r {
@@ -191,6 +223,11 @@ pub(super) fn clearing(sites: &[Site], x: i32, z: i32) -> bool {
 /// Where a ruin keeps its coffer.
 fn coffer(s: &Site) -> (i32, i32, i32) {
     match s.kind {
+        Ruin::BriarRing | Ruin::MirrorCloister | Ruin::ChimeGate => s.project(wards::coffer(s.kind)),
+        Ruin::Heartroot | Ruin::BrassMeridian | Ruin::TempestRoost => s.project(citadels::coffer(s.kind)),
+        Ruin::Songwell | Ruin::LanternAscent | Ruin::StarLoom => s.project(playhouses::coffer(s.kind)),
+        Ruin::StarfallPalace => s.project((14, 0, 4)),
+        Ruin::Ironworks => s.project((16, 0, 5)),
         Ruin::Circle => (s.x + 2, s.y, s.z - 2),
         Ruin::Tower => (s.x + 2, s.y, s.z + 1),
         Ruin::Camp => (s.x - 4, s.y, s.z + 3),
@@ -217,6 +254,16 @@ pub fn loot(g: &Generator, x: i32, y: i32, z: i32) -> Option<Vec<Stack>> {
     let s = found?;
     // (item, fewest, most, chance)
     let table: &[(u16, u16, u16, f32)] = match s.kind {
+        Ruin::BriarRing => &[(it::COPPER_BLADE, 1, 1, 1.0), (it::ROAST_HAUNCH, 2, 4, 1.0), (it::TONIC, 1, 2, 1.0), (it::HIDE, 2, 4, 0.75)],
+        Ruin::MirrorCloister => &[(it::BOW, 1, 1, 1.0), (it::ARROW, 16, 24, 1.0), (it::BARLEY_LOAF, 2, 3, 1.0), (it::TONIC, 1, 2, 1.0)],
+        Ruin::ChimeGate => &[(it::IRON_AXE, 1, 1, 1.0), (it::HIDE_COAT, 1, 1, 1.0), (it::TONIC, 1, 2, 1.0), (it::STEW, 1, 3, 1.0)],
+        Ruin::Heartroot => &[(it::IRON_BLADE, 1, 1, 0.45), (it::STEW, 2, 3, 1.0), (it::TONIC, 2, 3, 1.0), (it::IRON_BAR, 2, 4, 1.0)],
+        Ruin::BrassMeridian => &[(it::COPPER_COAT, 1, 1, 0.6), (it::BARLEY_LOAF, 3, 6, 1.0), (it::TONIC, 2, 3, 1.0), (it::ARROW, 16, 28, 1.0)],
+        Ruin::TempestRoost => &[(it::BOW, 1, 1, 1.0), (it::ARROW, 20, 32, 1.0), (it::TONIC, 2, 4, 1.0), (it::IRON_BAR, 2, 5, 1.0)],
+        Ruin::Songwell => &[(id::CHIME, 2, 4, 1.0), (id::FILAMENT, 6, 12, 1.0), (id::TREADLE, 2, 4, 1.0), (it::TONIC, 1, 1, 0.5)],
+        Ruin::LanternAscent => &[(it::TONIC, 2, 3, 1.0), (id::THATCH, 4, 8, 1.0), (id::BEDROLL, 1, 1, 1.0)],
+        Ruin::StarLoom => &[(id::WICKLIGHT, 2, 5, 1.0), (it::LUMEN_DUST, 2, 5, 1.0), (it::CORD, 1, 4, 1.0)],
+        Ruin::StarfallPalace | Ruin::Ironworks => unreachable!("other dimensions use realms::loot"),
         Ruin::Circle => &[(it::FELLSPAR, 1, 3, 0.7), (it::LUMEN_DUST, 2, 6, 0.8), (it::TONIC, 1, 1, 0.5), (it::COPPER_BAR, 1, 4, 0.6)],
         Ruin::Tower => &[(it::IRON_BAR, 2, 5, 0.8), (it::ARROW, 6, 18, 0.8), (it::BOW, 1, 1, 0.35), (it::IRON_BLADE, 1, 1, 0.3), (it::BARLEY_LOAF, 1, 4, 0.7), (it::COAL, 3, 9, 0.7)],
         Ruin::Camp => &[(it::ROAST_HAUNCH, 1, 3, 0.8), (it::BARLEY_SEED, 2, 6, 0.9), (it::BEANS, 2, 5, 0.6), (it::CORD, 2, 5, 0.8), (it::COPPER_PICK, 1, 1, 0.45), (id::BEDROLL, 1, 1, 0.5)],
@@ -404,6 +451,9 @@ pub(super) fn build(s: &Site, c: &mut impl Canvas) {
                 put(x, y, z, block);
             };
             match kind {
+                Ruin::BriarRing | Ruin::MirrorCloister | Ruin::ChimeGate => wards::build(kind, hash, &mut draw),
+                Ruin::Heartroot | Ruin::BrassMeridian | Ruin::TempestRoost => citadels::build(kind, hash, &mut draw),
+                Ruin::Songwell | Ruin::LanternAscent | Ruin::StarLoom => playhouses::build(kind, hash, &mut draw),
                 Ruin::Windmill | Ruin::OrchardInn | Ruin::Glasshouse => lowlands::build(kind, hash, &mut draw),
                 Ruin::Caravanserai | Ruin::Bathhouse | Ruin::SunTemple => sunlands::build(kind, hash, &mut draw),
                 Ruin::Lodge | Ruin::Abbey | Ruin::Beacon => uplands::build(kind, hash, &mut draw),
@@ -411,6 +461,15 @@ pub(super) fn build(s: &Site, c: &mut impl Canvas) {
                 Ruin::Shipwreck | Ruin::TideTemple | Ruin::Lighthouse => tides::build(kind, hash, &mut draw),
                 _ => unreachable!(),
             }
+        }
+    }
+    if let Some((x, y, z)) = s.bell() {
+        put(x, y, z, id::VIGIL_BELL);
+        if let Some((x, y, z)) = s.secret() {
+            put(x, y, z, id::RELIQUARY);
+        }
+        for (i, (x, y, z)) in s.keys().enumerate() {
+            put(x, y, z, s.kind.instrument(i));
         }
     }
     let (kx, ky, kz) = coffer(s);

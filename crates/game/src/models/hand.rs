@@ -9,6 +9,8 @@ use glam::{Vec3, vec3};
 mod bow;
 mod carry;
 mod empty;
+mod relics;
+mod drill;
 mod tools;
 
 const PX: f32 = 1.0 / 64.0;
@@ -96,7 +98,14 @@ pub fn hand(s: &mut Stage, held: u16, any: bool, p: &HandPose) {
                 let tilt = 0.10 + pitch - 0.10 * wind + rake * arc + 0.20 * drive + 0.46 * lower;
                 (at, rz(bank) * rx(-tilt) * ry(0.68 + 0.24 * drive))
             };
-            s.held(held, at * PX, turn, |s| tools::tool(s, tool, tier));
+            s.held(held, at * PX, turn, |s| match held {
+                it::BRIAR_CLEAVER => relics::cleaver(s, t),
+                it::CHIME_MAUL => relics::maul(s, t),
+                it::BLOOM_REAPER => relics::reaper(s, t),
+                it::SOLAR_LANCE => relics::lance(s, t),
+                it::EMBER_DRILL => drill::draw(s, t),
+                _ => tools::tool(s, tool, tier),
+            });
         }
         Use::Bow => {
             let swing = 1.0 - aim;
@@ -105,7 +114,10 @@ pub fn hand(s: &mut Stage, held: u16, any: bool, p: &HandPose) {
             let turn = rz(-0.23 + roll + 0.17 * reach * swing + 0.055 * follow)
                 * ry(-1.43 + 1.72 * aim - 0.19 * follow)
                 * rx(0.02 + pitch + 0.12 * aim - 0.19 * reach * swing - 0.075 * follow);
-            s.held(held, at * PX, turn, |s| bow::bow(s, draw));
+            s.held(held, at * PX, turn, |s| match held {
+                it::PRISM_BOW => relics::prism_bow(s, draw),
+                _ => bow::bow(s, draw),
+            });
         }
         _ if matches!(held, it::HAFT | it::ARROW | id::WICK) => {
             let at = vec3(42.0, -28.5, -66.0) + offset + vec3(1.0, 2.0, 2.0) * lift

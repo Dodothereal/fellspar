@@ -15,10 +15,36 @@ enum Picture {
 }
 use Picture::{Animal, Item, Samples};
 
+type Entry = (Picture, &'static str, &'static str, &'static str);
+
 struct Page {
     title: &'static str,
     landscape: Dimension,
-    entries: [(Picture, &'static str, &'static str, &'static str); 4],
+    entries: [Entry; 4],
+}
+
+impl Page {
+    fn entries(&self, has_vigils: bool) -> [Entry; 4] {
+        if has_vigils { return self.entries; }
+        self.entries.map(|entry| match entry.0 {
+            Item(id::VIGIL_BELL) => (
+                entry.0, "Craft a Vigil Bell at a workbench",
+                "Press J, choose a keeper and press Enter. Place",
+                "your bell on level ground and right click it.",
+            ),
+            Item(id::MOON_CREST) => (
+                entry.0, "Call Moonwake",
+                "In Wander, defeat six keepers first. Press J, then",
+                "0 and Enter. Ring your Vigil Bell to call Moonwake.",
+            ),
+            Item(id::KILN_CREST) => (
+                entry.0, entry.1,
+                "Press J, then K and Enter. Ring your Vigil Bell on",
+                "level ground. Beat three waves to face Kilnheart.",
+            ),
+            _ => entry,
+        })
+    }
 }
 
 // Input::digit maps the number row to slots in this order.
@@ -46,19 +72,19 @@ const PAGES: [Page; GUIDE_PAGES] = [
     Page { title: "Travel", landscape: Dimension::Surface, entries: [
         (Item(id::WAYSTONE), "Cross between dimensions", "Press M within eight blocks of home, or use a waystone.", "Choose another dimension and confirm the journey."),
         (Item(id::CRYSTAL_CYAN), "Find the way back", "Your pack travels with you. Each dimension remembers", "where you left. Return to the Surface from anywhere."),
-        (Item(id::LANTERN_CYAN), "Mark a trail", "Right click the atlas to pin a place on the compass.", "On the Surface, try /locate Windmill or /locate Abbey."),
+        (Item(id::VIGIL_BELL), "Choose an adventure", "Press J to chart a bell, then follow the compass.", "Right click the bell to start a fight or a trial."),
         (Item(it::HIDE_COAT), "Recover a fallen pack", "Follow the pack marker after you respawn. Drops last", "five minutes of active time in that dimension."),
     ] },
     Page { title: "Cinderdeep", landscape: Dimension::Cinder, entries: [
         (Item(id::CRYSTAL_ROSE), "Follow the red crystal", "Walk north along the lantern bridge to the foundry.", "Look for a suspended crystal between the two towers."),
-        (Item(id::COFFER), "Find the supply mine", "Go eight blocks south from the landing, then east.", "Follow the tunnel to a coffer inside the geode."),
-        (Item(it::IRON_PICK), "Collect ore", "Use an iron pick or better for fellspar seams. Watch", "the mining bar for a warning if a tool is too weak."),
+        (Item(id::COFFER), "Find the supply mine", "Go eight blocks south from the landing, then east.", "Bring an iron pick for seams near the geode coffer."),
+        (Item(id::KILN_CREST), "Ember Siege   /   Optional", "Go 8 blocks south from the landing, then west to", "the Ironworks. Press J, K and Enter to mark the bell."),
         (Item(id::DARKFELL), "Stay above the flow", "Carry spare blocks to bridge hot channels. Hold Shift", "to crouch at an edge while placing the next block."),
     ] },
     Page { title: "Skyreach", landscape: Dimension::Aether, entries: [
         (Item(id::CRYSTAL_CYAN), "Climb to the observatory", "Follow the bridge north through the blue crystal arch.", "The observatory stands on the next island."),
         (Item(id::CHIME), "Play the carillon", "Go 24 blocks south from the landing, then cross the", "east bridge. Walk on the six treadles to play a tune."),
-        (Item(id::LANTERN_ROSE), "Follow the lights", "Each treadle lights its own lamp. Right click a chime", "to change its pitch, then step on the plate again."),
+        (Item(id::MOON_CREST), "Ring the western bell", "Defeat the six surface keepers. Take the west bridge", "to Starfall Palace. Press J for the Moonwake fight."),
         (Item(it::DOWN), "Caught by the wind", "A fall below the islands returns you home with your", "pack. In Wander, a rescue uses some food."),
     ] },
     Page { title: "Shape mode", landscape: Dimension::Surface, entries: [
@@ -157,7 +183,7 @@ impl Picture {
     }
 }
 
-pub fn guide(ui: &mut Ui, gpu: &Gpu, page: &mut usize) -> Pick {
+pub fn guide(ui: &mut Ui, gpu: &Gpu, page: &mut usize, has_vigils: bool) -> Pick {
     let r = panel(ui, SIZE.x, SIZE.y);
     heading(ui, gpu, r, "Field guide", NOTE);
     for (i, section) in PAGES.iter().enumerate() {
@@ -178,7 +204,7 @@ pub fn guide(ui: &mut Ui, gpu: &Gpu, page: &mut usize) -> Pick {
     ui.bevel(panorama.inset(-3.0), ink::NIGHT, true);
     super::super::landscapes::landscape(ui, panorama.mid(), 7.0, section.landscape);
     let x = r.x + 360.0;
-    for (i, &(icon, title, first, second)) in section.entries.iter().enumerate() {
+    for (i, (icon, title, first, second)) in section.entries(has_vigils).into_iter().enumerate() {
         let y = r.y + 112.0 + i as f32 * 140.0;
         icon.draw(ui, x, y);
         let tx = x + icon.indent();
@@ -197,4 +223,30 @@ pub fn guide(ui: &mut Ui, gpu: &Gpu, page: &mut usize) -> Pick {
     if ui.button(gpu, Rect::new(x, y, 208.0, 56.0), "Previous", true) { *page = turn_page(*page, -1); }
     if ui.button(gpu, Rect::new(x + 222.0, y, 208.0, 56.0), "Next", true) { *page = turn_page(*page, 1); }
     if action(ui, gpu, Rect::new(r.x + r.w - 292.0, y, 258.0, 56.0), "Done", true) { Pick::Back } else { Pick::None }
+}
+
+#[test]
+fn legacy_guide_teaches_the_portable_bell_in_both_realms() {
+    use crate::render::ui::Strike;
+    let skyreach = &PAGES[first_page(Dimension::Aether, Mode::Wander)];
+    let cinderdeep = &PAGES[first_page(Dimension::Cinder, Mode::Wander)];
+    assert!(skyreach.entries(true)[2].3.contains("Starfall Palace"));
+    assert!(cinderdeep.entries(true)[2].3.contains("Ironworks"));
+    let travel = PAGES[3].entries(false)[2];
+    let finale = skyreach.entries(false)[2];
+    let siege = cinderdeep.entries(false)[2];
+    assert!(travel.1.contains("Vigil Bell") && travel.2.contains("Press J"));
+    assert!(finale.1.contains("Moonwake") && finale.3.contains("Vigil Bell"));
+    assert!(siege.1.contains("Ember Siege") && siege.2.contains("K and Enter") && siege.2.contains("Vigil Bell"));
+    for (picture, title, first, second) in [travel, finale, siege] {
+        let room = SIZE.x - 360.0 - picture.indent() - 30.0;
+        for (face, size, text) in [(Face::Bold, 26.0, title), (Face::Body, 22.0, first), (Face::Body, 22.0, second)] {
+            assert!(!text.contains("west") && !text.contains("Palace") && !text.contains("Ironworks"));
+            for scale in [460.0 / 850.0, 0.75, 1.0, 1.5, 2.0] {
+                let strike = Strike::new(face, (size * scale * 2.0_f32).round() * 0.5);
+                let width = text.chars().map(|c| strike.advance(c)).sum::<f32>() / scale;
+                assert!(width <= room, "{text} needs {width} of {room} at {scale}");
+            }
+        }
+    }
 }

@@ -2,6 +2,10 @@
 
 use crate::mark;
 mod guide;
+mod journal;
+mod records;
+pub use records::{RecordAction, records};
+pub use journal::{AdventureBook, journal};
 mod preferences;
 pub use guide::{GUIDE_PAGES, first_page, guide, turn_page};
 pub use preferences::settings;
@@ -25,6 +29,9 @@ pub enum Pick {
     Worlds,
     Settings,
     Guide,
+    Journal,
+    Chart,
+    Recall,
     Retry,
     Quit,
     Leave,
@@ -183,7 +190,11 @@ pub fn pause(ui: &mut Ui, gpu: &Gpu, name: &str) -> Pick {
         }
     }
 
-    let manual = centered(mid + vec2(0.0, -156.0), 476.0, 58.0);
+    let manual = centered(mid + vec2(-123.0, -156.0), 230.0, 58.0);
+    let book = centered(mid + vec2(123.0, -156.0), 230.0, 58.0);
+    if action(ui, gpu, book, "Adventures   [J]", true) {
+        out = Pick::Journal;
+    }
     if ui.button(gpu, manual, "Field guide   [H]", true) {
         out = Pick::Guide;
     }

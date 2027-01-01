@@ -11,27 +11,56 @@ include!("../../../../assets/audio/foley.rs");
 static BANK: &[u8] = include_bytes!("../../../../assets/audio/foley.ima");
 const FRAMES: usize = 1 + (BLOCK - 4) * 2;
 
-fn group(name: &str) -> &'static [Clip] {
-    let tail = &CLIPS[CLIPS.partition_point(|c| c.name < name)..];
+// Additional banks use the same decoder, so they can be installed
+// independently and rebuilt from just their own original takes.
+macro_rules! sound_pack {
+    ($module:ident, $name:literal) => {
+        pub(super) mod $module {
+            use super::Clip;
+            include!(concat!("../../../../assets/audio/", $name, "/foley.rs"));
+            static BANK: &[u8] = include_bytes!(concat!("../../../../assets/audio/", $name, "/foley.ima"));
+            const _: () = assert!(BLOCK == super::BLOCK);
+
+            pub(in crate::audio) fn count(name: &str) -> usize {
+                super::group(CLIPS, name).len()
+            }
+
+            pub(in crate::audio) fn samples(name: &str, take: usize, rate: f32) -> Option<Vec<f32>> {
+                super::read(BANK, super::group(CLIPS, name).get(take)?, RATE, rate)
+            }
+
+            #[test]
+            fn validates_entire_pack() {
+                super::tests::check(BANK, CLIPS, RATE, count, samples);
+            }
+        }
+    };
+}
+
+fn group(clips: &'static [Clip], name: &str) -> &'static [Clip] {
+    let tail = &clips[clips.partition_point(|c| c.name < name)..];
     &tail[..tail.partition_point(|c| c.name == name)]
 }
 
 pub(super) fn count(name: &str) -> usize {
-    group(name).len()
+    group(CLIPS, name).len()
 }
 
 pub(super) fn samples(name: &str, take: usize, rate: f32) -> Option<Vec<f32>> {
-    let clip = group(name).get(take)?;
+    read(BANK, group(CLIPS, name).get(take)?, RATE, rate)
+}
+
+fn read(bank: &[u8], clip: &Clip, source_rate: usize, rate: f32) -> Option<Vec<f32>> {
     if !(1.0..=768_000.0).contains(&rate) {
         return None;
     }
     let bytes = clip.frames.div_ceil(FRAMES) * BLOCK;
-    let data = BANK.get(clip.offset..clip.offset + bytes)?;
+    let data = bank.get(clip.offset..clip.offset + bytes)?;
     let mut pcm = Vec::with_capacity(clip.frames + 3);
     for block in data.as_chunks::<BLOCK>().0 {
         decode(block, (clip.frames - pcm.len()).min(FRAMES), &mut pcm);
     }
-    let len = (clip.frames as f64 * rate as f64 / RATE as f64).round() as usize;
+    let len = (clip.frames as f64 * rate as f64 / source_rate as f64).round() as usize;
     if len == 0 {
         return None;
     }
@@ -49,6 +78,8 @@ pub(super) fn samples(name: &str, take: usize, rate: f32) -> Option<Vec<f32>> {
     }
     Some(pcm)
 }
+
+sound_pack!(adventures, "adventures");
 
 // Mono IMA WAV blocks store one full sample and step index, followed by
 // two differences per byte, low nibble first. Discard final block padding.
@@ -146,17 +177,27 @@ mod tests {
 
     #[test]
     fn every_take_decodes_with_headroom_and_smooth_edges() {
-        assert!(!BANK.is_empty());
-        assert!(CLIPS.windows(2).all(|pair| pair[0].name <= pair[1].name));
+        check(BANK, CLIPS, RATE, count, samples);
+    }
+
+    pub(super) fn check(
+        data: &[u8],
+        entries: &[Clip],
+        rate: usize,
+        count: fn(&str) -> usize,
+        samples: fn(&str, usize, f32) -> Option<Vec<f32>>,
+    ) {
+        assert!(!data.is_empty());
+        assert!(entries.windows(2).all(|pair| pair[0].name <= pair[1].name));
         let mut offset = 0;
-        for clips in CLIPS.chunk_by(|a, b| a.name == b.name) {
+        for clips in entries.chunk_by(|a, b| a.name == b.name) {
             assert_eq!(count(clips[0].name), clips.len());
             for (take, clip) in clips.iter().enumerate() {
                 let name = clip.name;
                 assert_eq!(clip.offset, offset);
                 offset += clip.frames.div_ceil(FRAMES) * BLOCK;
                 let x = samples(name, take, 48000.0).unwrap();
-                assert_eq!(x.len(), (clip.frames * 48000 + RATE / 2) / RATE);
+                assert_eq!(x.len(), (clip.frames * 48000 + rate / 2) / rate);
                 assert!(x.iter().all(|v| v.abs() <= 0.75), "{name} {take}");
                 assert!(x.iter().any(|v| v.abs() > 0.05), "{name} {take}");
                 let mean = x.iter().sum::<f32>() / x.len() as f32;
@@ -169,6 +210,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(offset, BANK.len());
+        assert_eq!(offset, data.len());
     }
 }

@@ -1,5 +1,9 @@
 //! Sound effects built from recorded Foley, noise, resonators and envelopes.
 
+mod adventure;
+mod encounters;
+pub use adventure::Adventure;
+
 use super::patches;
 use fellspar_core::block::Sound;
 use fellspar_core::creature::Kind;
@@ -20,6 +24,7 @@ pub enum Cue {
     Pick,
     Snap,
     Voice(Kind),
+    Adventure(Adventure),
     Wound(Kind),
     Slain(Kind),
     Fade,
@@ -39,6 +44,8 @@ pub enum Cue {
     Thunder,
     Warp,
     Tap,
+    Satchel,
+    Slash,
     Craft,
 }
 
@@ -63,6 +70,7 @@ pub const CHIME_VOICES: u8 = 6;
 pub fn every_cue() -> Vec<Cue> {
     let mut v: Vec<Cue> = SOUNDS.iter().flat_map(|&s| [Cue::Break(s), Cue::Place(s), Cue::Dig(s), Cue::Step(s)]).collect();
     v.extend(Kind::LIVING.iter().flat_map(|&k| [Cue::Voice(k), Cue::Wound(k), Cue::Slain(k)]));
+    v.extend(Adventure::ALL.map(Cue::Adventure));
     v.extend((0..CHIME_VOICES).map(Cue::Chime));
     v.extend([
         Cue::Land,
@@ -83,6 +91,8 @@ pub fn every_cue() -> Vec<Cue> {
         Cue::Thunder,
         Cue::Warp,
         Cue::Tap,
+        Cue::Satchel,
+        Cue::Slash,
         Cue::Craft,
         Cue::Dive,
         Cue::Surface,
@@ -95,8 +105,12 @@ pub fn every_cue() -> Vec<Cue> {
 
 /// Takes of each cue, so repeats do not sound mechanical.
 pub fn takes(c: Cue) -> u32 {
+    if let Some(count) = adventure::takes(c) {
+        return count;
+    }
     let fallback = match c {
         Cue::Step(_) | Cue::Dig(_) | Cue::Swim => 5,
+        Cue::Wound(k) if ENCOUNTERS.contains(&k) => 4,
         Cue::Break(_) | Cue::Place(_) | Cue::Voice(_) | Cue::Equip | Cue::Draw | Cue::Dive | Cue::Surface => 3,
         Cue::Chime(_) | Cue::Warp => 1,
         _ => 2,
@@ -342,7 +356,11 @@ fn step(s: Sound, sr: f32, seed: u32) -> Vec<f32> {
 
 /// Render one take of a cue at a sample rate.
 pub fn render(c: Cue, take: u32, sr: f32) -> Vec<f32> {
-    patches::layer(c, take, sr, procedural(c, take, sr))
+    let bed = procedural(c, take, sr);
+    match c {
+        Cue::Voice(k) | Cue::Slain(k) if ENCOUNTERS.contains(&k) => adventure::voice(k, matches!(c, Cue::Slain(_)), take, sr, bed),
+        _ => patches::layer(c, take, sr, bed),
+    }
 }
 
 fn procedural(c: Cue, take: u32, sr: f32) -> Vec<f32> {
@@ -450,6 +468,7 @@ fn procedural(c: Cue, take: u32, sr: f32) -> Vec<f32> {
             t.done(0.65)
         }
         Cue::Voice(k) => voice(k, Cry::Call, seed, sr),
+        Cue::Adventure(effect) => adventure::effect(effect, take, seed, sr),
         Cue::Wound(k) => voice(k, Cry::Wound, seed, sr),
         Cue::Slain(k) => voice(k, Cry::Slain, seed, sr),
         Cue::Fade => {
@@ -550,7 +569,7 @@ fn procedural(c: Cue, take: u32, sr: f32) -> Vec<f32> {
             }
             t.done(0.5)
         }
-        Cue::Equip => {
+        Cue::Equip | Cue::Satchel => {
             let mut t = Take::new(0.31, sr, seed);
             let clasp = t.r.range(0.047, 0.093);
             t.puff(0.0, 0.68, 0.027, 0.032, 960.0, 0.9, 1);
@@ -571,7 +590,7 @@ fn procedural(c: Cue, take: u32, sr: f32) -> Vec<f32> {
             }
             t.done(0.28)
         }
-        Cue::Swing => {
+        Cue::Swing | Cue::Slash => {
             let mut t = Take::new(0.24, sr, seed);
             let mut f = Svf::default();
             t.add(0.0, 0.2, |x, r| {
@@ -643,6 +662,11 @@ enum Cry {
     Slain,
 }
 
+/// These creatures have both a synthesized combat voice and a scored part.
+pub(super) const ENCOUNTERS: [Kind; 8] = [
+    Kind::Thornback, Kind::Glasswing, Kind::Bellkeeper, Kind::Elderbloom, Kind::Sunspindle, Kind::Stormcrown, Kind::Moonwake, Kind::Kilnheart,
+];
+
 fn voice(k: Kind, cry: Cry, seed: u32, sr: f32) -> Vec<f32> {
     let (lift, peak) = match cry {
         Cry::Call => (1.0, 0.5),
@@ -650,6 +674,14 @@ fn voice(k: Kind, cry: Cry, seed: u32, sr: f32) -> Vec<f32> {
         Cry::Slain => (0.72, 0.6),
     };
     let seconds = match k {
+        Kind::Moonwake | Kind::Kilnheart if matches!(cry, Cry::Call) => 0.86,
+        // Even a slightly down-pitched toll must clear the hammer strike.
+        // The faster rush, sting and shard warnings end earlier on their own.
+        k if ENCOUNTERS.contains(&k) => match cry {
+            Cry::Call => 0.72,
+            Cry::Wound => 0.23,
+            Cry::Slain => 1.7,
+        },
         Kind::Bramblehart | Kind::Frostfox | Kind::Sailwing | Kind::Ribbonray => 0.9,
         _ => 1.7,
     };
@@ -657,6 +689,14 @@ fn voice(k: Kind, cry: Cry, seed: u32, sr: f32) -> Vec<f32> {
     let tuning = t.r.range(0.92, 1.1);
     let j = tuning * lift;
     match k {
+        Kind::Thornback => return encounters::thornback(t, cry, tuning),
+        Kind::Glasswing => return encounters::glasswing(t, cry, tuning),
+        Kind::Bellkeeper => return encounters::bellkeeper(t, cry, tuning),
+        Kind::Elderbloom => return encounters::elderbloom(t, cry, tuning),
+        Kind::Sunspindle => return encounters::sunspindle(t, cry, tuning),
+        Kind::Stormcrown => return encounters::stormcrown(t, cry, tuning),
+        Kind::Moonwake => return encounters::moonwake(t, cry, tuning),
+        Kind::Kilnheart => return encounters::kilnheart(t, cry, tuning),
         // A fatal strike also plays the wound. Leave the first instant
         // of each final cry clear for that short, sharper sound.
         Kind::Bramblehart => {
@@ -807,6 +847,137 @@ fn voice(k: Kind, cry: Cry, seed: u32, sr: f32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
+    }
+
+    fn register_hz(samples: &[f32], sr: f32) -> f32 {
+        let slope = samples.windows(2).map(|w| (w[1] - w[0]).powi(2)).sum::<f32>();
+        (slope / samples.iter().map(|x| x * x).sum::<f32>()).sqrt() * sr / TAU
+    }
+
+    #[test]
+    fn keeper_warnings_keep_their_gestures_and_finish_before_the_blow() {
+        let bank = every_cue();
+        for sr in [8_000.0, 32_000.0, 48_000.0] {
+            for kind in ENCOUNTERS {
+                let cue = Cue::Voice(kind);
+                assert!(kind.keeper() && kind.traits().hostile && bank.contains(&cue));
+                // Minimum encore wind-up, allowing for the mixer's pitch spread.
+                let lead = match kind {
+                    Kind::Thornback | Kind::Sunspindle => 0.65,
+                    Kind::Glasswing => 0.70,
+                    Kind::Bellkeeper => 0.75,
+                    Kind::Stormcrown => 0.80,
+                    Kind::Elderbloom => 0.85,
+                    Kind::Moonwake | Kind::Kilnheart => 0.95,
+                    _ => unreachable!(),
+                };
+                let check = |wave: &[f32], take| {
+                    assert!(wave.len() as f32 / (sr * 0.965) < lead, "{cue:?} take {take} overruns its tell");
+                    assert!(rms(&wave[..(0.025 * sr) as usize]) > 0.04 && (0.06..0.19).contains(&rms(wave)), "{cue:?} take {take} at {sr}");
+                };
+                for take in 0..takes(cue) {
+                    check(&render(cue, take, sr), take);
+                }
+                // Exercise all three original procedural variations, independently
+                // of the number of performances in the installed adventure pack.
+                for take in 0..3 {
+                    let wave = procedural(cue, take, sr);
+                    check(&wave, take);
+                    let ms = |at: usize| sr as usize * at / 1000;
+                    let level = |a, b| rms(&wave[ms(a)..ms(b)]);
+                    let register = |a, b| register_hz(&wave[ms(a)..ms(b)], sr);
+                    let opening = register(0, 80);
+                    let body = register(250, 345);
+                    let signature = match kind {
+                        Kind::Thornback => level(115, 149) < 0.012 && level(220, 290) > 0.08 && body < 650.0,
+                        Kind::Glasswing => opening > 1500.0 && body > 1200.0 && register(350, 390) > register(160, 200),
+                        Kind::Bellkeeper => body < 340.0 && level(110, 150) > 1.5 * level(250, 345),
+                        Kind::Elderbloom => opening < 500.0 && register(350, 420) > opening * 1.25 && level(250, 345) > 0.1,
+                        Kind::Sunspindle => opening > 690.0 && level(38, 70) < 0.055 && register(350, 420) > 850.0,
+                        Kind::Stormcrown => level(160, 185) < 0.01 && level(510, 590) > 0.06 && body < 600.0,
+                        Kind::Moonwake => opening < 260.0 && register(625, 695) > 1.65 * opening && level(625, 695) > 0.045,
+                        Kind::Kilnheart => {
+                            let gap = level(75, 107);
+                            level(0, 48) > 2.0 * gap && level(133, 170) > 2.0 * gap
+                                && register(520, 624) > 1.12 * register(395, 470) && level(520, 624) > 0.09
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert!(signature, "{cue:?} take {take} at {sr}, opening {opening} Hz, body {body} Hz");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn moonwake_cries_out_high_then_leaves_a_fading_whistle_on_defeat() {
+        for rate in [8_000, 44_100, 48_000] {
+            let sr = rate as f32;
+            let hit = Cue::Wound(Kind::Moonwake);
+            for i in 0..takes(hit) {
+                let wave = render(hit, i, sr);
+                assert!(register_hz(&wave[..rate / 10], sr) > 440.0);
+            }
+            let kill = Cue::Slain(Kind::Moonwake);
+            for i in 0..takes(kill) {
+                let wave = render(kill, i, sr);
+                let chest = &wave[rate / 5..rate / 3];
+                let whistle = &wave[rate * 7 / 5..rate * 3 / 2];
+                assert!(register_hz(chest, sr) < 260.0 && register_hz(whistle, sr) > 680.0, "take {i} at {rate} Hz");
+                assert!((0.02..0.4 * rms(chest)).contains(&rms(whistle)), "take {i} lost the fading whistle at {rate} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn kilnheart_hits_cut_short_and_the_shell_falls_before_the_last_sparks() {
+        for rate in [8_000, 44_100, 48_000] {
+            let sr = rate as f32;
+            let hit = Cue::Wound(Kind::Kilnheart);
+            for i in 0..takes(hit) {
+                let wave = render(hit, i, sr);
+                let (dent, vent) = wave.split_at(rate / 10);
+                assert!(register_hz(dent, sr) > 550.0 && rms(dent) > 3.0 * rms(vent), "hit {i} at {rate} Hz");
+            }
+            let kill = Cue::Slain(Kind::Kilnheart);
+            for i in 0..takes(kill) {
+                let wave = render(kill, i, sr);
+                let impact = &wave[rate * 98 / 100..rate * 11 / 10];
+                let sparks = &wave[rate * 132 / 100..rate * 15 / 10];
+                assert!(rms(impact) > 0.09 && (0.005..0.25 * rms(impact)).contains(&rms(sparks)), "fall {i} at {rate} Hz");
+                assert!(register_hz(sparks, sr) > 1.5 * register_hz(impact, sr), "sparks {i} at {rate} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn keeper_finishes_leave_room_for_every_hit() {
+        let bank = every_cue();
+        for sr in [8_000.0, 48_000.0] {
+            for kind in ENCOUNTERS {
+                let (hit, kill) = (Cue::Wound(kind), Cue::Slain(kind));
+                assert!(bank.contains(&hit) && bank.contains(&kill));
+                assert!(takes(hit) >= 4 && takes(kill) >= 2);
+                let hits: Vec<_> = (0..takes(hit)).map(|i| render(hit, i, sr)).collect();
+                for wound in &hits {
+                    assert!(wound.len() as f32 <= sr * 0.24 && rms(&wound[..(sr * 0.02) as usize]) > 0.07, "{hit:?} at {sr}");
+                }
+                for i in 0..takes(kill) {
+                    let end = render(kill, i, sr);
+                    assert!((0.75..1.8).contains(&(end.len() as f32 / sr)), "{kill:?} take {i} at {sr}");
+                    assert!(end[..(sr * 0.1) as usize].iter().all(|s| s.abs() < 0.001), "{kill:?} masks the strike");
+                    let body = &end[(sr * 0.32) as usize..(sr * 0.6) as usize];
+                    assert!((0.04..0.17).contains(&rms(&end)) && rms(body) > 0.045, "{kill:?} take {i} at {sr} lost its body");
+                    for wound in &hits {
+                        assert!(wound.iter().zip(&end).all(|(a, b)| (a + b).abs() < 0.85), "{kill:?} take {i} at {sr} has no headroom");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn procedural_wildlife_calls_have_separate_registers_and_short_hit_responses() {

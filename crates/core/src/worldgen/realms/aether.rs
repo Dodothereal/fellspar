@@ -34,6 +34,12 @@ fn island(seed: u32, i: i32, j: i32) -> Island {
     Island { x, z, y, radius, hash }
 }
 
+pub(super) fn palace(seed: u32) -> crate::worldgen::ruins::Site {
+    use crate::worldgen::ruins::{Ruin, Site};
+    let Island { x, z, y, hash, .. } = island(seed, -1, 0);
+    Site { x, z, y, hash, kind: Ruin::StarfallPalace }
+}
+
 pub(super) fn site(seed: u32, i: i32, j: i32) -> Option<Site> {
     let Island { x, z, y, hash, .. } = island(seed, i, j);
     let kind = match (i, j) {
@@ -85,7 +91,7 @@ fn satellite(seed: u32, x: i32, z: i32) -> Island {
     Island { x, z, y, radius, hash }
 }
 
-pub(super) fn sample(seed: u32, x: i32, z: i32, step: i32) -> Profile {
+pub(super) fn sample(seed: u32, x: i32, z: i32, step: i32, vigils: bool) -> Profile {
     let (i, j) = ((x + CELL / 2).div_euclid(CELL), (z - OFFSET + CELL / 2).div_euclid(CELL));
     let main = island(seed, i, j);
     let (dx, dz) = (x - main.x, z - main.z);
@@ -115,6 +121,12 @@ pub(super) fn sample(seed: u32, x: i32, z: i32, step: i32) -> Profile {
     // below the skirt and change sides as the camera moved.
     let ribs = if step >= 16 { 0.0 } else { noise(seed, x, z, 5) * (3.0 / step as f32).min(1.0) };
     let edge = (r - dist) + (5.8 * broad + 2.2 * ribs) * (r / 30.0).min(1.0);
+    // Give the square foundation a solid skirt even on the smallest
+    // islands, without moving the old bridge heads or their support chains.
+    let palace = vigils && (i, j) == (-1, 0) && !small;
+    let extent = dx.abs().max(dz.abs());
+    let rim = if palace { 1.0 - smooth(18.0, 25.0, extent as f32) } else { 0.0 };
+    let edge = if rim > 0.0 { edge.max(10.0 * rim - 5.0) } else { edge };
     if edge < 0.0 {
         return p;
     }
@@ -127,7 +139,7 @@ pub(super) fn sample(seed: u32, x: i32, z: i32, step: i32) -> Profile {
     } else if safe {
         0.0
     } else {
-        smooth(10.0, 19.0, dist) * smooth(3.0, 14.0, u.abs().min(v.abs()))
+        (1.0 - rim) * smooth(10.0, 19.0, dist) * smooth(3.0, 14.0, u.abs().min(v.abs()))
     };
     let mound = 4.0 * noise(seed, x, z, 28) + 2.2 * broad + 0.7 * ribs;
     let terraces = (mound / 2.4).round() * 2.0 + 0.25 * mound;
@@ -139,7 +151,7 @@ pub(super) fn sample(seed: u32, x: i32, z: i32, step: i32) -> Profile {
     p.bottom = (a.y - (depth + tip).round() as i32).min(top - 3).max(6);
     p.strata = (broad * 4.0 + ribs * 1.5) as i32;
     let violet = a.hash & 6 == 2 || step <= 4 && broad < -0.5;
-    (p.cap, p.biome) = if !small && open < 0.1 && dx.abs().min(dz.abs()) == 0 {
+    (p.cap, p.biome) = if (palace && extent <= 18) || (!small && open < 0.1 && dx.abs().min(dz.abs()) == 0) {
         (id::MARBLE_TILE, Biome::Highlands)
     } else if small && a.y > LANDING + 60 {
         (id::SNOW_SWARD, Biome::Frostfell)

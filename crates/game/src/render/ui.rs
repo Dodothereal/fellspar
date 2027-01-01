@@ -627,6 +627,14 @@ impl Ui {
         self.items.push(i);
     }
 
+    /// One face of a block, square on. An emblem too fine to read on the
+    /// three small faces of its icon stays legible in a list.
+    pub fn emblem(&mut self, block: u16, r: Rect) {
+        let drop = (0.05 * r.h * self.scale).round().max(1.0) / self.scale;
+        self.rect(Rect { y: r.y + drop, ..r }, ink::BLACK.a(0.5));
+        self.layer(r, reg().tex[block as usize][0] as u32, ink::WHITE);
+    }
+
     /// An item as it looks in a slot: blocks as little models, the rest flat.
     pub fn icon(&mut self, item: u16, r: Rect, alpha: f32) {
         if alpha <= 0.0 || r.w <= 0.0 || r.h <= 0.0 {

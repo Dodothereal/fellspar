@@ -1,6 +1,8 @@
 //! The running world: time, weather, machines, growth and everything alive.
 
+pub mod courts;
 mod population;
+mod relics;
 mod realm;
 pub use realm::Realm;
 
@@ -43,6 +45,9 @@ pub enum Event {
     Picked(Stack),
     ToolBroke,
     Voice { kind: Kind, at: DVec3 },
+    VigilStrike { attack: crate::creature::vigil::Attack, at: DVec3 },
+    VigilBell { at: DVec3 },
+    Drill { at: Pos },
     Wounded { kind: Kind, at: DVec3 },
     Slain { kind: Kind, at: DVec3 },
     Faded { at: DVec3 },
@@ -106,6 +111,8 @@ pub struct Sim {
     pub chart_seen: FxHashSet<(i32, i32)>,
     /// A player marker in this dimension, stored in block coordinates.
     pub pin: Option<(i32, i32)>,
+    pub trial: Option<courts::Trial>,
+    pub siege: Option<courts::Siege>,
     pub(crate) away: Vec<Realm>,
     /// First landing still needs to choose a safe floor. Also saved if the
     /// game closes while the first columns are streaming.
@@ -181,6 +188,8 @@ impl Sim {
             player,
             chart_seen: FxHashSet::default(),
             pin: None,
+            trial: None,
+            siege: None,
             away: Vec::new(),
             landing: false,
             check_landing: false,
@@ -238,6 +247,7 @@ impl Sim {
         }
         self.react();
         self.run_later();
+        self.advance_courts();
         self.grow();
         self.run_machines();
         self.live();
@@ -247,6 +257,7 @@ impl Sim {
             self.populate();
         }
         if self.player.endure(DT as f32) {
+            if self.player.dead { self.abandon_court(); }
             self.events.push(if self.player.dead { Event::Died } else { Event::Hurt });
         }
         if self.tick.is_multiple_of(5) {
@@ -669,6 +680,9 @@ impl Sim {
     }
 
     fn live(&mut self) {
+        // Keep guards, the keeper and both sides' projectiles on the same
+        // clock while a checkpoint or portal restores the arena.
+        if self.siege_loading() { return; }
         if self.tick.is_multiple_of(8) && self.creatures.iter().any(|c| c.kind.traits().hostile) {
             self.flow.rebuild_if_changed(&self.world, self.player.pos);
         }
@@ -693,12 +707,32 @@ impl Sim {
                         self.events.push(if self.player.dead { Event::Died } else { Event::Hurt });
                     }
                 }
+                Deed::Volley { kind, from, vel } => {
+                    let yaw = vel.x.atan2(-vel.z) as f32;
+                    let pitch = vel.y.atan2(vel.x.hypot(vel.z)) as f32;
+                    self.creatures.push(Creature {
+                        vel, yaw, last_yaw: yaw, pitch, volley: Some(kind),
+                        ..Creature::new(Kind::Barb, from, birth_seed(from, self.tick))
+                    });
+                    use crate::creature::vigil::Attack;
+                    // A fan of shards makes a single sound at release.
+                    if !self.events.iter().rev().take(2).any(|e| matches!(e,
+                        Event::Shot { at } | Event::VigilStrike { attack: Attack::Shards, at } if *at == from
+                    )) {
+                        self.events.push(if kind == Kind::Glasswing {
+                            Event::VigilStrike { attack: Attack::Shards, at: from }
+                        } else {
+                            Event::Shot { at: from }
+                        });
+                    }
+                }
                 Deed::Throw { from, vel } => {
                     let seed = birth_seed(from, self.tick);
                     self.creatures.push(Creature { vel, ..Creature::new(Kind::Barb, from, seed) });
                     self.events.push(Event::Shot { at: from });
                 }
                 Deed::Voice { kind, at } => self.events.push(Event::Voice { kind, at }),
+                Deed::VigilStrike { attack, at } => self.events.push(Event::VigilStrike { attack, at }),
                 Deed::Fade { at } => self.events.push(Event::Faded { at }),
                 Deed::Slam { at } => self.events.push(Event::Slam { at }),
                 Deed::Pierce { target, power, push } => {
@@ -708,8 +742,12 @@ impl Sim {
                 Deed::Land { at, state } => self.come_to_rest(at, state),
             }
         }
-        // Collect what the player is standing on.
-        if !self.player.dead {
+        // Keep projectile target indices stable until the last deed, then
+        // discard a failed attempt before awarding any simultaneous kills.
+        if self.player.dead {
+            self.abandon_court();
+        } else {
+            // Collect what the player is standing on.
             let mid = self.player.pos + DVec3::Y * 0.8;
             for c in &mut self.creatures {
                 if c.kind == Kind::Drop && c.age > 0.6 && !c.dead && (c.pos - mid).length_squared() < 1.7 {
@@ -727,15 +765,24 @@ impl Sim {
 
     fn reap(&mut self) {
         let mut spoils = Vec::new();
+        let mut settled = false;
         for c in &mut self.creatures {
             if c.dead && c.kind.is_living() && c.health <= 0.0 && c.hurt > 0.0 {
                 self.events.push(Event::Slain { kind: c.kind, at: c.pos });
+                if c.vigil.as_ref().is_some_and(|d| d.bound) {
+                    self.player.journal.victory(c);
+                    if c.kind == Kind::Kilnheart && let Some(siege) = self.siege.take() {
+                        let best = &mut self.player.journal.siege_best;
+                        *best = Some(best.map_or(siege.ticks, |t| t.min(siege.ticks)));
+                    }
+                    settled = true;
+                }
                 for s in c.spoils() {
                     spoils.push((s, c.pos + DVec3::Y * 0.4));
                 }
             }
         }
-        self.creatures.retain(|c| !c.dead);
+        self.creatures.retain(|c| !c.dead && !(settled && c.volley.is_some()));
         for (s, at) in spoils {
             self.spill(s, at);
         }
@@ -755,7 +802,7 @@ impl Sim {
     /// An attack between ticks can be followed immediately by a save or a
     /// crossing. Turn the kill into ordinary drops before either can happen.
     pub fn wound(&mut self, i: usize, power: f32, push: DVec3, from: DVec3) {
-        if self.apply_wound(i, power, push, from) {
+        if !self.siege_loading() && self.apply_wound(i, power, push, from) {
             self.reap();
         }
     }
@@ -842,7 +889,7 @@ impl Sim {
     /// Use a block pick taken from this same player/world state, so the HUD and
     /// outline share one ray without letting attacks use stale results.
     pub fn creature_at(&self, block: Option<&Hit>) -> Option<usize> {
-        let limit = block.map_or(4.2, |h| h.distance.min(4.2));
+        let limit = self.melee_limit(block);
         let (eye, d) = (self.player.eye(), self.player.look() * limit);
         let mut best: Option<(f64, usize)> = None;
         for (i, c) in self.creatures.iter().enumerate() {
@@ -860,7 +907,7 @@ impl Sim {
 
     /// Primary button. `fresh` is true on the first frame it goes down.
     pub fn strike(&mut self, dt: f32, fresh: bool) {
-        if self.player.dead {
+        if self.player.dead || self.siege_loading() {
             return;
         }
         let target = self.target();
@@ -875,7 +922,7 @@ impl Sim {
             let falling = !self.player.contact.floor && self.player.vel.y < -1.0;
             let power = item::attack_power(&held) * if falling { 1.4 } else { 1.0 };
             let push = self.player.look().with_y(0.0).normalize_or_zero() * 7.0 + DVec3::Y * 3.8;
-            self.wound(i, power, push, self.player.pos);
+            self.melee(i, target.as_ref(), power, push);
             self.use_up();
             self.player.exhaust(0.05);
             return;
@@ -883,7 +930,8 @@ impl Sim {
         // A miss still moves the arm, without consuming food, durability
         // or a combat cooldown. Mining starts on this very same frame.
         if fresh { self.events.push(Event::Swung); }
-        let Some(h) = target else {
+        // A column awaiting lighting can be picked but rejects edits.
+        let Some(h) = target.filter(|h| self.world.ready(h.block[0], h.block[2])) else {
             self.mining = None;
             return;
         };
@@ -915,7 +963,12 @@ impl Sim {
         self.player.exhaust(work * 0.02);
         let before = (m.done * time / 0.22) as i32;
         let done = m.done + dt / time.max(1e-3);
-        if (done * time / 0.22) as i32 != before {
+        let chip = (done * time / 0.22) as i32 != before;
+        // One motor, even when the face cuts nine blocks or the tool breaks.
+        if held.id == it::EMBER_DRILL && work > 0.0 && (m.done == 0.0 || chip || done >= 1.0) {
+            self.events.push(Event::Drill { at: p });
+        }
+        if chip {
             self.events.push(Event::Dug { at: p, face: h.face, state: s });
         }
         if done >= 1.0 {
@@ -924,6 +977,9 @@ impl Sim {
             if reg().def(s).hardness > 0.0 {
                 self.use_up();
                 self.player.exhaust(0.01);
+                if held.id == it::EMBER_DRILL && !self.player.sneaking {
+                    self.drill_face(p, s, h.face);
+                }
             }
         } else {
             self.mining = Some(Mining { done, ..m });
@@ -982,6 +1038,12 @@ impl Sim {
 
     /// Secondary button. Returns a machine position when one was opened.
     pub fn interact(&mut self) -> Option<Pos> {
+        self.use_button(true)
+    }
+
+    /// Instrument keys are edge-triggered. Holding a mouse button while
+    /// listening must not enter a second note or keep resetting the puzzle.
+    pub fn use_button(&mut self, fresh: bool) -> Option<Pos> {
         if self.player.dead || self.busy > 0.0 {
             return None;
         }
@@ -989,6 +1051,11 @@ impl Sim {
         let hit = self.target();
         if let Some(h) = hit {
             let p = (h.block[0], h.block[1], h.block[2]);
+            if !self.player.sneaking && !fresh && matches!(id_of(self.world.get(p.0, p.1, p.2)),
+                id::GRAMOPHONE | id::VIGIL_BELL | id::RELIQUARY | id::NOTE_AMBER..=id::STAR_LIT)
+            {
+                return None;
+            }
             if !self.player.sneaking
                 && let Some(r) = self.touch(p) {
                 self.busy = 0.22;
@@ -1150,24 +1217,24 @@ impl Sim {
 
     /// Release a drawn bow. `pull` is 0..1.
     pub fn loose(&mut self, pull: f32) {
-        if self.player.dead || pull < 0.15 || !matches!(self.player.holding().def().does, Use::Bow) {
+        if self.player.dead || self.siege_loading() || pull < 0.15 || !matches!(self.player.holding().def().does, Use::Bow) {
             return;
         }
-        if self.player.mode == Mode::Wander && self.player.pack.remove(it::ARROW, 1) == 0 {
+        if !self.take_arrow() {
             self.events.push(Event::Say("No arrows left."));
             return;
         }
         let at = self.player.eye() + self.player.look() * 0.4 - DVec3::Y * 0.08;
         let vel = self.player.look() * (10.0 + 30.0 * pull as f64) + self.player.vel * 0.4;
-        // The renderer can see the arrow before its first physics tick.
-        // Its first two poses must start along the shot, not a random yaw.
-        let yaw = vel.x.atan2(-vel.z) as f32;
-        let pitch = vel.y.atan2(vel.x.hypot(vel.z)) as f32;
-        let c = Creature {
-            vel, last_vel: vel.as_vec3(), yaw, last_yaw: yaw, pitch, friendly: true,
-            ..Creature::new(Kind::Arrow, at, birth_seed(at, self.tick))
-        };
-        self.creatures.push(c);
+        self.shoot(at, vel);
+        if self.player.holding().id == it::PRISM_BOW {
+            // Use the bow's right vector even when firing vertically.
+            let (sin, cos) = (self.player.yaw as f64).sin_cos();
+            let right = DVec3::new(cos, 0.0, sin);
+            for side in [-1.0, 1.0] {
+                self.shoot(at, vel * 0.985 + right * (vel.length() * 0.165 * side));
+            }
+        }
         self.use_up();
         self.player.exhaust(0.04 * pull);
         self.events.push(Event::Shot { at });
@@ -1178,6 +1245,10 @@ impl Sim {
         let s = self.world.get(p.0, p.1, p.2);
         let m = meta_of(s);
         match id_of(s) {
+            b @ (id::VIGIL_BELL | id::RELIQUARY | id::NOTE_AMBER..=id::STAR_LIT) => {
+                self.court_action(p, b);
+                Some(None)
+            }
             id::DOOR => {
                 let base = if m & 8 != 0 { (p.0, p.1 - 1, p.2) } else { p };
                 for q in [base, (base.0, base.1 + 1, base.2)] {
@@ -1236,7 +1307,7 @@ impl Sim {
                 self.machines.entry(p).or_insert_with(|| Machine::Kiln { slots: Inventory::with_size(3), burn: 0.0, burn_max: 1.0, done: 0.0 });
                 Some(Some(p))
             }
-            id::WORKBENCH | id::ANVIL | id::LOOM => Some(Some(p)),
+            id::GRAMOPHONE | id::WORKBENCH | id::ANVIL | id::LOOM => Some(Some(p)),
             id::WAYSTONE | id::WAYSTONE_TOP => {
                 let base = if id_of(s) == id::WAYSTONE_TOP { (p.0, p.1 - 1, p.2) } else { p };
                 self.machines.entry(base).or_insert_with(|| Machine::Waystone(waystone_name(base)));
@@ -1449,8 +1520,11 @@ impl Sim {
         self.events.push(Event::Landed { drop });
         let below = self.player.pos.floor().as_ivec3();
         let soft = matches!(id_of(self.world.get(below.x, below.y - 1, below.z)), id::THATCH | id::SNOW | id::LUMEN_CAP) || reg().flags(self.world.get(below.x, below.y - 1, below.z)) & block::F_LEAVES != 0;
-        let hurt = (drop - if soft { 9.0 } else { 3.6 }) as f32;
+        let gift = if self.player.journal.cleared(crate::worldgen::ruins::Ruin::LanternAscent) { 4.0 } else { 0.0 };
+        let boots = if self.player.gale_boots() { 8.0 } else { 0.0 };
+        let hurt = (drop - gift - boots - if soft { 9.0 } else { 3.6 }) as f32;
         if hurt > 0.0 && self.player.harm(hurt, false) {
+            if self.player.dead { self.abandon_court(); }
             self.events.push(if self.player.dead { Event::Died } else { Event::Hurt });
         }
     }
@@ -1458,6 +1532,7 @@ impl Sim {
     /// Scatter the pack and equipment. Recovery markers follow actual drops:
     /// items may slide, fall, burn or be picked up one pile at a time.
     pub fn fall_apart(&mut self) {
+        self.abandon_court();
         for slot in 0..self.player.pack.slots.len() {
             let item = std::mem::take(&mut self.player.pack.slots[slot]);
             self.lose(item);

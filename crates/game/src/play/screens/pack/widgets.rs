@@ -188,6 +188,21 @@ pub(super) fn describe(s: Stack) -> Vec<(String, Ink)> {
         },
         _ => {}
     }
+    let ability = match s.id {
+        it::BRIAR_CLEAVER => "Swings cut through nearby foes in a wide arc.",
+        it::PRISM_BOW => "Loose three shafts for the cost of one.",
+        it::CHIME_MAUL => "The impact repels foes within four blocks.",
+        it::BLOOM_REAPER => "Restore one health per hit on a hostile.",
+        it::SOLAR_LANCE => "Pierce a line of foes up to seven blocks away.",
+        it::STAR_MANTLE => "Hold jump while falling to glide. Steer to soar.",
+        it::GALE_BOOTS => "Jump again in the air. Softens long falls.",
+        it::EMBER_DRILL => "Cuts a 3x3 face. Crouch for one block.",
+        id::VIGIL_BELL => "Press J to choose a keeper for your bell.",
+        id::RELIQUARY => "Seek the six hidden seals in the courts.",
+        id::THORN_CREST..=id::STORM_CREST | id::MOON_CREST => "Craft, display or hold at the bell for an encore.",
+        _ => "",
+    };
+    if !ability.is_empty() { v.push((ability.into(), ink::TIDE)); }
     if d.wear > 0 {
         v.push((format!("{} / {} uses left", d.wear.saturating_sub(s.wear), d.wear), ink::MUTED));
     }

@@ -74,6 +74,11 @@ pub(super) fn bend(hip: Vec3, ankle: Vec3, reach: f32) -> Vec3 {
 
 /// Span two moving joints with a single box.
 pub(super) fn limb(s: &mut Stage, a: Vec3, b: Vec3, width: f32, depth: f32, layer: u32, tint: u32) {
+    span(s, a, b, width, depth, |s, size| s.cube(O, size, layer, tint));
+}
+
+/// The frame of a limb, for a caller with its own surface.
+pub(super) fn span(s: &mut Stage, a: Vec3, b: Vec3, width: f32, depth: f32, part: impl FnOnce(&mut Stage, Vec3)) {
     let v = a - b;
     let mut length = v.length();
     // Shortest rotation from +Y, written directly as box axes.
@@ -93,7 +98,7 @@ pub(super) fn limb(s: &mut Stage, a: Vec3, b: Vec3, width: f32, depth: f32, laye
     }
     let parent = s.at;
     s.at = parent * Mat4::from_cols(x.extend(0.0), d.extend(0.0), z.extend(0.0), (a - d * (0.5 * length)).extend(1.0));
-    s.cube(O, vec3(width, length, depth), layer, tint);
+    part(s, vec3(width, length, depth));
     s.at = parent;
 }
 

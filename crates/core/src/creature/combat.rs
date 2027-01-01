@@ -5,6 +5,10 @@ use crate::noise::smooth;
 use crate::physics;
 use glam::{Quat, Vec3, dvec3, vec3};
 
+pub(super) const PROJECTILE_GRAVITY: f64 = 14.0;
+pub(super) const PROJECTILE_DRAG: f64 = 0.12;
+pub(super) const PLAYER_HIT_RADIUS: f64 = 0.45;
+
 pub(super) fn box_entry(p: DVec3, d: DVec3, lo: DVec3, hi: DVec3) -> Option<f64> {
     let (mut near, mut far) = (0.0f64, 1.0f64);
     for a in 0..3 {
@@ -27,7 +31,7 @@ pub(super) fn box_entry(p: DVec3, d: DVec3, lo: DVec3, hi: DVec3) -> Option<f64>
 
 /// A short strike must pass through real gaps. A selection ray would also
 /// stop at non-solid grass, and a visibility test lets blows through glass.
-pub(super) fn can_strike(w: &World, from: DVec3, to: DVec3) -> bool {
+pub(crate) fn can_strike(w: &World, from: DVec3, to: DVec3) -> bool {
     let lo = from.min(to).floor().as_ivec3();
     let hi = from.max(to).floor().as_ivec3();
     for z in lo.z..=hi.z {
@@ -170,7 +174,7 @@ fn player_entry(p: DVec3, d: DVec3, player: DVec3) -> Option<f64> {
         far = far.min(t0.max(t1));
     }
     let a = d.x * d.x + d.z * d.z;
-    let c = r.x * r.x + r.z * r.z - 0.45 * 0.45;
+    let c = r.x * r.x + r.z * r.z - PLAYER_HIT_RADIUS * PLAYER_HIT_RADIUS;
     if a == 0.0 {
         if c > 0.0 {
             return None;
@@ -202,8 +206,8 @@ impl Creature {
         if self.contact.floor {
             return;
         }
-        self.vel.y -= 14.0 * s.dt;
-        self.vel *= 1.0 - 0.12 * s.dt;
+        self.vel.y -= PROJECTILE_GRAVITY * s.dt;
+        self.vel *= 1.0 - PROJECTILE_DRAG * s.dt;
         let d = self.vel * s.dt;
         let len = d.length();
         if len < 1e-9 {

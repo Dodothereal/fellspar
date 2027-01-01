@@ -39,6 +39,7 @@ impl Audio {
             rate: 1.0,
             sample_rate: sr,
             last_call: None,
+            last_drill: None,
         };
         (audio, move |out| mixer.fill(out, 2))
     }
@@ -71,6 +72,11 @@ fn loaded_foley_is_audible_in_the_shared_bank() {
         (Cue::Equip, "equip"),
         (Cue::Swing, "blade"),
         (Cue::Shot, "bow"),
+        (Cue::Hurt, "hurt"),
+        (Cue::Warp, "warp"),
+        (Cue::Slash, "slash"),
+        (Cue::Satchel, "inventory"),
+        (Cue::Break(Sound::Stone), "rubble"),
     ] {
         let takes = audio.bank[&cue].get().unwrap();
         let count = foley::count(family);
@@ -211,6 +217,162 @@ fn mix_sliders_isolate_foley_weather_and_music_including_reflections() {
         assert!((full[i] - (fx[i] + air[i] + score[i])).abs() < 1e-6);
         assert!((balanced[i] - (fx[i] * 0.25 + air[i] * 0.75 + score[i])).abs() < 1e-6);
     }
+}
+
+#[test]
+fn keeper_score_follows_music_levels_and_ignores_repeated_frame_updates() {
+    let render = |keeper, music, effects, repeated| {
+        let (mut audio, mut mix) = Audio::offscreen();
+        audio.mix_levels(1.0, music, effects, 0.0, false);
+        audio.air(Air { cave: 0.7, ..Air::default() }, Mood::Night);
+        audio.encounter(keeper);
+        let mut out = vec![0.0; 48_000 * 4];
+        if repeated {
+            for block in out.chunks_mut(1024) {
+                audio.encounter(keeper);
+                mix(block);
+            }
+        } else {
+            mix(&mut out);
+        }
+        audio.levels(1.0, music, true);
+        let mut tail = [0.0; 16_000];
+        mix(&mut tail);
+        assert!(tail[13_000..].iter().all(|&x| x == 0.0));
+        out
+    };
+    let active = Some(Kind::Sunspindle);
+    let full = render(active, 1.0, 0.0, false);
+    assert!(full.iter().any(|x| x.abs() > 0.025));
+    assert!(full == render(active, 1.0, 0.0, true));
+    let quiet = render(active, 0.25, 0.0, false);
+    assert!(full.iter().zip(quiet).all(|(&x, y)| (0.25 * x - y).abs() < 1e-6));
+    // Both the dry motif and its reflections belong to music. Ordinary
+    // hostiles must also leave the opening night rest alone.
+    for silent in [render(active, 0.0, 1.0, true), render(Some(Kind::Gloam), 1.0, 1.0, true), render(None, 1.0, 1.0, false)] {
+        assert!(silent.iter().all(|&v| v == 0.0));
+    }
+}
+
+#[test]
+fn adventure_bank_preserves_recording_speed_and_leaves_room_for_the_fleet() {
+    let (mut audio, _mix) = Audio::offscreen();
+    let (send, recv) = sync_channel(PENDING);
+    audio.send = send;
+    let mut bytes = 0;
+    let mut count = 0;
+    for cue in synth::every_cue() {
+        if adventure_rate(cue, audio.sample_rate).is_none() { continue; }
+        let takes = audio.bank[&cue].get().unwrap();
+        bytes += takes.iter().map(|t| std::mem::size_of_val(&**t)).sum::<usize>();
+        count += takes.len();
+        audio.play(cue, 1.0, 0.0, 1.0);
+        let voice = recv.try_recv().unwrap();
+        let speed = voice.rate * audio.sample_rate / 32_000.0;
+        if matches!(cue, Cue::Voice(_)) {
+            assert!((0.964..1.036).contains(&speed));
+        } else {
+            assert!((speed - 1.0).abs() < 1e-5, "{cue:?} plays at {speed}");
+        }
+        assert_eq!(adventure_rate(cue, 22_050.0), Some(22_050.0));
+    }
+    // 43 performances plus a separate death response for each keeper take.
+    assert_eq!(count, 59);
+    assert!(bytes < 8 * 1024 * 1024, "adventure recordings use {bytes} bytes");
+}
+
+#[test]
+fn crest_and_pickup_cut_through_the_defeat_and_score() {
+    let render = |win, pick| {
+        let (mut audio, mut mix) = Audio::offscreen();
+        audio.dimension(Dimension::Cinder);
+        audio.mix_levels(1.0, 1.0, 1.0, 0.0, false);
+        audio.air(Air { cave: 0.9, ..Air::default() }, Mood::Danger);
+        audio.encounter(Some(Kind::Kilnheart));
+        let mut out = vec![0.0; 96_000];
+        mix(&mut out);
+        audio.encounter(None);
+        audio.play(Cue::Wound(Kind::Kilnheart), 0.9, 0.3, 1.0);
+        audio.play(Cue::Slain(Kind::Kilnheart), 0.9, 0.3, 1.0);
+        if win { audio.play(Cue::Adventure(Adventure::Crest), 0.92, 0.0, 1.0); }
+        mix(&mut out[..57_600]); // A drop can be collected after 600 ms.
+        if pick { audio.play(Cue::Pick, 0.8, 0.0, 1.0); }
+        mix(&mut out[57_600..]);
+        out
+    };
+    let plain = render(false, false);
+    let crest = render(true, false);
+    let full = render(true, true);
+    let change = |a: &[f32], b: &[f32], start: usize| {
+        let sum = a[start..].iter().zip(&b[start..]).take(9600).map(|(x, y)| (x - y).powi(2)).sum::<f32>();
+        (sum / 9600.0).sqrt()
+    };
+    assert!(change(&plain, &crest, 0) < 0.001);
+    assert!(change(&plain, &crest, 36_480) > 0.024);
+    assert!(change(&crest, &full, 57_600) > 0.012);
+    assert!(full.iter().all(|x| x.is_finite() && x.abs() < 0.94));
+}
+
+#[test]
+fn drill_cuts_do_not_stack_or_mute_combat_feedback() {
+    let (mut audio, mut mix) = Audio::offscreen();
+    let drill = Cue::Adventure(Adventure::Drill);
+    let (send, recv) = sync_channel(PENDING);
+    audio.send = send;
+    let mut motors = Vec::new();
+    let mut chip = vec![0.0; 2 * 10_560];
+    for _ in 0..3 {
+        for _ in 0..9 {
+            audio.play(drill, 1.0, 0.0, 1.0);
+        }
+        let motor = recv.try_recv().unwrap();
+        assert!(motors.iter().all(|other| !Arc::ptr_eq(other, &motor.data)));
+        motors.push(motor.data);
+        assert!(recv.try_recv().is_err());
+        mix(&mut chip); // one 220 ms mining chip
+        audio.play(drill, 1.0, 0.0, 1.0);
+        assert!(recv.try_recv().is_err());
+        audio.play(Cue::Voice(Kind::Kilnheart), 1.0, 0.0, 1.0);
+        assert!(recv.try_recv().is_ok());
+        mix(&mut chip);
+    }
+}
+
+#[test]
+fn ember_siege_prelude_continues_through_kilnhearts_arrival() {
+    // The waves have no keeper entity or boss cues yet. Only the encounter
+    // dial tells the composer this is a siege rather than an ordinary cave.
+    const WAVES: usize = 48_000 * 3; // 1.5 seconds of interleaved stereo
+    let render = |keeper, prelude: bool, music| {
+        let (mut audio, mut mix) = Audio::offscreen();
+        audio.dimension(Dimension::Cinder);
+        audio.mix_levels(1.0, music, 0.0, 0.0, false);
+        let air = Air { cave: 0.85, ..Air::default() };
+        audio.air(air, if prelude { Mood::Deep } else { Mood::Danger });
+        audio.encounter(keeper);
+        let mut out = vec![0.0; WAVES * 2];
+        if prelude {
+            let (waves, boss) = out.split_at_mut(WAVES);
+            for block in waves.chunks_mut(1024) {
+                audio.encounter(keeper);
+                mix(block);
+            }
+            audio.air(air, Mood::Danger);
+            audio.encounter(keeper);
+            mix(boss);
+        } else {
+            // Uninterrupted reference, with no subsequent dial updates.
+            mix(&mut out);
+        }
+        out
+    };
+    let siege = Some(Kind::Kilnheart);
+    let prelude = render(siege, true, 1.0);
+    let ordinary = render(None, false, 1.0);
+    assert!(prelude[..WAVES].iter().any(|x| x.abs() > 0.025));
+    assert!(prelude[..WAVES].iter().zip(ordinary).any(|(x, y)| (x - y).abs() > 0.025));
+    assert!(prelude == render(siege, false, 1.0));
+    assert!(render(siege, true, 0.0).iter().all(|&v| v == 0.0));
 }
 
 #[test]

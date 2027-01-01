@@ -4,6 +4,7 @@
 mod boathouse;
 mod shallows;
 mod tide;
+mod vigils;
 
 use super::*;
 use std::io::Write;

@@ -186,6 +186,15 @@ items! {
     PAIL => "Pail", Use::Pail(id::AIR), 16, 0;
     PAIL_WATER => "Pail of Water", Use::Pail(id::WATER), 1, 0;
     PAIL_EMBER => "Pail of Emberflow", Use::Pail(id::EMBERFLOW), 1, 0;
+
+    BRIAR_CLEAVER => "Briar Cleaver", tool(Axe, 4), 1, 1400;
+    PRISM_BOW => "Prism Bow", Use::Bow, 1, 800;
+    CHIME_MAUL => "Chime Maul", tool(Pick, 4), 1, 1800;
+    BLOOM_REAPER => "Bloom Reaper", tool(Sickle, 5), 1, 2800;
+    SOLAR_LANCE => "Solar Lance", tool(Blade, 5), 1, 3000;
+    GALE_BOOTS => "Gale Boots", wear(Boots, 0.17), 1, 1800;
+    STAR_MANTLE => "Star Mantle", wear(Coat, 0.33), 1, 2400;
+    EMBER_DRILL => "Ember Drill", tool(Pick, 5), 1, 5400;
 }
 
 pub struct ItemRegistry {
@@ -246,6 +255,13 @@ pub fn tier_speed(tier: u8) -> f32 {
 pub fn attack_power(s: &Stack) -> f32 {
     if s.is_empty() {
         return 1.5;
+    }
+    match s.id {
+        it::BRIAR_CLEAVER => return 10.0,
+        it::CHIME_MAUL => return 9.0,
+        it::BLOOM_REAPER => return 11.0,
+        it::SOLAR_LANCE => return 14.0,
+        _ => {}
     }
     match s.def().does {
         Use::Tool { tool: Tool::Blade, tier } => 3.0 + tier as f32 * 1.9,

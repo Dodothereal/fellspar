@@ -8,6 +8,8 @@
 use crate::tex::Tex;
 use std::sync::LazyLock;
 
+mod gramophone;
+
 pub type State = u16;
 pub const ID_BITS: u16 = 10;
 pub const ID_MASK: u16 = (1 << ID_BITS) - 1;
@@ -67,6 +69,9 @@ pub enum Model {
     Logic,
     PusherHead,
     Cell,
+    Bell,
+    Reliquary,
+    Gramophone,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -503,9 +508,38 @@ blocks! {
     ROSE_BRICK => rock("Rose Brick", T::RoseBrick, 2.4, 0),
 }
 
+// Bell courts. Keep the whole set byte-sized for generated columns.
+blocks! {
+    courts, 238;
+    VIGIL_BELL => model("Vigil Bell", Model::Bell, T::Bell).hard(3.0).tool(Tool::Pick, 0).sound(Sound::Metal).emit(15, 10, 4),
+    RELIQUARY => model("Hidden Reliquary", Model::Reliquary, T::Reliquary).hard(2.0).tool(Tool::Pick, 0).sound(Sound::Crystal).emit(7, 15, 13),
+
+    THORN_CREST => crest("Thornback Crest", T::ThornCrest, [10, 14, 4]),
+    GLASS_CREST => crest("Glasswing Crest", T::GlassCrest, [15, 6, 12]),
+    CHIME_CREST => crest("Bellkeeper Crest", T::ChimeCrest, [15, 7, 2]),
+    BLOOM_CREST => crest("Elderbloom Crest", T::BloomCrest, [8, 15, 10]),
+    SUN_CREST => crest("Sunspindle Crest", T::SunCrest, [15, 13, 4]),
+    STORM_CREST => crest("Stormcrown Crest", T::StormCrest, [5, 10, 15]),
+
+    NOTE_AMBER => crest("Amber Songstone", T::NoteAmber, [15, 10, 1]),
+    NOTE_CYAN => crest("Cyan Songstone", T::NoteCyan, [2, 13, 15]),
+    NOTE_ROSE => crest("Rose Songstone", T::NoteRose, [15, 3, 10]),
+    NOTE_GREEN => crest("Green Songstone", T::NoteGreen, [6, 15, 4]),
+    STAR_DARK => crest("Unlit Star", T::StarDark, [1, 2, 4]),
+    STAR_LIT => crest("Lit Star", T::StarLit, [14, 13, 8]),
+    MOON_CREST => crest("Moonwake Crest", T::MoonCrest, [10, 7, 15]),
+    KILN_CREST => crest("Kilnheart Crest", T::KilnCrest, [15, 7, 2]),
+    GRAMOPHONE => model("Gramophone", Model::Gramophone, T::GramophoneCase).top(T::GramophoneDeck).front(T::GramophoneFront)
+        .hard(1.8).tool(Tool::Axe, 0).sound(Sound::Wood).floor(),
+}
+
+fn crest(name: &str, face: Tex, [r, g, b]: [u8; 3]) -> BlockDef {
+    rock(name, face, 1.8, 0).sound(Sound::Crystal).emit(r, g, b)
+}
+
 /// Numeric ids of the hand-written blocks.
 pub mod id {
-    pub use super::{houses::*, original::*, wilds::*};
+    pub use super::{courts::*, houses::*, original::*, wilds::*};
 }
 
 /// Turf blocks occur in two save-stable groups separated by the original shapes.
@@ -605,6 +639,7 @@ impl Registry {
             (id::AIR, original::defs(), CARVABLE),
             (id::LIME_PLASTER, houses::defs(), HOUSE_CARVABLE),
             (id::HEATHER_SWARD, wilds::defs(), &[]),
+            (id::VIGIL_BELL, courts::defs(), &[]),
         ] {
             assert_eq!(defs.len(), first as usize, "block group would renumber existing IDs");
             defs.extend(group);
@@ -745,26 +780,35 @@ pub struct Cuboid {
     pub tex: [u16; 6],
 }
 
-/// Fixed-capacity list so that model lookup never allocates.
+/// Ordinary models fit inline. Detailed furniture can borrow a complete
+/// precomputed orientation without increasing the inline array or allocating.
 #[derive(Clone, Copy)]
-pub struct Cuboids {
-    len: usize,
-    items: [Cuboid; 8],
+pub struct Cuboids(Parts);
+
+#[derive(Clone, Copy)]
+enum Parts {
+    Inline { len: u8, items: [Cuboid; 8] },
+    Fixed(&'static [Cuboid]),
 }
 
 impl Cuboids {
     const EMPTY: Cuboid = Cuboid { min: [0; 3], max: [0; 3], tex: [0; 6] };
     pub fn new() -> Self {
-        Cuboids { len: 0, items: [Self::EMPTY; 8] }
+        Self(Parts::Inline { len: 0, items: [Self::EMPTY; 8] })
     }
     pub fn push(&mut self, min: [i8; 3], max: [i8; 3], tex: [u16; 6]) {
-        if self.len < 8 {
-            self.items[self.len] = Cuboid { min, max, tex };
-            self.len += 1;
+        if let Parts::Inline { len, items } = &mut self.0
+            && let Some(part) = items.get_mut(*len as usize)
+        {
+            *part = Cuboid { min, max, tex };
+            *len += 1;
         }
     }
     pub fn as_slice(&self) -> &[Cuboid] {
-        &self.items[..self.len]
+        match &self.0 {
+            Parts::Inline { len, items } => &items[..*len as usize],
+            Parts::Fixed(items) => items,
+        }
     }
 }
 
@@ -990,6 +1034,24 @@ pub fn cuboids(s: State, joins: u8) -> Cuboids {
                     b[axis] = 8;
                 }
                 out.push(a, b, all(Tex::IronPlate));
+            }
+            Model::Gramophone => return gramophone::model(m),
+            Model::Bell => {
+                let gold = all(Tex::SunmetalPlate);
+                out.push([0, 0, 0], [8, 1, 8], all(Tex::BasaltPillarEnd));
+                out.push([1, 1, 1], [7, 2, 7], gold);
+                out.push([0, 2, 0], [8, 3, 8], t);
+                out.push([1, 3, 1], [7, 6, 7], t);
+                out.push([2, 6, 2], [6, 7, 6], gold);
+                out.push([3, 7, 3], [5, 8, 5], all(Tex::LanternWarm));
+            }
+            Model::Reliquary => {
+                let metal = all(Tex::CopperPatina);
+                out.push([0, 0, 0], [8, 1, 8], metal);
+                out.push([1, 1, 1], [7, 2, 7], all(Tex::WaystoneBase));
+                out.push([2, 2, 2], [6, 3, 6], metal);
+                out.push([1, 3, 1], [7, 7, 7], t);
+                out.push([3, 7, 3], [5, 8, 5], all(Tex::CrystalCyan));
             }
             Model::Cell => {
                 out.push([1, 0, 1], [7, 1, 7], all(Tex::CopperPlate));

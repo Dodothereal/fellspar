@@ -1,11 +1,12 @@
 //! A world being played: the simulation plus everything needed to show it.
 
+mod courts;
 mod motion;
 mod soundscape;
 
 use super::particles::Particles;
 use super::settings::Settings;
-use crate::audio::{Air, Audio, Cue, music::Mood};
+use crate::audio::{Adventure, Air, Audio, Cue, music::Mood};
 use crate::models::{self, HandPose, Pose};
 use crate::paint::{items::Skin, skin_layer};
 use crate::render::Scene;
@@ -42,6 +43,9 @@ pub struct Session {
     pub particles: Particles,
     move_left: f64,
     pub(super) jump_queued: bool,
+    /// Only a live session has a needle on a record.
+    pub(crate) disc: usize,
+    pub(crate) playing: Option<(fellspar_core::resonance::Pos, usize)>,
     tick_left: f64,
     hands: motion::Hands,
     motion: motion::Motion,
@@ -131,6 +135,8 @@ impl Session {
             particles: Particles::default(),
             move_left: 0.0,
             jump_queued: false,
+            disc: 0,
+            playing: None,
             tick_left: 0.0,
             hands: motion::Hands::new(in_hand),
             motion: motion::Motion::default(),
@@ -234,6 +240,10 @@ impl Session {
         let mut sim = Sim::new(world, Player::new(start, Mode::Shape));
         sim.days = 0.36;
         Session::assemble(sim, None, String::new(), seed, set, true)
+    }
+
+    pub(super) fn cold(&self) -> bool {
+        self.here.is_some_and(|b| b.cold())
     }
 
     pub fn is_backdrop(&self) -> bool {
@@ -387,7 +397,7 @@ impl Session {
                     self.sim.machines.insert(at, Machine::Waystone("Crossing".into()));
                 }
             } else {
-                self.say("E  Crafting     M  Atlas and dimensions     H  Field guide");
+                self.say("J  Adventures     E  Crafting     M  Atlas     H  Field guide");
             }
         }
     }
@@ -549,10 +559,19 @@ impl Session {
         };
         let mid = |p: (i32, i32, i32)| DVec3::new(p.0 as f64 + 0.5, p.1 as f64 + 0.5, p.2 as f64 + 0.5);
         let mut events = std::mem::take(&mut self.sim.events);
+        let mut drill = None;
         for e in events.drain(..) {
             match e {
+                Event::Drill { at } => {
+                    drill = Some(at);
+                    play(Cue::Adventure(Adventure::Drill), Some(mid(at)), 0.94, 1.0);
+                }
                 Event::Broke { at, state } => {
-                    play(Cue::Break(reg().def(state).sound), Some(mid(at)), 1.0, 1.0);
+                    // The cut has one material impact, but all nine faces shed chips.
+                    let cut = drill.filter(|p| p.0.abs_diff(at.0) <= 1 && p.1.abs_diff(at.1) <= 1 && p.2.abs_diff(at.2) <= 1);
+                    if cut.is_none_or(|p| p == at) {
+                        play(Cue::Break(reg().def(state).sound), Some(mid(at)), if cut.is_some() { 0.48 } else { 1.0 }, 1.0);
+                    }
                     self.particles.burst([at.0, at.1, at.2], state);
                 }
                 Event::Placed { at, state } => {
@@ -560,7 +579,9 @@ impl Session {
                     self.hands.swing = Some(0.0);
                 }
                 Event::Dug { at, face, state } => {
-                    play(Cue::Dig(reg().def(state).sound), Some(mid(at)), 1.0, 1.0);
+                    if drill != Some(at) {
+                        play(Cue::Dig(reg().def(state).sound), Some(mid(at)), 1.0, 1.0);
+                    }
                     self.particles.chips([at.0, at.1, at.2], face, state, 4);
                 }
                 Event::Step { .. } => {}
@@ -602,7 +623,11 @@ impl Session {
                     play(Cue::Snap, None, 1.0, 1.0);
                     self.note = Some(("Your tool gave out.".into(), 3.0));
                 }
-                Event::Voice { kind, at } => play(Cue::Voice(kind), Some(at), 1.0, 1.0),
+                Event::Voice { kind, at } => {
+                    // Let the warning carry across a court without losing its direction.
+                    let source = if kind.keeper() { at.lerp(eye, 0.26) } else { at };
+                    play(Cue::Voice(kind), Some(source), 1.0, 1.0);
+                }
                 Event::Wounded { kind, at } => {
                     play(Cue::Wound(kind), Some(at), 1.0, 1.0);
                     let p = at + DVec3::Y * kind.traits().body.height * 0.6;
@@ -611,7 +636,31 @@ impl Session {
                 Event::Slain { kind, at } => {
                     play(Cue::Slain(kind), Some(at), 1.0, 1.0);
                     self.particles.dust(at + DVec3::Y * 0.4, 16, 1.3, 0xD8D4E0);
-                    if kind == Kind::Colossus {
+                    if let Some(crest) = kind.crest() {
+                        self.shake = self.shake.max(0.35);
+                        self.particles.sparks(at + DVec3::Y, 38, 4.8, 2.6, 0xFFCC64, 1.1, 0.12, 4.5);
+                        self.particles.sparks(at + DVec3::Y, 20, 2.8, 4.5, 0x71FFE6, 1.35, 0.14, 3.0);
+                        let victory = self.sim.creatures.iter().any(|c| c.kind == Kind::Drop && c.item.id == crest && c.pos.distance_squared(at) < 4.0);
+                        if victory {
+                            play(Cue::Adventure(Adventure::Crest), None, 0.92, 1.0);
+                            let finale = fellspar_core::worldgen::ruins::Ruin::StarfallPalace;
+                            let journal = &self.sim.player.journal;
+                            let msg = if kind == Kind::Moonwake {
+                                "Moonwake dives into the stars. Forge a Star Mantle with its crest at the anvil.".into()
+                            } else if kind == Kind::Kilnheart {
+                                "Kilnheart fell. Forge an Ember Drill at an anvil with its crest, 5 Iron Bars and 2 Ember Hearts.".into()
+                            } else if journal.prerequisite(finale).is_none() && !journal.cleared(finale) {
+                                if self.sim.world.generator.has_vigils() {
+                                    "Six keepers defeated. Moonwake calls from Skyreach. Press J for the route.".into()
+                                } else {
+                                    "Six keepers defeated. Select Moonwake with J and ring your crafted bell.".into()
+                                }
+                            } else {
+                                format!("{} defeated. Play its record on a Gramophone. Press J to continue.", kind.traits().name)
+                            };
+                            self.note = Some((msg, 6.0));
+                        }
+                    } else if kind == Kind::Colossus {
                         self.note = Some(("The Colossus comes to rest.".into(), 6.0));
                         self.shake = 0.6;
                     }
@@ -620,8 +669,21 @@ impl Session {
                     play(Cue::Fade, Some(at), 1.0, 1.0);
                     self.particles.dust(at + DVec3::Y, 14, 0.8, 0xC4D6E6);
                 }
-                Event::Slam { at } => {
-                    play(Cue::Slam, Some(at), 1.6, 1.0);
+                Event::Slam { at } | Event::VigilStrike { at, .. } | Event::VigilBell { at } => {
+                    if let Event::VigilStrike { attack, .. } = e && let Some(effect) = Adventure::attack(attack) {
+                        play(Cue::Adventure(effect), Some(at), 1.15, 1.0);
+                        if attack.is_volley() { continue; }
+                    } else if matches!(e, Event::VigilBell { .. }) {
+                        // The player rings the bell. The dust rises at the centre.
+                        let bell = match self.sim.dimension() {
+                            Dimension::Surface => Adventure::Bell,
+                            _ => Adventure::DeepBell,
+                        };
+                        let pitch = if self.sim.keeper().is_some_and(|c| c.kind.sovereign()) { 0.84 } else { 1.0 };
+                        play(Cue::Adventure(bell), None, 0.80, pitch);
+                    } else {
+                        play(Cue::Slam, Some(at), 1.6, 1.0);
+                    }
                     self.particles.dust(at, 26, 3.4, 0xB8B2A8);
                     let near = (1.0 - at.distance(eye) / 26.0).max(0.0) as f32;
                     self.shake = self.shake.max(near * 0.8);
@@ -636,7 +698,8 @@ impl Session {
                         Sound::Cloth | Sound::Snow => 5,
                         _ => 0,
                     };
-                    play(Cue::Chime(voice), Some(mid(at)), 1.5, 2f32.powf((note as f32 - 12.0) / 12.0));
+                    let level = if self.sim.trial.is_some() { 0.85 } else { 1.5 };
+                    play(Cue::Chime(voice), Some(mid(at)), level, 2f32.powf((note as f32 - 12.0) / 12.0));
                     let hue = [0xFF7A6A, 0xFFC25A, 0xB8F06A, 0x6AF0D0, 0x7AB0FF, 0xD890FF][note as usize % 6];
                     self.particles.sparks(mid(at) + DVec3::Y * 0.7, 2, 0.2, 1.1, hue, 0.8, 0.09, 0.0);
                 }
@@ -649,7 +712,9 @@ impl Session {
                 }
                 Event::Swung => {
                     self.hands.consume = None;
-                    play(Cue::Swing, None, 1.0, 1.0);
+                    let slash = matches!(self.sim.player.holding().def().does,
+                        Use::Tool { tool: block::Tool::Blade | block::Tool::Sickle, .. });
+                    play(if slash { Cue::Slash } else { Cue::Swing }, None, 1.0, 1.0);
                     self.hands.swing = Some(0.0);
                 }
                 Event::Shot { at } => play(Cue::Shot, Some(at), 1.0, 1.0),
@@ -747,9 +812,11 @@ impl Session {
         self.particles.ambient(&sim.world, eye, sim.night(), dt);
         self.particles.update(&sim.world, dt);
 
-        let hunted = sim.creatures.iter().any(|c| c.kind.traits().hostile && c.mood == fellspar_core::creature::Mood::Hunt && c.pos.distance(p.pos) < 22.0);
+        let keeper = sim.keeper().map(|c| c.kind).or_else(|| sim.siege.as_ref().map(|_| Kind::Kilnheart));
+        let hunted = keeper.is_some() || sim.creatures.iter().any(|c| c.kind.traits().hostile && c.mood == fellspar_core::creature::Mood::Hunt && c.pos.distance(p.pos) < 22.0);
         self.calm = if hunted { 0.0 } else { self.calm + dt };
         if let Some(a) = audio {
+            a.encounter(keeper);
             let deep = 1.0 - sky;
             let high = ((p.pos.y - 60.0) / 180.0).clamp(0.0, 1.0) as f32;
             let warm = !self.here.is_some_and(|b| b.cold() || b.arid() || b.is_water());
@@ -881,7 +948,7 @@ impl Session {
             // for the widest wingbeat, antlers, tails and projectile trails.
             let height = c.kind.traits().body.height;
             let centre = rel + Vec3::Y * height as f32 * 0.5;
-            let half = 2.4 + height as f32 * 0.5;
+            let half = if c.kind == Kind::Moonwake { 10.5 } else if c.kind.keeper() { 8.0 } else { 2.4 + height as f32 * 0.5 };
             if far2 > 18.0 * 18.0 && !frustum.touches(centre, half)
                 && !mirror.is_some_and(|f| f.can_reflect(centre, half, scene.submerged == 1)) {
                 continue;
@@ -893,6 +960,7 @@ impl Session {
         stage.world_end = stage.list.len() as u32;
         stage.flags = 0;
         stage.at = Mat4::IDENTITY;
+        courts::draw(stage, &self.sim, scene, alpha as f32);
         self.particles.draw(stage, w, eye, cam);
         self.particles.weather(stage, w, eye, scene.clock, [scene.rain, scene.snow], cam);
         if show_hand {
@@ -903,6 +971,10 @@ impl Session {
 
     fn draw_creature(&self, s: &mut Stage, c: &Creature, rel: Vec3, alpha: f32, shadows: bool) {
         let turn = |a: f32, b: f32| a + ((b - a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI) * alpha;
+        if let Some(owner) = c.volley {
+            courts::missile(s, c, rel, owner);
+            return;
+        }
         let yaw = turn(c.last_yaw, c.yaw);
         match c.kind {
             Kind::Drop => {
@@ -1011,7 +1083,7 @@ impl Session {
         let k = (self.move_left / MOVE_DT).clamp(0.0, 1.0) as f32;
         let mut pose = self.hands.pose(&self.motion, k, self.sim.draw);
         // Keep the bow in sight through the shot and its follow-through.
-        let aim = if self.hands.held.id == it::BOW { pose.draw.max(pose.follow) } else { 0.0 };
+        let aim = if self.hands.held.def().does == Use::Bow { pose.draw.max(pose.follow) } else { 0.0 };
         pose.raise *= 1.0 - self.zoom.amount() * (1.0 - (aim * 3.0).min(1.0));
         pose.sway *= hand_motion;
         pose.bob *= hand_motion;

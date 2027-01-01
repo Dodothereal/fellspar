@@ -3,19 +3,21 @@
 mod ambience;
 mod foley;
 pub mod music;
+mod keepers;
+pub mod records;
 mod patches;
 pub mod synth;
 
 use ambience::Ambience;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
-use fellspar_core::worldgen::Dimension;
+use fellspar_core::{creature::Kind, worldgen::Dimension};
 use music::{Composer, MixerRoom, Mood, Room};
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock};
-pub use synth::Cue;
+pub use synth::{Adventure, Cue};
 
 type Bank = FxHashMap<Cue, OnceLock<Vec<Arc<[f32]>>>>;
 const VOICES: usize = 56;
@@ -50,7 +52,18 @@ impl Shuffle {
     }
 }
 
+// The adventure pack is mastered at 32 kHz. Keep those clips at that rate
+// on larger devices and let the existing pitched voice do the interpolation.
+fn adventure_rate(c: Cue, sr: f32) -> Option<f32> {
+    match c {
+        Cue::Adventure(_) => Some(sr.min(32_000.0)),
+        Cue::Voice(k) | Cue::Slain(k) if k.keeper() => Some(sr.min(32_000.0)),
+        _ => None,
+    }
+}
+
 fn load_takes(c: Cue, sr: f32) -> Vec<Arc<[f32]>> {
+    let sr = adventure_rate(c, sr).unwrap_or(sr);
     (0..synth::takes(c)).map(|k| synth::render(c, k, sr).into()).collect()
 }
 
@@ -107,6 +120,8 @@ pub struct Dials {
     music: AtomicU32,
     effects: AtomicU32,
     ambience: AtomicU32,
+    title: AtomicU32,
+    cold: AtomicU32,
     wind: AtomicU32,
     rain: AtomicU32,
     shore: AtomicU32,
@@ -118,6 +133,9 @@ pub struct Dials {
     /// Insects on warm nights.
     crickets: AtomicU32,
     mood: AtomicU32,
+    /// One-based slot in the encounter repertoire. Zero leaves the score alone.
+    encounter: AtomicU32,
+    record: AtomicU32,
     dimension: AtomicU32,
     /// Everything pauses with the game.
     hush: AtomicU32,
@@ -164,6 +182,7 @@ pub struct Audio {
     rate: f32,
     sample_rate: f32,
     last_call: Option<u32>,
+    last_drill: Option<u32>,
 }
 
 impl Audio {
@@ -228,6 +247,7 @@ impl Audio {
             rate: bank_sr / sr,
             sample_rate: sr,
             last_call: None,
+            last_drill: None,
         })
     }
 
@@ -237,6 +257,17 @@ impl Audio {
             return;
         }
         let Some(takes) = self.bank.get(&c).and_then(OnceLock::get) else { return };
+        // A quick face cut can begin, chip and break in a single callback.
+        // Gate only the motor, leaving other tool and combat sounds alone.
+        let drill = if c == Cue::Adventure(Adventure::Drill) {
+            let now = self.dials.frames.load(Ordering::Relaxed);
+            if self.last_drill.is_some_and(|last| now.wrapping_sub(last) < (0.36 * self.sample_rate) as u32) {
+                return;
+            }
+            Some(now)
+        } else {
+            None
+        };
         // Share one gap across peaceful species before they can fill the
         // queue. Distant calls leave more space for nearby ones. Enemy
         // warnings and the feedback from a strike always pass through.
@@ -255,7 +286,7 @@ impl Audio {
         // A little variation in pressure and speed on repeated physical
         // actions. Keep pitched instruments and stacked pickups exact.
         let spread = match c {
-            Cue::Step(_) | Cue::Swim | Cue::Swing | Cue::Dig(_) => 0.055,
+            Cue::Step(_) | Cue::Swim | Cue::Swing | Cue::Slash | Cue::Dig(_) => 0.055,
             Cue::Break(_) | Cue::Place(_) | Cue::Equip | Cue::Draw | Cue::Shot | Cue::Splash | Cue::Voice(_) => 0.035,
             _ => 0.0,
         };
@@ -269,16 +300,18 @@ impl Audio {
         };
         let pan = pan.clamp(-1.0, 1.0) * 0.8;
         let gain = gain.min(2.0);
+        let rate = adventure_rate(c, self.sample_rate).map_or(self.rate, |sr| sr / self.sample_rate);
         let voice = Voice {
             data: takes[index].clone(),
             at: 0.0,
-            rate: self.rate * pitch.clamp(0.25, 4.0),
+            rate: rate * pitch.clamp(0.25, 4.0),
             left: gain * (0.5 - pan * 0.5).sqrt(),
             right: gain * (0.5 + pan * 0.5).sqrt(),
             fade: None,
         };
-        if self.send.try_send(voice).is_ok() && call.is_some() {
-            self.last_call = call;
+        if self.send.try_send(voice).is_ok() {
+            if call.is_some() { self.last_call = call; }
+            if drill.is_some() { self.last_drill = drill; }
         }
     }
 
@@ -295,11 +328,23 @@ impl Audio {
     }
 
     /// Safe to call every frame. Repeated values leave the fade and score alone.
+    pub fn setting(&self, title: bool, cold: bool) {
+        self.dials.title.store(title as u32, Ordering::Relaxed);
+        self.dials.cold.store(cold as u32, Ordering::Relaxed);
+    }
+
     pub fn dimension(&self, dimension: Dimension) {
         let dial = &self.dials.dimension;
         if dial.load(Ordering::Relaxed) != dimension as u32 {
             dial.store(dimension as u32, Ordering::Relaxed);
         }
+    }
+
+    /// Follow the active keeper through all phases of its battle. Safe to send
+    /// each frame. None or an ordinary creature restores the mood from air().
+    pub fn encounter(&mut self, keeper: Option<Kind>) {
+        let slot = keeper.and_then(|k| synth::ENCOUNTERS.iter().position(|&v| v == k));
+        self.dials.encounter.store(slot.map_or(0, |i| i as u32 + 1), Ordering::Relaxed);
     }
 
     pub fn air(&self, a: Air, mood: Mood) {
@@ -425,15 +470,17 @@ impl Mixer {
         }
         let d = &self.dials;
         let mood = [Mood::Day, Mood::Night, Mood::Deep, Mood::Danger][d.mood.load(Ordering::Relaxed) as usize & 3];
+        let keeper = d.encounter.load(Ordering::Relaxed).checked_sub(1).map(|i| synth::ENCOUNTERS[i as usize]);
+        self.composer.encounter = keeper.and_then(keepers::theme);
+        self.composer.record = records::signal(d.record.load(Ordering::Relaxed));
         let dimension = match d.dimension.load(Ordering::Relaxed) {
             v if v == Dimension::Cinder as u32 => Dimension::Cinder,
             v if v == Dimension::Aether as u32 => Dimension::Aether,
             _ => Dimension::Surface,
         };
-        self.composer.set_mood(mood);
-        self.composer.set_dimension(dimension);
         let air =
             Air { wind: get(&d.wind), rain: get(&d.rain), shore: get(&d.shore), forest: get(&d.forest), cave: get(&d.cave), under: get(&d.under), crickets: get(&d.crickets) };
+        self.composer.listen(mood, dimension, air, d.title.load(Ordering::Relaxed) != 0, d.cold.load(Ordering::Relaxed) != 0);
         let levels = [get(&d.volume), get(&d.music), get(&d.effects), get(&d.ambience), 1.0 - get(&d.hush)];
         let channels = channels.max(1);
         d.frames.fetch_add(out.len().div_ceil(channels) as u32, Ordering::Relaxed);
@@ -463,6 +510,7 @@ impl Mixer {
         // Start at the saved balance under the master fade, even if a
         // sound is already queued for the first callback.
         if self.volume == 0.0 {
+            self.music.gain = music;
             self.effects.gain = effects;
             self.environment.gain = ambience;
         }
@@ -475,13 +523,14 @@ impl Mixer {
             self.duck += (duck - self.duck).clamp(-dt * 8.0, dt * 8.0);
 
             let (a, b) = self.ambience.next(air, dimension);
-            let (ml, mr) = self.composer.next();
+            // Pause the score once the short master ramp reaches silence.
+            let (ml, mr) = if self.duck == 0.0 { (0.0, 0.0) } else { self.composer.next() };
             let cave = self.ambience.cave();
             let send = 0.10 + cave * 0.40;
             let decay = 0.80 + 0.08 * cave;
             let (room_l, room_r) = self.room.run(
-                glam::Vec4::new(frame[0] * send, a * send, ml * 0.9, 0.0),
-                glam::Vec4::new(frame[1] * send, b * send, mr * 0.9, 0.0),
+                glam::Vec4::new(frame[0] * send, a * send, ml * 0.12, 0.0),
+                glam::Vec4::new(frame[1] * send, b * send, mr * 0.12, 0.0),
                 decay,
             );
             let (el, er) = (room_l.x, room_r.x);
@@ -522,12 +571,12 @@ pub fn export(dir: &std::path::Path) -> std::io::Result<()> {
     }
     for mood in [Mood::Day, Mood::Night, Mood::Deep] {
         let mut c = Composer::new(sr, 4242);
-        c.set_mood(mood);
+        c.listen(mood, Dimension::Surface, Air::default(), false, false);
         let mut room = Room::new(sr);
         let mut out = Vec::new();
         for _ in 0..(sr * 75.0) as usize {
             let (l, r) = c.next();
-            let (a, b) = room.run(l * 0.9, r * 0.9, 0.80);
+            let (a, b) = room.run(l * 0.12, r * 0.12, 0.80);
             out.extend([l + a * 0.6, r + b * 0.6]);
         }
         wav(&dir.join(format!("music-{mood:?}.wav")), &out, 2)?;

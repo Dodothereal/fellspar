@@ -4,7 +4,9 @@
 use super::brush::{Art, Px, hex};
 use fellspar_core::tex::Tex;
 
+mod courts;
 mod finishes;
+mod gramophone;
 mod joinery;
 mod materials;
 mod resonance;
@@ -40,6 +42,8 @@ pub fn paint(t: Tex) -> Option<Art> {
         Bookshelf => detail(joinery::books),
         AzureTile => detail(finishes::azure_tile),
         RoseBrick => detail(finishes::rose_brick),
+        Bell | Reliquary | ThornCrest | GlassCrest | ChimeCrest | BloomCrest | SunCrest | StormCrest | MoonCrest | KilnCrest |
+        NoteAmber | NoteCyan | NoteRose | NoteGreen | StarDark | StarLit => detail(|x, y| courts::face(t, x, y)),
 
         LanternPlank | DuskPlank | CinderPlank | RimePlank | FenPlank => materials::planks(t),
         Glass => materials::glass(0xB6E9F0, 0x5790AA, 0.10),
@@ -85,6 +89,9 @@ pub fn paint(t: Tex) -> Option<Art> {
         LogicSide => resonance::rim(),
         PusherSide | PusherFace | PusherBack => resonance::pusher(t),
         ChimeSide => resonance::chime(),
+        GramophoneCase | GramophoneFront | GramophoneDeck | GramophoneBrass | GramophoneMouth |
+        GramophoneEdge | GramophoneDisc | GramophoneDiscEast | GramophoneDiscNorth | GramophoneDiscWest |
+        GramophoneArm | GramophonePickup | GramophoneGrip | GramophoneFlute => detail(|x, y| gramophone::face(t, x, y)),
         Crack0 | Crack1 | Crack2 | Crack3 | Crack4 | Crack5 | Crack6 | Crack7 => crack(t as u8 - Crack0 as u8),
         _ => return None,
     })

@@ -19,7 +19,7 @@
 
 ## Play
 
-These links point to the latest published release. This guide covers Fellspar 0.4.0.
+These links point to the latest published release. This guide describes the source build, including features added since 0.4.0.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
@@ -32,9 +32,20 @@ Choose **New world**. **Wander** starts with an empty satchel. **Shape** gives y
 
 The screenshots come from scripted play. The walkthroughs use a stocked hotbar and fixed 60 Hz input. In the live game the counter measures rendered frames.
 
+### Ring a Vigil Bell
+
+Start a fresh **Wander** world on seed `2026`. Press **J**, choose **Briar Ring** with **1**, then press **Enter** to chart a path. Right-click the bell in the clearing to challenge Thornback. Watch the line of its charge, step sideways and hit it while its tusks are in the dirt.
+
+<p>
+  <img src="docs/images/heartroot.png" width="49%" alt="Elderbloom opens three sets of jaws under the Heartroot canopy">
+  <img src="docs/images/ironworks.png" width="49%" alt="Kilnheart raises its hammers over the Ironworks floor">
+</p>
+
+The [adventure guide](docs/ADVENTURES.md) covers eight keepers, three trials, hidden seals, rematches, the Ironworks siege and the records you can play at home. Old worlds keep their landscapes. Craft a Vigil Bell to fight the keepers there.
+
 ### Explore the expanded Surface
 
-**Start a new world in this build** to explore all 32 biomes and 19 kinds of landmark. Earlier saves keep their original terrain generator, even beyond the edge of the explored map. Keep new worlds in this build or later.
+**Start a new world in this build** to explore all 32 biomes and 28 kinds of landmark. Earlier saves keep their original terrain generator, even beyond the edge of the explored map. Keep new worlds in this build or later.
 
 Try seed `2026` in Shape mode. Press **/**, type `locate Windmill` and press **Enter** to mark a grain windmill on the compass and atlas. Follow the coast to the lighthouse, then try `/locate Orchard Inn` to find a warm room among fruit trees. Each search replaces the current pin. Use the same command with a biome name, such as `/locate Moss Karst`.
 
@@ -131,6 +142,8 @@ Drag the atlas to pan, scroll to zoom and right-click to place or clear a compas
 | Swap an inventory slot with the hotbar | Hover the slot and press 1 through 0 |
 | Atlas and dimension travel | M |
 | Field guide | H, then arrow keys or 1 through 0 |
+| Adventures and routes | J, then arrows or 1–9, 0, K. Enter charts a route |
+| Gramophone | Right-click to browse, Enter to play, Space to stop, Esc to leave |
 | Drop one, drop stack | Q, Ctrl+Q |
 | Fly in Shape mode | F or double-tap Space |
 | Console and command history | / or T, then Up or Down |
@@ -138,6 +151,8 @@ Drag the atlas to pan, scroll to zoom and right-click to place or clear a compas
 | Pause and settings | Esc |
 
 ### Tune performance, motion and sound
+
+Music follows the time of day, weather and terrain. Listen for string and piano themes in the fields, quieter music underground, and separate scores for Cinderdeep and Skyreach. Returning from a quick detour picks up the piece where you left it. The soundtrack and sound effects [run offline](assets/audio/README.md).
 
 Press **Esc** and open **Settings**. The top-left FPS counter is on by default. **F3** shows more detail.
 
@@ -155,9 +170,9 @@ Worlds and settings live in `%APPDATA%\Fellspar` on Windows and `~/Library/Appli
 
 Version 0.3.1 fills gaps under the water when generating seabeds, including unedited sections of existing worlds. Previously edited sections keep their saved blocks, including any old air pockets, so existing underwater rooms stay dry.
 
-When you first open a 0.1.0 or 0.2.0 world, the game makes a playable copy in `backup-v0.1.0` or `backup-v0.2.0` inside that world before upgrading it. If the name is taken by a different copy, a number is added. A failed backup stops the upgrade. Browsing the world list leaves the saves alone.
+Opening an older world creates a playable backup inside its folder before the game upgrades it. Saves from 0.1 and 0.2 use `backup-v0.1.0` and `backup-v0.2.0`. The 0.3 and 0.4 releases shared a save format, so both use `backup-v0.4.0`. If the name is taken by a different copy, a number is added. A failed backup stops the upgrade. Browsing the world list leaves the saves alone.
 
-Open the upgraded world with 0.3.0 or later. Earlier versions cannot read the new animals and building materials. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds` before using the older version. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.
+**Keep upgraded saves in this build or later.** The 0.4.0 release cannot open an upgraded save. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds` before using the older version. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.
 
 <p>
   <img src="docs/images/mirefen.jpg" width="49%" alt="Trees in the Mirefen">

@@ -99,9 +99,9 @@ fn color(d: Dimension) -> Ink {
 
 /// A player in Wander can leave from home or a waystone. Returning to the
 /// Surface is always possible, even after dismantling the arrival stone.
-fn can_leave(s: &Session, to: Dimension, at_stone: bool) -> bool {
-    let p = &s.sim.player;
-    to != s.sim.dimension() && (p.mode == Mode::Shape || at_stone || to == Dimension::Surface || p.pos.distance_squared(p.spawn) <= 8.0 * 8.0)
+fn can_leave(sim: &fellspar_core::sim::Sim, to: Dimension, at_stone: bool) -> bool {
+    let p = &sim.player;
+    to != sim.dimension() && (p.mode == Mode::Shape || at_stone || to == Dimension::Surface || p.pos.distance_squared(p.spawn) <= 8.0 * 8.0)
 }
 
 pub fn travel(ui: &mut Ui, gpu: &Gpu, s: &Session, a: &mut Atlas, at: Option<Pos>) -> Travel {
@@ -158,14 +158,14 @@ pub fn travel(ui: &mut Ui, gpu: &Gpu, s: &Session, a: &mut Atlas, at: Option<Pos
     let departure = l.cross();
     let y = departure.y - 136.0;
     ui.rect(Rect::new(left, y - 6.0, departure.w, 2.0), ink::WELL);
-    let allowed = a.selected.is_some_and(|d| can_leave(s, d, at.is_some()));
+    let allowed = a.selected.is_some_and(|d| can_leave(&s.sim, d, at.is_some()));
     let (heading, details, hint) = match a.selected {
         Some(_) if !allowed => ("Return home to travel", "Stand within 8 blocks of your spawn", "or use any waystone."),
         Some(to) if s.sim.visited(to) => ("Return to your last position", "You keep your inventory and gear.", "Time pauses in the world you leave."),
         Some(Dimension::Aether) => ("Follow the golden bridge", "An updraft catches you if you fall.", "Use M to return to the Surface."),
         Some(Dimension::Cinder) => ("Look for the forge", "Take food and watch for lava.", "Use M to return to the Surface."),
         _ if current != Dimension::Surface => ("Choose a destination", "You can return to the Surface", "from anywhere in this dimension."),
-        _ if !can_leave(s, Dimension::Cinder, at.is_some()) => ("Travel from home or a waystone", "Return within 8 blocks of your spawn", "to set out for another dimension."),
+        _ if !can_leave(&s.sim, Dimension::Cinder, at.is_some()) => ("Travel from home or a waystone", "Return within 8 blocks of your spawn", "to set out for another dimension."),
         _ => ("Choose a destination", "You keep your inventory and gear.", "Time pauses in the world you leave."),
     };
     ui.text(gpu, Face::Bold, 22.0, vec2(left, y + 12.0), ink::RUST, heading);

@@ -32,7 +32,7 @@ fn regional_plans_fit_their_clearing_and_vary_in_place() {
             let mut signature = 0;
             for (&(x, y, z), &b) in &plan.0 {
                 assert!(
-                    x.abs().max(z.abs()) <= 12 && (-8..=27).contains(&y),
+                    x.abs().max(z.abs()) <= kind.radius() && (-8..=if kind.court() { 29 } else { 27 }).contains(&y),
                     "{kind:?} at {x},{y},{z}"
                 );
                 if b != id::AIR {
