@@ -19,7 +19,7 @@
 
 ## Play
 
-**[Fellspar 0.5.0 · Keepers and Flight](https://github.com/Dodothereal/fellspar/releases/tag/v0.5.0)** brings eleven adventures, four drivable or flyable vehicles and a 24-piece soundtrack. The downloads below follow the latest release.
+**[Fellspar 0.6.0 · A World Repainted](https://github.com/Dodothereal/fellspar/releases/tag/v0.6.0)** gives the meadows, mines and towns a new palette. Follow the grain from a log to a floorboard, pick out a seam in the rock, or see your house reflected in the lake. The new artwork appears in existing worlds, with the same lighting, water and reflections.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
@@ -30,9 +30,11 @@ The Windows build is cross-compiled and unsigned. The Mac app is ad hoc signed a
 
 Choose **New world**. **Wander** starts with an empty satchel. **Shape** gives you flight and a catalogue of building materials. Try seed `2026` to start in a meadow by the sea. Press **H** for an illustrated guide that pauses the world.
 
-Watch the [adventure tour](https://github.com/Dodothereal/fellspar/releases/download/v0.5.0/Fellspar-Adventures.mp4) or [fleet showcase](https://github.com/Dodothereal/fellspar/releases/download/v0.5.0/Fellspar-Fleet.mp4), or browse the [full-resolution screenshots](https://github.com/Dodothereal/fellspar/releases/download/v0.5.0/Fellspar-Screenshots.zip). These captures use scripted play, a stocked hotbar and fixed 60 Hz input. The tours skip long journeys and shorten battles.
+Download the [texture book and before-and-after gallery](https://github.com/Dodothereal/fellspar/releases/download/v0.6.0/Fellspar-Textures.zip). Extract the ZIP and open either HTML file in a browser. Compare 18 views with 0.5.0 or look through every layer at its actual size. Both work offline.
 
-Listen to the [music sampler](https://github.com/Dodothereal/fellspar/releases/download/v0.5.0/Fellspar-Sampler.mp3) or download the [complete soundtrack and playlist](https://github.com/Dodothereal/fellspar/releases/download/v0.5.0/Fellspar-Soundtrack.zip). All music and effects are included in both game builds.
+Watch [a dive through the shallows](https://github.com/Dodothereal/fellspar/releases/download/v0.6.0/Fellspar-Shallows.mp4), the [adventure tour](https://github.com/Dodothereal/fellspar/releases/download/v0.6.0/Fellspar-Adventures.mp4) or the [fleet showcase](https://github.com/Dodothereal/fellspar/releases/download/v0.6.0/Fellspar-Fleet.mp4), or browse the [full-resolution screenshots](https://github.com/Dodothereal/fellspar/releases/download/v0.6.0/Fellspar-Screenshots.zip). These captures use scripted play, a stocked hotbar and fixed 60 Hz input. The tours skip long journeys and shorten battles.
+
+Listen to the [music sampler](https://github.com/Dodothereal/fellspar/releases/download/v0.6.0/Fellspar-Sampler.mp3) or download the [complete soundtrack and playlist](https://github.com/Dodothereal/fellspar/releases/download/v0.6.0/Fellspar-Soundtrack.zip). All music and effects are included in both game builds.
 
 ### Ring a Vigil Bell
 
@@ -66,7 +68,7 @@ Try seed `2026` in Shape mode. Press **/**, type `locate Windmill` and press **E
 
 <p>
   <img src="docs/images/red-canyon.png" width="49%" alt="Bands of red, gold and pink stone crossing the walls of Red Canyon">
-  <img src="docs/images/prism-reef.png" width="49%" alt="Sunlight on coral towers and bright blue crystals in Prism Reef">
+  <img src="docs/images/prism-reef.png" width="49%" alt="Sunbeams crossing pink coral and blue crystals in Prism Reef">
 </p>
 
 Look for supplies in each landmark's coffer. Bring some stone home to try two new workbench recipes. Four pieces of Rosestone or Jasper make four Rose Bricks. Four Ochrestone Bricks and one Verdigris make four Azure Tiles.
@@ -86,7 +88,7 @@ At the water's edge, **World** reflections show the underside of islands even wh
 
 <p>
   <img src="docs/images/shoals.png" width="49%" alt="Suspended islands mirrored in the ripples above a kelp bed">
-  <img src="docs/images/surfacing.png" width="49%" alt="Morning light streaming through the surface above a bed of kelp">
+  <img src="docs/images/surfacing.png" width="49%" alt="Light through the reef surface beside the boathouse">
 </p>
 
 ### Build a lakeside home
@@ -191,6 +193,8 @@ Press **Esc** and open **Settings**. The top-left FPS counter is on by default. 
 ### Worlds and backups
 
 Worlds and settings live in `%APPDATA%\Fellspar` on Windows and `~/Library/Application Support/Fellspar` on macOS. Set `FELLSPAR_HOME` to use another folder. Under **Worlds**, archiving a world is reversible. Permanent deletion is a separate action in the archive.
+
+Version 0.6.0 reads the same saves as 0.5.0. Open your world as usual to see the new artwork. Buildings, explored land and inventories stay where you left them.
 
 Version 0.3.1 fills gaps under the water when generating seabeds, including unedited sections of existing worlds. Previously edited sections keep their saved blocks, including any old air pockets, so existing underwater rooms stay dry.
 
