@@ -217,6 +217,11 @@ impl Player {
 
     /// Move for `dt` seconds. Returns how far the player fell if they landed.
     pub fn travel(&mut self, w: &World, want: Intent, dt: f64) -> Option<f64> {
+        self.travel_among(w, &crate::vehicle::Fleet::default(), want, dt)
+    }
+
+    /// Resolve hulls before computing stride, headroom and the landing.
+    pub fn travel_among(&mut self, w: &World, fleet: &crate::vehicle::Fleet, want: Intent, dt: f64) -> Option<f64> {
         if dt <= 0.0 || !dt.is_finite() {
             return None;
         }
@@ -231,7 +236,7 @@ impl Player {
         // Check headroom before standing, including a flight toggle or a
         // jump on the first tick of a save made under a low ceiling.
         let check_height = self.sneaking || (want.jump && self.vel.y == 0.0);
-        self.sneaking = (want.sneak && !self.flying) || (check_height && BODY.stuck(w, self.pos));
+        self.sneaking = (want.sneak && !self.flying) || (check_height && (BODY.stuck(w, self.pos) || fleet.intersects(BODY.bounds(self.pos))));
         let body = self.body();
         let wet = body.fluid(w, self.pos);
         self.wading = wet.map(|f| f.0);
@@ -340,6 +345,7 @@ impl Player {
         } else {
             body.slide(w, self.pos, d, grounded, &mut self.scratch)
         };
+        let p = fleet.guard_walk(w, body, self.pos, p, &mut c);
         let moved = p - self.pos;
         let distance = moved.with_y(0.0).length() as f32;
         if !self.flying {

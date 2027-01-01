@@ -138,6 +138,8 @@ fn resample(mut x: Vec<f32>, len: usize, looped: bool) -> Vec<f32> {
     out
 }
 
+sound_pack!(fleet, "fleet");
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,6 +2,7 @@
 //! device. Set FELLSPAR_CAPTURE to a directory to record the same inputs
 //! as 1080p60 video with game audio using a local FFmpeg installation.
 mod boathouse;
+mod fleet;
 mod shallows;
 mod tide;
 mod vigils;

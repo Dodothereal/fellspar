@@ -1,6 +1,8 @@
 //! Audio output: a voice mixer, ambience and music on one stream.
 
 mod ambience;
+mod engine;
+pub use engine::VehicleSound;
 mod foley;
 pub mod music;
 mod keepers;
@@ -14,7 +16,7 @@ use cpal::{FromSample, SampleFormat, SizedSample};
 use fellspar_core::{creature::Kind, worldgen::Dimension};
 use music::{Composer, MixerRoom, Mood, Room};
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock};
 pub use synth::{Adventure, Cue};
@@ -119,6 +121,7 @@ pub struct Dials {
     volume: AtomicU32,
     music: AtomicU32,
     effects: AtomicU32,
+    motor: AtomicU64,
     ambience: AtomicU32,
     title: AtomicU32,
     cold: AtomicU32,
@@ -288,6 +291,7 @@ impl Audio {
         let spread = match c {
             Cue::Step(_) | Cue::Swim | Cue::Swing | Cue::Slash | Cue::Dig(_) => 0.055,
             Cue::Break(_) | Cue::Place(_) | Cue::Equip | Cue::Draw | Cue::Shot | Cue::Splash | Cue::Voice(_) => 0.035,
+            Cue::Vehicle(effect) => effect.spread(),
             _ => 0.0,
         };
         let pitch = pitch * (1.0 + spread * (((self.roll >> 8) & 255) as f32 / 127.5 - 1.0));
@@ -409,6 +413,7 @@ pub struct Mixer {
     voices: Vec<Voice>,
     composer: Composer,
     ambience: Ambience,
+    engine: engine::Motor,
     volume: f32,
     room: MixerRoom,
     music: Bus,
@@ -429,6 +434,7 @@ impl Mixer {
             voices: Vec::with_capacity(VOICES + TAILS),
             composer: Composer::new(sr, seed),
             ambience: Ambience::new(sr),
+            engine: engine::Motor::default(),
             volume: 0.0,
             room: MixerRoom::new(sr),
             music: Bus::new(),
@@ -468,6 +474,7 @@ impl Mixer {
             let Ok(v) = self.recv.try_recv() else { break };
             self.enqueue(v);
         }
+        self.composer.journey = engine::score::theme(self.dials.motor.load(Ordering::Relaxed));
         let d = &self.dials;
         let mood = [Mood::Day, Mood::Night, Mood::Deep, Mood::Danger][d.mood.load(Ordering::Relaxed) as usize & 3];
         let keeper = d.encounter.load(Ordering::Relaxed).checked_sub(1).map(|i| synth::ENCOUNTERS[i as usize]);
@@ -505,6 +512,7 @@ impl Mixer {
     fn mix(&mut self, frames: &mut [[f32; 2]], air: &Air, dimension: Dimension, levels: [f32; 5]) {
         let fade_frames = (self.sr * 0.004) as u32;
         self.voices.retain_mut(|v| v.mix(frames, fade_frames));
+        self.engine.mix(frames, self.sr, self.dials.motor.load(Ordering::Relaxed));
         let dt = 1.0 / self.sr;
         let [volume, music, effects, ambience, duck] = levels;
         // Start at the saved balance under the master fade, even if a

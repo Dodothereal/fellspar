@@ -16,6 +16,7 @@ fn patch(c: Cue) -> Option<Patch> {
     // Bank key, recording gain (source active RMS ~0.10), synth gain,
     // maximum recording length. Short contacts leave space for the next hit.
     let (name, recorded, synth, seconds) = match c {
+        Cue::Vehicle(_) => return None,
         Cue::Step(s) => {
             let name = match s {
                 Stone => "stone",

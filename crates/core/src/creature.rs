@@ -175,6 +175,8 @@ pub struct Creature {
     pub yaw: f32,
     pub last_yaw: f32,
     pub last_vel: glam::Vec3,
+    /// Identity for transient in-flight tracking. Save records carry no locks.
+    pub instance: u64,
     /// Immutable visual variation, independent of AI randomness.
     pub appearance: u32,
     /// Seconds since an actual strike or projectile release.
@@ -246,6 +248,8 @@ pub struct Scene<'a> {
 
 impl Creature {
     pub fn new(kind: Kind, pos: DVec3, seed: u32) -> Creature {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let yaw = unit(seed) * std::f32::consts::TAU;
         Creature {
             kind,
@@ -255,6 +259,7 @@ impl Creature {
             yaw,
             last_yaw: yaw,
             last_vel: glam::Vec3::ZERO,
+            instance: NEXT.fetch_add(1, Ordering::Relaxed),
             appearance: seed,
             attack_age: 100.0,
             pitch: 0.0,

@@ -158,7 +158,7 @@ mod tests {
             assert_eq!(skin as usize, index);
             let art = paint_skin(skin);
             assert!(art.alpha.contains(&1.0));
-            let mask = matches!(skin, Skin::Wing | Skin::Smoke | Skin::Spark | Skin::Puff);
+            let mask = matches!(skin, Skin::Wing | Skin::Smoke | Skin::Spark | Skin::Puff | Skin::Canopy | Skin::Roundel);
             assert_eq!(art.alpha.contains(&0.0), mask, "{skin:?}");
         }
     }

@@ -15,7 +15,8 @@ impl Particles {
                 _ => {}
             }
             let depth = rel.dot(forward);
-            if depth <= 0.15 || rel.length_squared() > 64.0 * 64.0 {
+            let range = if matches!(s.form, Form::Fire | Form::Plume) { 210.0 } else { 64.0 };
+            if depth <= 0.15 || rel.length_squared() > range * range {
                 continue;
             }
 
@@ -24,6 +25,8 @@ impl Particles {
             let (limit, fade_in, fade_out) = match s.form {
                 Form::Chip { .. } => (0.068, 0.0, 0.65),
                 Form::Leaf { .. } | Form::Dust => (0.085, 0.15, 0.45),
+                Form::Plume => (0.105, 0.10, 0.58),
+                Form::Fire => (0.15, 0.06, 0.77),
                 Form::Shard => (0.023, 0.10, 0.50),
                 Form::Ember | Form::Mote => (0.011, 0.27, 0.36),
                 Form::Spark | Form::Drop => (0.024, 0.0, 0.4),
@@ -47,9 +50,15 @@ impl Particles {
                     stage.at = Mat4::from_rotation_translation(face * Quat::from_rotation_z(s.spin), rel);
                     stage.push(Vec3::ZERO, vec3(size, size, 0.001), all_faces(layer), s.tint, Vec4::new(u, v, 0.16, 0.16), CARD | WHOLE);
                 }
-                Form::Dust => {
+                Form::Plume | Form::Dust => {
                     stage.at = Mat4::from_rotation_translation(face * Quat::from_rotation_z(s.spin + t * 0.5), rel);
                     stage.card(Vec3::ZERO, glam::vec2(size, size * 0.82), skin_layer(Skin::Puff), s.tint);
+                }
+                Form::Fire => {
+                    let turn = Quat::from_rotation_y(s.spin) * Quat::from_rotation_x(s.spin * 0.36 + t * 1.6);
+                    stage.at = Mat4::from_rotation_translation(turn, rel);
+                    let hot = if t < 0.16 { rgb(0xFFFBD1) } else if t < 0.5 { s.tint } else { rgb(0xFE4F12) };
+                    stage.lamp(Vec3::ZERO, vec3(1.0, 0.94, 1.03) * size, plain, hot, 0.88 - 0.5 * t);
                 }
                 Form::Shard => {
                     // A darker shaft with a bright chipped end. The stone's

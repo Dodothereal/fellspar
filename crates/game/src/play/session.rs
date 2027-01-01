@@ -3,6 +3,7 @@
 mod courts;
 mod motion;
 mod soundscape;
+mod driving;
 
 use super::particles::Particles;
 use super::settings::Settings;
@@ -41,6 +42,7 @@ pub struct Session {
     pub name: String,
     pub seed: u64,
     pub particles: Particles,
+    pub(super) ride: driving::Driving,
     move_left: f64,
     pub(super) jump_queued: bool,
     /// Only a live session has a needle on a record.
@@ -133,6 +135,7 @@ impl Session {
             name,
             seed,
             particles: Particles::default(),
+            ride: driving::Driving::default(),
             move_left: 0.0,
             jump_queued: false,
             disc: 0,
@@ -349,7 +352,7 @@ impl Session {
         let mut home = p;
         let mut best = f64::INFINITY;
         let flying = self.sim.player.flying && self.sim.player.mode == Mode::Shape;
-        if !first && (if flying { !fellspar_core::player::BODY.stuck(w, p) } else { safe_stance(w, p) }) {
+        if !first && self.sim.fleet.room_to_land(p) && (if flying { !fellspar_core::player::BODY.stuck(w, p) } else { safe_stance(w, p) }) {
             best = 0.0;
         }
         for r in 0i32..=4 {
@@ -364,7 +367,7 @@ impl Session {
                         if !dry_floor(w, u, feet, v) { continue; }
                         let q = DVec3::new(u as f64 + 0.5, feet as f64 + 0.02, v as f64 + 0.5);
                         let d = q.distance_squared(p);
-                        if d < best {
+                        if d < best && self.sim.fleet.room_to_land(q) {
                             home = q;
                             best = d;
                         }
@@ -413,7 +416,8 @@ impl Session {
                 for dz in -r..=r {
                     if dx.abs().max(dz.abs()) != r { continue; }
                     let (u, v) = (x + dx, z + dz);
-                    if w.ready(u, v) && let Some(y) = w.ground(u, v) && dry_floor(w, u, y, v) {
+                    if w.ready(u, v) && let Some(y) = w.ground(u, v) && dry_floor(w, u, y, v)
+                        && self.sim.fleet.room_to_land(point(u, y, v)) {
                         self.say("Your landing was blocked. Found dry ground nearby.");
                         return point(u, y, v);
                     }
@@ -424,6 +428,7 @@ impl Session {
         // overwrite a container to restore the way home.
         let base = (p.y.floor() as i32 - 1).clamp(if sky { 0 } else { Y_MIN + 2 }, Y_MAX - 1);
         for y in (base..Y_MAX).chain(((if sky { 0 } else { Y_MIN + 2 })..base).rev()) {
+            if !self.sim.fleet.room_for_ledge(DVec3::new(x as f64, y as f64, z as f64)) { continue; }
             if !(-1..=1).all(|dx| (-1..=1).all(|dz|
                 (0..=2).all(|dy| w.get(x + dx, y + dy, z + dz) == id::AIR))) { continue; }
             for dx in -1..=1 {
@@ -438,6 +443,8 @@ impl Session {
     }
 
     pub fn check_arrival(&mut self) {
+        self.sim.fleet.abandon();
+        self.ride = driving::Driving::default();
         self.sounds = soundscape::Soundscape::default();
         self.sim.check_landing = true;
         self.sim.rest();
@@ -452,6 +459,7 @@ impl Session {
         if self.sim.dimension() != Dimension::Aether { return false; }
         let p = &mut self.sim.player;
         if p.dead || p.pos.y > VOID_LEVEL || (p.mode == Mode::Shape && p.flying) { return false; }
+        self.sim.fleet.abandon();
         p.relocate(p.spawn);
         if p.mode == Mode::Wander {
             p.exhaust(3.0);
@@ -478,10 +486,15 @@ impl Session {
             self.move_left += dt.min(0.1);
             while self.move_left >= MOVE_DT {
                 self.move_left -= MOVE_DT;
+                if self.sim.fleet.current().is_some() {
+                    self.pilot_step();
+                    continue;
+                }
                 travel_time += MOVE_DT;
                 let movement = Intent { jump: want.jump | std::mem::take(&mut self.jump_queued), ..want };
                 let before = self.sim.player.stride;
-                if let Some(drop) = self.sim.player.travel(&self.sim.world, movement, MOVE_DT) {
+                let drop = self.sim.player.travel_among(&self.sim.world, &self.sim.fleet, movement, MOVE_DT);
+                if let Some(drop) = drop {
                     self.sim.landed(drop);
                 }
                 let p = &self.sim.player;
@@ -502,6 +515,8 @@ impl Session {
             self.sounds = soundscape::Soundscape::default();
         } else if self.sim.player.dead {
             self.sounds.fallen(&self.sim.player);
+        } else if self.sim.fleet.current().is_some() {
+            self.sounds.seated(&self.sim.player);
         } else if let Some(a) = audio
             && travel_time > 0.0
             && let Some((cue, gain, pan)) = self.sounds.travel(&self.sim.player, travel_time as f32)
@@ -551,7 +566,8 @@ impl Session {
                 Some(p) => {
                     let d = p - eye;
                     let l = d.length();
-                    let fall = (1.0 / (1.0 + (l / 7.0).powi(2))) as f32 * (1.0 - (l / 64.0).min(1.0)) as f32;
+                    let (near, far) = if c == Cue::Vehicle(crate::audio::VehicleSound::Blast) { (54.0, 220.0) } else { (7.0, 64.0) };
+                    let fall = (1.0 / (1.0 + (l / near).powi(2))) as f32 * (1.0 - (l / far).min(1.0)) as f32;
                     let pan = (d.dot(right) / l.max(1.5)) as f32;
                     a.play(c, gain * fall, pan, pitch);
                 }
@@ -599,6 +615,8 @@ impl Session {
                     self.shake = self.shake.max(0.22);
                 }
                 Event::Died => {
+                    self.sim.fleet.abandon();
+                    self.ride = driving::Driving::default();
                     play(Cue::Fall, None, 1.0, 1.0);
                     self.sim.fall_apart();
                 }
@@ -735,6 +753,7 @@ impl Session {
                     let at = self.sim.player.pos + DVec3::Y;
                     self.particles.sparks(at, 40, 2.4, 0.6, 0x8CF2FF, 1.2, 0.08, -0.4);
                 }
+                Event::Vehicle(effect) => self.vehicle_effect(effect, &mut play),
                 Event::Say(s) => self.note = Some((s.into(), 4.5)),
             }
         }
@@ -744,6 +763,7 @@ impl Session {
 
     /// Smooth values that only matter to the eye and ear.
     fn present(&mut self, dt: f32, audio: &mut Option<Audio>, set: &Settings) {
+        self.vehicle_effects(dt);
         let sim = &mut self.sim;
         let p = &sim.player;
         let eye = p.eye();
@@ -807,6 +827,7 @@ impl Session {
         }
         self.motion.update(dt, p, set.bob, drawing);
         let lens = if p.sprinting && !p.flying { 1.09 } else if p.flying && p.sprinting { 1.14 } else { 1.0 } - sim.draw * 0.16;
+        let lens = sim.fleet.current().map_or(lens, |v| 1.0 + (v.vel.length() / 460.0).min(0.13) as f32);
         self.lens += (lens - self.lens) * (1.0 - (-9.0 * dt).exp());
 
         self.particles.ambient(&sim.world, eye, sim.night(), dt);
@@ -874,7 +895,9 @@ impl Session {
         let mut eye = p.last.lerp(p.pos, k) + DVec3::Y * p.eye_height();
         let mut roll = 0.0;
         let (mut yaw, mut pitch) = (p.yaw, p.pitch);
-        if set.bob && !p.flying {
+        if let Some(view) = self.vehicle_camera(k) {
+            (eye, yaw, pitch, roll) = (view.eye, view.yaw, view.pitch, view.roll);
+        } else if set.bob && !p.flying {
             let shift = self.motion.eye(k as f32) * self.zoom.scale(set.magnification);
             let right = DVec3::new((p.yaw as f64).cos(), 0.0, (p.yaw as f64).sin());
             eye += right * shift.x as f64 + DVec3::Y * shift.y as f64;
@@ -957,13 +980,16 @@ impl Session {
             stage.light = light(w.light_at(at.x, at.y, at.z));
             self.draw_creature(stage, c, rel, alpha as f32, settings.shadows > 0);
         }
+        self.draw_vehicles(stage, scene, aspect, alpha, settings.shadows > 0);
         stage.world_end = stage.list.len() as u32;
         stage.flags = 0;
         stage.at = Mat4::IDENTITY;
         courts::draw(stage, &self.sim, scene, alpha as f32);
         self.particles.draw(stage, w, eye, cam);
         self.particles.weather(stage, w, eye, scene.clock, [scene.rain, scene.snow], cam);
-        if show_hand {
+        if show_hand && self.ride.plan.is_some() {
+            self.draw_placement(stage, eye);
+        } else if show_hand && self.sim.fleet.current().is_none() {
             if let Some(h) = hit { self.draw_target(stage, eye, h); }
             self.draw_hand(stage, scene, settings.hand_motion);
         }

@@ -215,7 +215,9 @@ fn box_indices() -> [u16; 72] {
 fn solid_skin(layers: [u32; 2]) -> bool {
     let layer = layers[0] & 1023;
     let index = layer.wrapping_sub(skin_layer(Skin::Plain)) as usize;
-    matches!(Skin::ALL.get(index), Some(Skin::Plain | Skin::Fluff | Skin::Pelt | Skin::Shell | Skin::Chitin | Skin::Scales | Skin::Feather | Skin::Charcoal | Skin::Sleeve))
+    matches!(Skin::ALL.get(index), Some(Skin::Plain | Skin::Fluff | Skin::Pelt | Skin::Shell | Skin::Chitin | Skin::Scales | Skin::Feather | Skin::Charcoal | Skin::Sleeve
+        | Skin::Enamel | Skin::Airframe | Skin::Machined | Skin::Carbon | Skin::Tread | Skin::Radiator
+        | Skin::Upholstery | Skin::Lens | Skin::Console | Skin::Chevron))
         && layers == all_faces(layer)
 }
 

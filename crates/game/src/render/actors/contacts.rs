@@ -14,6 +14,23 @@ pub(crate) struct Contact {
 }
 
 impl Stage {
+    pub(crate) fn vehicle_shade(&mut self, kind: fellspar_core::vehicle::VehicleKind, feet: Vec3, yaw: f32) {
+        use fellspar_core::vehicle::VehicleKind::*;
+        if self.contacts.len() >= CAPACITY { return; }
+        let (width, length) = match kind {
+            Roadster => (1.45, 2.60),
+            Rover => (1.58, 2.84),
+            Falcon => (1.75, 4.20),
+            Kestrel => (1.84, 3.18),
+        };
+        let (s, c) = yaw.sin_cos();
+        let fade = ((60.0 - feet.length()) * 0.06).min(1.0);
+        self.contacts.push(Contact {
+            centre: feet.extend(0.43 * fade),
+            axes: Vec4::new(c * width, s * width, -s * length, c * length),
+        });
+    }
+
     pub(crate) fn ground_shade(&mut self, kind: Kind, feet: Vec3, yaw: f32, first: usize) {
         let t = kind.traits();
         if t.flies || t.swims || !kind.is_living() || self.contacts.len() >= CAPACITY { return; }

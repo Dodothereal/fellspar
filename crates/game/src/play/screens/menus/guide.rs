@@ -91,7 +91,7 @@ const PAGES: [Page; GUIDE_PAGES] = [
         (Item(id::FELL_BRICK), "Build freely", "Press E for the catalogue. Left click for a stack,", "right click for one, or Shift-click to store it."),
         (Item(id::MARBLE_TILE), "Copy a block", "Point at a block and press the middle mouse button", "to select the same material for building."),
         (Item(it::DOWN), "Take flight", "Press F or tap Space twice. Hold Space to rise and", "Shift to descend. Hold Ctrl or R to fly faster."),
-        (Item(id::WAYSTONE), "Visit every dimension", "Press M anywhere in Shape to choose a destination.", "Press F1 to hide the interface for a clean view."),
+        (Item(id::WAYSTONE), "Drive or fly", "Press E, choose Vehicles, then click a model.", "Right-click to drive. Press V to get in or out."),
     ] },
     Page { title: "Food and health", landscape: Dimension::Surface, entries: [
         (Item(it::BRAMBLEBERRIES), "Eat when hungry", "Pick berries from brambles. Hold right click with food", "selected to eat. Each drumstick holds two food points."),

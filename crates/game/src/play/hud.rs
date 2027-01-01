@@ -4,6 +4,7 @@ mod belt;
 mod courts;
 mod navigation;
 mod pips;
+mod vehicles;
 #[cfg(test)]
 mod tests;
 
@@ -22,14 +23,18 @@ use glam::{Vec2, vec2};
 const IVORY: Ink = Ink::rgb(0xFFF9E6);
 const RED: Ink = Ink::rgb(0xF54935);
 
-pub fn draw(ui: &mut Ui, gpu: &Gpu, s: &Session, hud: bool, time: f32, hit: Option<Hit>) {
+pub fn draw(ui: &mut Ui, gpu: &Gpu, s: &Session, hud: bool, time: f32, hit: Option<Hit>, scene: &crate::render::Scene) {
     if !hud {
         return;
     }
     let top = navigation::draw(ui, gpu, &s.sim);
     let clear = boss(ui, gpu, &s.sim, top);
-    sight(ui, gpu, &s.sim, ui.size * 0.5, hit);
-    let above = belt::draw(ui, gpu, &s.sim.player, time);
+    let above = if let Some(y) = vehicles::instruments(ui, gpu, s, time, scene) {
+        y
+    } else {
+        if !vehicles::prompt(ui, gpu, &s.sim) { sight(ui, gpu, &s.sim, ui.size * 0.5, hit); }
+        belt::draw(ui, gpu, &s.sim.player, time)
+    };
     notices(ui, gpu, s, above, clear);
     pickups(ui, gpu, s);
 }
@@ -186,10 +191,11 @@ fn notices(ui: &mut Ui, gpu: &Gpu, s: &Session, above: f32, clear: f32) {
     let p = &s.sim.player;
     let held = p.holding();
     let mut bottom = above;
-    if p.mode == Mode::Wander && matches!(held.def().does, Use::Bow) && p.pack.count(it::ARROW) == 0 {
+    let hands = s.sim.fleet.current().is_none() && s.ride.plan.is_none();
+    if hands && p.mode == Mode::Wander && matches!(held.def().does, Use::Bow) && p.pack.count(it::ARROW) == 0 {
         caption(ui, gpu, vec2(mid, bottom - 19.0), "No arrows", 19.0, AMBER);
         bottom -= 28.0;
-    } else if s.named > 0.0 && !held.is_empty() && s.sim.mining.is_none() && s.sim.draw == 0.0 {
+    } else if hands && s.named > 0.0 && !held.is_empty() && s.sim.mining.is_none() && s.sim.draw == 0.0 {
         let a = (s.named * 1.6).min(1.0);
         let name = if held.id == it::EMBER_DRILL && p.mode == Mode::Wander {
             "Ember Drill   /   3x3 in natural ground   /   Crouch for one block"

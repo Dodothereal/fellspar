@@ -896,6 +896,9 @@ pub fn review(args: &[String]) {
 #[cfg(test)]
 mod walkthrough;
 
+#[cfg(test)]
+mod vehicles;
+
 /// Matched real Game::frame, full-quality outdoor weather and crowd recording.
 /// Fixed input clock, legacy and candidate compile THIS IDENTICAL fixture.
 /// GPU completions determine throughput, not the simulation step or refresh.

@@ -43,6 +43,7 @@ pub enum Cue {
     Quench,
     Thunder,
     Warp,
+    Vehicle(super::VehicleSound),
     Tap,
     Satchel,
     Slash,
@@ -72,6 +73,7 @@ pub fn every_cue() -> Vec<Cue> {
     v.extend(Kind::LIVING.iter().flat_map(|&k| [Cue::Voice(k), Cue::Wound(k), Cue::Slain(k)]));
     v.extend(Adventure::ALL.map(Cue::Adventure));
     v.extend((0..CHIME_VOICES).map(Cue::Chime));
+    v.extend(super::VehicleSound::all().map(Cue::Vehicle));
     v.extend([
         Cue::Land,
         Cue::Hurt,
@@ -113,6 +115,7 @@ pub fn takes(c: Cue) -> u32 {
         Cue::Wound(k) if ENCOUNTERS.contains(&k) => 4,
         Cue::Break(_) | Cue::Place(_) | Cue::Voice(_) | Cue::Equip | Cue::Draw | Cue::Dive | Cue::Surface => 3,
         Cue::Chime(_) | Cue::Warp => 1,
+        Cue::Vehicle(effect) => return effect.takes(),
         _ => 2,
     };
     patches::takes(c, fallback)
@@ -369,6 +372,7 @@ fn procedural(c: Cue, take: u32, sr: f32) -> Vec<f32> {
         s.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
     };
     match c {
+        Cue::Vehicle(effect) => effect.render(take, sr),
         Cue::Break(s) => {
             let mut t = Take::new(0.75, sr, seed);
             contact(&mut t, 0.0, s, 1.0);

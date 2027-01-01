@@ -120,6 +120,8 @@ pub struct Realm {
     machines: Vec<(Pos, Machine)>,
     #[serde(default)]
     residents: Vec<Resident>,
+    #[serde(default, skip_serializing_if = "crate::vehicle::Fleet::is_empty")]
+    fleet: crate::vehicle::Fleet,
     #[serde(default)]
     chart: FxHashSet<(i32, i32)>,
     #[serde(default)]
@@ -158,6 +160,7 @@ impl Realm {
             tick: s.tick,
             random_state: Some(s.seed),
             weather: s.weather,
+            fleet: s.fleet.snapshot(),
             machines: s.machines.iter().map(|(p, m)| (*p, m.clone())).collect(),
             residents: s.creatures.iter()
                 .filter(|c| !c.dead && match c.kind {
@@ -228,6 +231,8 @@ impl Realm {
         sim.tick = self.tick;
         if let Some(state) = self.random_state { sim.seed = state; }
         sim.weather = self.weather;
+        sim.fleet = self.fleet;
+        sim.fleet.resume(&sim.player);
         sim.machines.extend(self.machines);
         sim.chart_seen = self.chart;
         sim.pin = self.pin;
@@ -258,7 +263,7 @@ impl Sim {
     /// Build the destination without consuming the running simulation. The
     /// caller commits the transition only after both saves have succeeded.
     pub fn crossing(&self, seed: u64, dimension: Dimension) -> Option<Sim> {
-        if dimension == self.dimension() || self.player.dead || self.landing {
+        if dimension == self.dimension() || self.player.dead || self.landing || self.fleet.current().is_some() {
             return None;
         }
         let mut player = self.player.clone();

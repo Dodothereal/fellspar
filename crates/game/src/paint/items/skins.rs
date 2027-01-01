@@ -1,4 +1,6 @@
-/// Surfaces for creatures and effects, painted after the item icons.
+mod motor;
+
+/// Surfaces for creatures, effects and vehicles, painted after the item icons.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u16)]
 pub enum Skin {
@@ -23,6 +25,18 @@ pub enum Skin {
     Sleeve,
     Spark,
     Puff,
+    Enamel,
+    Airframe,
+    Machined,
+    Carbon,
+    Tread,
+    Radiator,
+    Upholstery,
+    Canopy,
+    Lens,
+    Console,
+    Chevron,
+    Roundel,
 }
 
 impl Skin {
@@ -45,6 +59,18 @@ impl Skin {
         Skin::Sleeve,
         Skin::Spark,
         Skin::Puff,
+        Skin::Enamel,
+        Skin::Airframe,
+        Skin::Machined,
+        Skin::Carbon,
+        Skin::Tread,
+        Skin::Radiator,
+        Skin::Upholstery,
+        Skin::Canopy,
+        Skin::Lens,
+        Skin::Console,
+        Skin::Chevron,
+        Skin::Roundel,
     ];
 }
 
@@ -74,6 +100,9 @@ const SLEEVE: Ramp = ramp([0x784D4C, 0x8B6261, 0x906968, 0xE6DFDA, 0xF6EFEB, 0xF
 #[rustfmt::skip]
 pub fn paint_skin(s: Skin) -> Art {
     match s {
+        Skin::Enamel | Skin::Airframe | Skin::Machined | Skin::Carbon |
+        Skin::Tread | Skin::Radiator | Skin::Upholstery | Skin::Canopy |
+        Skin::Lens | Skin::Console | Skin::Chevron | Skin::Roundel => motor::paint(s),
         Skin::Plain => Art::fill(0.0, |_, _| Px::new([1.0; 3], 0.0)),
         Skin::Fluff => tile(&[FUR], &[
             b"3433234443344333",
