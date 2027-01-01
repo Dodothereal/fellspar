@@ -3,11 +3,11 @@
 use super::*;
 use wheel::Tyre;
 
-const OCHRE: u32 = 0xEB8B29;
-const SUN: u32 = 0xFFB83F;
-const CLAY: u32 = 0xAD5425;
-const PINE: u32 = 0x155059;
-const LINEN: u32 = 0xFFF0C9;
+const OCHRE: u32 = 0xCF833B;
+const SUN: u32 = 0xE6B056;
+const CLAY: u32 = 0xA35734;
+const PINE: u32 = 0x254D4F;
+const LINEN: u32 = 0xF3E2C3;
 const HOOK: u32 = 0xF64B39;
 
 pub(super) fn draw(s: &mut Stage, p: &Pose, d: Detail) {

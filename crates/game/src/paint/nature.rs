@@ -89,32 +89,10 @@ mod tests {
     }
 
     #[test]
-    fn ground_clusters_survive_at_eight_pixels_per_block() {
-        // At this mip, a single pixel covers a four-by-four patch. Check
-        // the contrast of whole patches so isolated glints cannot pass.
-        for t in [
-            Fellstone, Darkfell, Chalk, Ochrestone, Basalt, Loam, Sand, OchreSand, Scree,
-            SunSward, DuskSward, EmberSward, MireSward, TealSward,
-            HeatherSward, SageSward, RoseSward, MossSward, AmberSward, AshSward,
-            Rosestone, Verdigris, Pumice, Shale, Travertine, Jasper,
-        ] {
-            let layer = crate::paint::bake(&crate::paint::paint(t));
-            let mip = &layer.color[2];
-            let brightness = || mip.as_chunks::<4>().0.iter().map(|p| {
-                0.21 * p[0] as f32 + 0.72 * p[1] as f32 + 0.07 * p[2] as f32
-            });
-            let n = (mip.len() / 4) as f32;
-            let mean = brightness().sum::<f32>() / n;
-            let deviation = (brightness().map(|v| (v - mean).powi(2)).sum::<f32>() / n).sqrt();
-            assert!((7.0..22.0).contains(&deviation), "{t:?} contrast {deviation}");
-        }
-    }
-
-    #[test]
-    fn mirrored_cliffs_do_not_form_chevrons() {
+    fn mirrored_cliffs_and_drifts_do_not_form_chevrons() {
         // Compare both diagonals one coarse paint cell apart. If one
         // direction is much smoother, mirroring joins those lines into Vs.
-        for t in [Basalt, Darkfell, Fellstone, Loam, Scree] {
+        for t in [Basalt, Darkfell, Fellstone, Loam, Scree, Sand, OchreSand, Snow] {
             let a = crate::paint::paint(t);
             let luma = |i: usize| {
                 let [r, g, b] = a.rgb[i];

@@ -17,8 +17,8 @@ pub use skins::{Skin, paint_skin};
 /// Six hand-picked inks from deepest shadow to glint. Only the light end of
 /// a luminous ramp burns brightly, so even a glowing blade keeps its facets.
 #[derive(Clone, Copy)]
-struct Ramp {
-    colors: [u32; 6],
+pub(crate) struct Ramp {
+    pub(crate) colors: [u32; 6],
     gloss: f32,
     glow: f32,
 }
@@ -36,26 +36,37 @@ impl Ramp {
         Self { gloss, glow, ..self }
     }
 
+    pub(crate) fn emission(self, shade: u8) -> f32 {
+        self.glow * (shade as f32 / 5.0)
+    }
+
     fn pixel(self, shade: u8) -> Px {
         let light = shade as f32 / 5.0;
         Px::new(hex(self.colors[shade as usize]), 0.12 + light * 0.18)
             .gloss(self.gloss)
-            .glow(self.glow * light)
+            .glow(self.emission(shade))
     }
 }
 
-const FLINT: Ramp = ramp([0x282535, 0x403E51, 0x605C70, 0x878698, 0xAFB1BE, 0xE2DFD7]).finish(0.26, 0.0);
-const COPPER: Ramp = ramp([0x53263A, 0x8B3941, 0xC45A3C, 0xF0874D, 0xFFB968, 0xFFE1A8]).finish(0.54, 0.0);
-const IRON: Ramp = ramp([0x293144, 0x465678, 0x7286A0, 0xA6BACA, 0xDBE9E9, 0xFFFFF1]).finish(0.64, 0.0);
-const SPAR: Ramp = ramp([0x202B64, 0x2F53AD, 0x228FE4, 0x3DCEE6, 0x95FFF3, 0xF4FFFF]).finish(0.72, 0.32);
-const STAR: Ramp = ramp([0x32205A, 0x553592, 0x7256CF, 0xA484F5, 0xDCBCFF, 0xFFF4FF]).finish(0.77, 0.24);
-const GOLD: Ramp = ramp([0x64313C, 0xA5522D, 0xDA8125, 0xFFB637, 0xFFE572, 0xFFFAC9]).finish(0.56, 0.05);
-const HIDE: Ramp = ramp([0x462334, 0x713238, 0x98482F, 0xBE693B, 0xDF9252, 0xF8BF76]);
-const WOOD: Ramp = ramp([0x482733, 0x73402F, 0xA46239, 0xD2904D, 0xF5BD72, 0xFFE1A1]);
-const TEAL: Ramp = ramp([0x1C2841, 0x1D4553, 0x22676A, 0x409891, 0x7BD4BB, 0xBFF8D6]);
-const IVORY: Ramp = ramp([0x4B3741, 0x826058, 0xB89273, 0xE2C497, 0xFFE5B6, 0xFFF7DB]);
-const LEAF: Ramp = ramp([0x26373C, 0x305846, 0x47804D, 0x84AD47, 0xC2D95B, 0xF4F99E]);
-const EMBER: Ramp = ramp([0x542336, 0x9E2931, 0xE14222, 0xFF7C28, 0xFFCB46, 0xFFF4A2]).finish(0.3, 0.84);
+// The first ink doubles as the cut edge. Keep its local hue even in
+// shadow, with room for a brighter facet on the metal and crystal ramps.
+const FLINT: Ramp = ramp([0x24232B, 0x373542, 0x4B4857, 0x615F70, 0x85838F, 0xBDB9B6]).finish(0.13, 0.0);
+const COPPER: Ramp = ramp([0x39252B, 0x6E3E35, 0x965037, 0xBA6B46, 0xD88B59, 0xEFB984]).finish(0.31, 0.0);
+pub(crate) const IRON: Ramp = ramp([0x232831, 0x3E4652, 0x5E6870, 0x858B8B, 0xABB4AF, 0xDCDCCC]).finish(0.36, 0.0);
+const SPAR: Ramp = ramp([0x202C42, 0x2C496A, 0x386F96, 0x4F9DB4, 0x84CDC9, 0xC5E7D6]).finish(0.4, 0.17);
+const STAR: Ramp = ramp([0x292233, 0x493A60, 0x6B538A, 0x8974AF, 0xB6A3CC, 0xE6D7DD]).finish(0.42, 0.13);
+const GOLD: Ramp = ramp([0x3F2B27, 0x80502F, 0xAE712F, 0xD29A3C, 0xE7BB5D, 0xF5DC98]).finish(0.34, 0.04);
+pub(crate) const BRASS: Ramp = ramp([0x382629, 0x684433, 0x976438, 0xC7904E, 0xDEB26D, 0xF0D799]).finish(0.3, 0.0);
+pub(crate) const HIDE: Ramp = ramp([0x362329, 0x593332, 0x7B4537, 0x9E5E42, 0xBD8054, 0xD5A06F]).finish(0.07, 0.0);
+pub(crate) const WOOD: Ramp = ramp([0x35252A, 0x583931, 0x805336, 0xA97950, 0xC99563, 0xDFB882]).finish(0.06, 0.0);
+const TEAL: Ramp = ramp([0x202E33, 0x2D4949, 0x426B63, 0x5D9181, 0x88BCA0, 0xB9D2AC]).finish(0.14, 0.0);
+pub(crate) const IVORY: Ramp = ramp([0x3B3030, 0x6E5246, 0xA47E5B, 0xC7A47A, 0xE1C597, 0xF2E2BD]).finish(0.09, 0.0);
+const LEAF: Ramp = ramp([0x242E29, 0x354A39, 0x536F45, 0x758F58, 0x9FAE62, 0xC7CC82]).finish(0.04, 0.0);
+const EMBER: Ramp = ramp([0x37232B, 0x7E3730, 0xBB4A2C, 0xE07332, 0xF1A744, 0xFADA85]).finish(0.16, 0.62);
+
+// Icons and the articulated first-person models dress each tier alike.
+pub(crate) const TOOL_METALS: [Ramp; 5] = [FLINT, COPPER, IRON, SPAR, STAR];
+pub(crate) const TOOL_BINDINGS: [Ramp; 5] = [IVORY, TEAL, BRASS, GOLD, SPAR];
 
 // Stencils use 0-5 for the main material, A-F and a-f for two accent
 // materials. Dots leave earlier paint intact. # cuts a dark inner seam.
@@ -87,20 +98,20 @@ impl Grid {
         }
     }
 
-    fn render(&self, inks: &[Ramp], outline: bool) -> Art {
+    fn render(&self, inks: &[Ramp]) -> Art {
         // One logical pixel of ink, keeping diagonal corners open. Use the
         // original grid for the neighbour test so the stroke never spreads.
-        Art::fill(0.16, |u, v| {
+        let edge = Px::new(hex(inks[0].colors[0]), 0.08).gloss(0.04);
+        Art::fill(0.1, |u, v| {
             let (x, y) = ((u * 16.0) as usize, (v * 16.0) as usize);
             let mark = self.0[y][x];
-            if outline
-                && mark == b'.'
+            if mark == b'.'
                 && ((x > 0 && self.0[y][x - 1] != b'.')
                     || (x < 15 && self.0[y][x + 1] != b'.')
                     || (y > 0 && self.0[y - 1][x] != b'.')
                     || (y < 15 && self.0[y + 1][x] != b'.'))
             {
-                return ink(b'#', inks);
+                return edge;
             }
             ink(mark, inks)
         })
@@ -111,7 +122,7 @@ impl Grid {
 fn icon(inks: &[Ramp], rows: &[&str]) -> Art {
     let mut grid = Grid::new();
     grid.draw(1, (16 - rows.len()) / 2, rows);
-    grid.render(inks, true)
+    grid.render(inks)
 }
 
 pub fn count() -> usize {

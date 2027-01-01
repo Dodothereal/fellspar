@@ -135,12 +135,25 @@ fn catalogue_poses(mut check: impl FnMut(u16, HandPose)) {
     }
 }
 
+// Dimensions are independent of pose. Hand wraps, arrow flights and
+// tool heads now use the same inks as their counterparts on the player.
+fn size(a: &actors::Actor) -> Vec3 {
+    Vec3::from_array(std::array::from_fn(|i| Vec3::from_array(a.rows.map(|row| row[i])).length()))
+}
+
+pub(super) fn bow_string(a: &actors::Actor) -> bool {
+    let v = size(a) / hand::PX;
+    v.x < 0.4 && v.z < 0.4 && v.y > 30.0
+}
+
+fn arrow_shaft(a: &actors::Actor) -> bool {
+    (size(a) / hand::PX).abs_diff_eq(vec3(1.2, 1.2, 48.0), 0.001)
+}
+
 #[test]
 fn catalogue_animates_without_hands_cuffs_or_near_plane_cuts() {
-    // Skin, cloth and clasp colours identify the unarmed model. The blade
-    // wrapping shares the cuff's leather dye, but is much narrower.
     let fist = stage(0, &pose(0.0, 0.0));
-    let unarmed: Vec<_> = fist.list.iter().map(|a| a.tint).collect();
+    let unarmed: Vec<_> = fist.list.iter().map(|a| (a.tint, size(a))).collect();
     let mut stage = actors::Stage::default();
     catalogue_poses(|held, pose| {
         stage.clear();
@@ -152,9 +165,9 @@ fn catalogue_animates_without_hands_cuffs_or_near_plane_cuts() {
         assert!(transform.is_finite() && transform.inverse().is_finite());
         assert_eq!(stage.at, Mat4::IDENTITY);
         for actor in &stage.list {
-            if held != 0 && unarmed.contains(&actor.tint) {
-                let width = point(actor, Vec3::X).distance(point(actor, Vec3::ZERO));
-                assert!(actor.tint == actors::rgb(0x955337) && width < 0.12, "unarmed part {:x} on {held}", actor.tint);
+            if held != 0 {
+                let on_arm = unarmed.iter().any(|&(ink, dims)| actor.tint == ink && dims.abs_diff_eq(size(actor), 0.0001));
+                assert!(!on_arm, "unarmed part {:x} on {held}", actor.tint);
             }
             assert_eq!(actor.flags & (actors::HAND | actors::CARD), actors::HAND, "{held}");
             assert!(actor.rows.iter().all(|r| r.is_finite()));
@@ -375,9 +388,9 @@ fn bow_keeps_the_arrow_on_the_string_and_settles_at_full_draw() {
         let s = stage(it::BOW, &pose(0.0, t));
         let proj = projection(1.0, s.hand_aim);
         assert!(s.list.iter().any(|a| bounds(a, proj).0.y < -1.0), "bow leaves the lower edge at {t}");
-        let shaft = s.list.iter().find(|a| a.tint == actors::rgb(0xD2904D)).unwrap();
+        let shaft = s.list.iter().find(|a| arrow_shaft(a)).unwrap();
         let nock = point(shaft, Vec3::Z * 0.5);
-        let strings = s.list.iter().filter(|a| a.tint == actors::rgb(0xFFEAC3));
+        let strings = s.list.iter().filter(|a| bow_string(a));
         assert_eq!(strings.clone().count(), 2);
         for string in strings {
             let end = point(string, Vec3::Y * 0.5);
@@ -404,7 +417,7 @@ fn bow_releases_the_arrow_before_lowering_its_aim() {
     for step in (0..=100).rev() {
         let follow = step as f32 / 100.0;
         let s = stage(it::BOW, &HandPose { follow, ..pose(0.0, 0.0) });
-        assert!(!s.list.iter().any(|a| a.tint == actors::rgb(0xD2904D)));
+        assert!(!s.list.iter().any(arrow_shaft));
         assert_eq!(s.list.len(), rest.list.len());
         assert!(s.hand_aim <= aim);
         aim = s.hand_aim;

@@ -1,33 +1,33 @@
 //! Fitted wood, woven plant fibre and interior fittings.
 
-use super::super::brush::tone;
 use super::*;
 
-const WALNUT: [u32; 7] = [0x2F1E29, 0x4F2C2B, 0x703D2E, 0x935333, 0xB97240, 0xD99958, 0xF5C17C];
+const WALNUT: [u32; 7] = [0x49332D, 0x5D4034, 0x704D3A, 0x805941, 0x906749, 0xA47A56, 0xB68C64];
 
-// Broad earlywood in uneven bands interrupted by narrow dark pin knots.
-// The grain runs in the second coordinate, including on diagonal braces.
+// Run the grain along the second coordinate so it can also follow rails
+// and diagonal braces. The stripe doubles back around a single pin knot.
 fn timber(x: i32, y: i32, shade: usize) -> Px {
-    let drift = [0, 0, 0, 1, 1, 2, 1, 1, 0, 0, 0, -1, -1, -1, 0, 0][(y as usize & 31) / 2];
-    let u = (x + drift) & 15;
+    let drift = [0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 2, 1, 1, 0, 0, 0][(y as usize & 31) / 2];
+    let u = (x + drift) & 31;
     match (u, y & 31) {
-        (8, 8..=11) | (13, 23..=25) => finish(WALNUT[shade - 2], 0.32, 0.13),
-        (0 | 7, 2..=18) | (3 | 12, 14..=28) => finish(WALNUT[shade - 1], 0.41, 0.16),
-        (1, 4..=12) | (9, 8..=14) | (4 | 14, 21..=30) => finish(WALNUT[shade + 1], 0.52, 0.26),
-        _ => finish(WALNUT[shade], 0.47, 0.19),
+        (13..=14, 14..=16) | (14, 17..=18) => finish(WALNUT[shade - 2], 0.365, 0.07),
+        (11..=12, 12..=21) | (13, 19..=24) | (22..=23, 3..=12) | (6, 24..=31) => finish(WALNUT[shade - 1], 0.395, 0.08),
+        (15..=16, 11..=20) | (7..=8, 2..=10) | (25..=26, 21..=28) => finish(WALNUT[shade + 1], 0.46, 0.14),
+        _ => finish(WALNUT[shade], 0.43, 0.105),
     }
 }
 
-/// Side stiles, mortised rails and the same small pegs on both panels.
+/// Mortised joints with two oak pegs. Continue the side stiles past
+/// the ends of the rails so the corner reads on adjoining blocks.
 fn border(x: i32, y: i32) -> Option<Px> {
     let (a, b) = (x.min(31 - x), y.min(31 - y));
     Some(match (a, b) {
-        (1..=2, 1..=2) => stud(&OAK, x + 1, y + 1),
-        (0, _) | (4, _) | (_, 0 | 4) => recess(WALNUT[0]),
-        (1 | 3, _) => finish(WALNUT[if x == 1 || x == 28 { 4 } else { 1 }], 0.47, 0.23),
-        (2, _) => timber(x, y, 3),
-        (_, 1..=3) if y == 1 || y == 28 => finish(WALNUT[4], 0.51, 0.23),
-        (_, 1..=3) => timber(y, x, 2),
+        (1..=2, 1..=2) if (x < 16) == (y < 16) => finish(OAK[3], 0.46, 0.11),
+        (0..=3, _) if x == 31 => finish(WALNUT[1], 0.355, 0.07),
+        (3, 0..=3) => finish(WALNUT[1], 0.375, 0.075),
+        (0..=3, _) => timber(x + 6, y, 2),
+        (_, 0..=3) if y == 31 => finish(WALNUT[1], 0.37, 0.075),
+        (_, 0..=3) => timber(y + 17, x, 3),
         _ => return None,
     })
 }
@@ -38,16 +38,16 @@ pub(super) fn frame(x: i32, y: i32) -> Px {
     }
     let (a, b) = (x.min(31 - x), y.min(31 - y));
     if a == 15 && b == 15 {
-        return stud(&OAK, x + 1, y + 1);
+        return finish(OAK[4], 0.50, 0.15);
     }
     // A lap joint at the centre, with one continuous brace above it.
-    let d = if (x + y - 31).abs() <= 3 { x + y - 31 } else { y - x };
+    let rising = x + y - 31;
+    let d = if rising.abs() <= 2 { rising } else { y - x };
     match d {
-        -3 | 3 => recess(WALNUT[0]),
-        -2 => finish(WALNUT[4], 0.50, 0.26),
-        -1..=1 => timber(d + 4, x, if x + y > 34 { 2 } else { 3 }),
-        2 => finish(WALNUT[1], 0.37, 0.13),
-        _ if a.min(b) == 5 || d.abs() == 4 => finish(0xB28763, 0.26, 0.06),
+        -2 if (6..=13).contains(&x) || x >= 21 => finish(WALNUT[4], 0.455, 0.125),
+        -2..=1 => timber(d + 7, x, if rising.abs() <= 2 { 3 } else { 2 }),
+        2 => finish(WALNUT[1], 0.35, 0.075),
+        _ if a.min(b) == 4 || d.abs() == 3 => finish(0xB39A7B, 0.31, 0.035),
         _ => finishes::plaster(x, y),
     }
 }
@@ -57,133 +57,141 @@ pub(super) fn panel(x: i32, y: i32) -> Px {
         return px;
     }
     match (x, y) {
-        (_, 5) | (11 | 20, _) => recess(WALNUT[1]),
-        (_, 26) | (5 | 12 | 21, _) => finish(WALNUT[5], 0.43, 0.25),
-        _ => timber(x, y, if (12..20).contains(&x) { 4 } else { 3 }),
+        (_, 4) | (4 | 27, _) => finish(WALNUT[1], 0.305, 0.07),
+        (12 | 20, _) => finish(WALNUT[2], 0.36, 0.085),
+        (13, 7..=16) | (21, 17..=24) | (7..=18, 27) => finish(WALNUT[5], 0.455, 0.155),
+        _ => timber(x, y, if (13..20).contains(&x) { 4 } else { 3 }),
     }
 }
 
-/// Two forged copper bands. Offset the rivets from the little patches
-/// of verdigris around their sockets.
+/// Fold two straps around the beam. A little verdigris has collected
+/// against the lower rivet, leaving the worn centre of the strap bright.
 pub(super) fn beam(x: i32, y: i32) -> Px {
-    let (a, b) = (x.min(31 - x), y.min(31 - y));
-    if (5..=6).contains(&a) && (4..=5).contains(&b) {
-        return stud(&BRASS, x + 1, y);
-    }
-    match b {
-        2 | 7 => recess(WALNUT[0]),
-        3..=6 if matches!((x, y), (9..=12, 6) | (11..=14, 5) | (21..=24, 27) | (20..=21, 28)) => finish(0x539080, 0.50, 0.30),
-        3..=6 if y == 3 || y == 25 => metal(if a < 11 { 0xFFBD77 } else { 0xED8E56 }),
-        3..=6 if y == 6 || y == 28 => metal(0x8B3E2C),
-        3..=6 => metal(if (x + y) % 13 < 4 { 0xD87543 } else { 0xB85337 }),
-        _ if a == 0 => recess(WALNUT[1]),
-        _ if x == 1 || x == 4 || x == 28 => finish(WALNUT[5], 0.46, 0.28),
-        _ if a <= 3 || x == 27 => timber(x, y, 2),
-        _ => timber(x, y, if (10..=18).contains(&x) { 4 } else { 3 }),
+    let a = x.min(31 - x);
+    match (x, y) {
+        (5..=6 | 25..=26, 4..=5 | 26..=27) => finish(BRASS[if y == 4 || y == 26 { 4 } else { 2 }], 0.56, 0.44),
+        (22..=24, 28) => finish(0x486454, 0.45, 0.115),
+        (20..=24, 27 | 28) | (23..=24, 26) => finish(0x688471, 0.485, 0.14),
+        (3..=10, 3) | (12..=19, 25) => finish(0xCE935F, 0.525, 0.39),
+        (_, 2 | 24) => finish(WALNUT[2], 0.37, 0.085),
+        (_, 7 | 29) => finish(WALNUT[0], 0.315, 0.065),
+        (_, 6 | 28) => finish(0x8B523C, 0.46, 0.205),
+        (_, 3..=5 | 25..=27) => {
+            let c = if a < 4 { 0x955A40 } else if a < 9 { 0xB3764C } else { 0xA36747 };
+            finish(c, 0.49, 0.31)
+        }
+        (0..=2 | 29..=31, _) => finish(WALNUT[2], 0.37, 0.08),
+        (3, 10..=19) | (17..=18, 8..=13) => finish(WALNUT[4], 0.45, 0.135),
+        _ => timber(x, y, if (16..=21).contains(&x) { 4 } else { 3 }),
     }
 }
 
 pub(super) fn end_grain(x: i32, y: i32) -> Px {
     let edge = x.min(31 - x).min(y.min(31 - y));
-    if edge < 2 {
-        return finish(WALNUT[if edge == 0 { 1 } else { 4 }], 0.31, 0.16);
-    }
-    let (a, b) = ((x - 14).abs(), (y - 16).abs());
+    let (a, b) = ((x - 13).abs(), (y - 17).abs());
     let ring = a.max(b) + a.min(b) / 3 + i32::from(y < 10 && x > 12);
-    if matches!((x, y), (18..=21, 11) | (21, 7..=10) | (22, 3..=7) | (2..=6, 20) | (7..=8, 19)) {
-        return recess(WALNUT[1]);
-    }
-    match ring {
-        0..=1 => finish(WALNUT[2], 0.38, 0.19),
-        3 | 7 | 10 | 14 => finish(WALNUT[3], 0.40, 0.17),
-        4 | 8 | 11 | 15 => finish(WALNUT[5], 0.50, 0.25),
-        _ => finish(WALNUT[4], 0.45, 0.21),
+    match (x, y) {
+        // A drying split from the outer corner towards the pith.
+        (23, 0..=4) | (22, 4..=7) | (21, 7..=9) | (18..=20, 10) | (18, 11..=13) => finish(WALNUT[1], 0.31, 0.07),
+        (19..=21, 11) => finish(WALNUT[5], 0.46, 0.105),
+        _ if edge == 0 => finish(WALNUT[2], 0.365, 0.07),
+        _ if ring <= 1 => finish(WALNUT[1], 0.345, 0.085),
+        _ if ring == 4 || ring == 9 && y >= 12 || ring == 13 && x >= 9 => finish(WALNUT[3], 0.395, 0.085),
+        _ if ring == 6 && y < 16 || ring == 10 && x < 15 || (14..=15).contains(&ring) && x >= 16 => finish(WALNUT[5], 0.455, 0.11),
+        _ => finish(WALNUT[4], 0.43, 0.10),
     }
 }
 
-/// Rotate the floor lattice 45 degrees. Four cells along each diagonal
-/// make a board, then the short end butts into the following board's side.
+/// Four diagonal cells form each strip of parquet. The end grain butts
+/// against the side of the next board. The two cuts take the wax differently.
 pub(super) fn parquet(x: i32, y: i32) -> Px {
     let (a, b) = ((x + y) & 63, (y - x) & 63);
     let cell = (a / 8 + b / 8) & 7;
     let (along, across) = if cell < 4 { (a, b) } else { (b, a) };
     let (u, v) = ((cell % 4) * 8 + along % 8, across % 8);
-    let i = 3 + usize::from(cell < 4) + (across / 8 % 2) as usize;
+    let shade = if cell < 4 { [5, 4, 4, 5] } else { [3, 3, 4, 3] }[(across / 8 % 4) as usize];
     match (u, v) {
-        (0, _) | (_, 0) => finish(WALNUT[1], 0.29, 0.15),
-        (1, _) | (_, 1) => finish(WALNUT[i + 1], 0.43, 0.52),
-        (31, _) | (_, 7) => finish(WALNUT[i - 1], 0.39, 0.26),
-        (4..=18, 3) | (19..=24, 4) => finish(WALNUT[i - 1], 0.44, 0.31),
-        (10..=14, 4) | (22..=27, 5) => finish(WALNUT[i + 1], 0.53, 0.56),
-        _ => finish(WALNUT[i], 0.49, 0.43),
+        (0..=1, _) => finish(WALNUT[2], 0.365, 0.115),
+        (_, 0) => finish(WALNUT[shade - 1], 0.39, 0.145),
+        (6..=15, 3..=4) | (16..=21, 4..=5) if shade == 5 => finish(WALNUT[4], 0.425, 0.205),
+        (8..=15, 5..=6) if shade == 3 => finish(WALNUT[4], 0.465, 0.24),
+        _ => finish(WALNUT[shade], 0.44, if cell < 4 { 0.23 } else { 0.165 }),
     }
 }
 
-/// Loose strands catch the light as each bundle passes over its neighbour.
+/// Two over, two under, stepping one bundle across on each row.
+/// A split or kink follows the reed through the full length of a bend.
 pub(super) fn rushes(x: i32, y: i32) -> Px {
-    const RUSH: [u32; 7] = [0x53422B, 0x786130, 0x968239, 0xB4A34E, 0xCEC066, 0xE2D984, 0xFFF2AB];
-    let upright = (x / 8 + y / 8) % 2 == 0;
-    let (u, v) = if upright { (x % 8, y % 8) } else { (y % 8, x % 8) };
-    let crown = v.min(7 - v);
-    let strand = [1usize, 3, 2, 3, 3, 2, 3, 2][u as usize];
-    let hue = usize::from(upright) + usize::from(crown >= 2);
-    let i = match (u, v) {
-        (0, 0 | 7) => 0,
-        (1 | 4 | 6, 2..=4) => strand + hue + 1,
-        (_, 0 | 7) => strand - 1,
-        _ => strand + hue,
-    };
-    finish(RUSH[i], 0.18 + 0.065 * (crown as f32 + strand as f32), 0.12)
+    const RUSH: [u32; 6] = [0x685736, 0x79653F, 0x887749, 0x998956, 0xA99862, 0xBCAD77];
+    let pass = (x / 8 + y / 8) % 4;
+    let (across, along, shade) = if pass < 2 { (x, y, 4) } else { (y, x, 3) };
+    let (u, v) = (across % 8, along % 8 + (pass % 2) * 8);
+    let fold = [2, 4, 3, 5][across as usize / 8];
+    match (u, v) {
+        (0..=2, 15) => finish(RUSH[1], 0.32, 0.04),
+        (_, 15) => finish(RUSH[2], 0.355, 0.045),
+        (_, 0..=1 | 14) | (7, 5..=12) => finish(RUSH[shade - 1], 0.39, 0.055),
+        (_, 4..=11) if u == fold => finish(RUSH[shade + 1], 0.49, 0.085),
+        (_, 2..=7) if u == fold + 1 => finish(RUSH[shade - 1], 0.42, 0.06),
+        _ => finish(RUSH[shade], 0.465, 0.065),
+    }
 }
 
-/// Paper panes behind a chamfered wooden grille. Only the paper glows.
+/// Amber paper under a clipped walnut grille. The four short diagonal
+/// ribs screen the edges of the light, leaving its centre unobstructed.
 pub(super) fn wicklight(x: i32, y: i32) -> Px {
     let (a, b) = (x.min(31 - x), y.min(31 - y));
     let (rim, corner) = (a.min(b), a + b);
     match (rim, corner) {
-        (0, _) => recess(WALNUT[0]),
-        (1, _) => finish(WALNUT[if x == 1 || y == 1 { 4 } else { 2 }], 0.54, 0.31),
-        (2..=3, _) if a.max(b) <= 3 => stud(&BRASS, x, y),
-        (2..=3, _) | (_, ..=9) => timber(a, b, 2),
-        (4, _) | (_, 10) => metal(BRASS[3]),
-        (5, _) | (_, 11) => recess(WALNUT[1]),
-        _ if a == 8 || b == 8 || corner == 19 => finish(WALNUT[2], 0.55, 0.21),
+        (0, _) => finish(WALNUT[1], 0.37, 0.075),
+        (2..=3, _) if a.max(b) <= 3 => finish(BRASS[3], 0.51, 0.34),
+        (1..=3, _) | (_, ..=9) => timber(a, b, 2),
+        (4, _) | (_, 10) => finish(BRASS[if x + y < 31 { 3 } else { 2 }], 0.48, 0.28),
+        (5, _) | (_, 11) => finish(WALNUT[1], 0.35, 0.085),
+        (_, 18..=19) => finish(WALNUT[3], 0.46, 0.115),
         _ => {
             let (c, glow) = match (rim, corner) {
-                (6, _) | (_, 12) => (0xDA6730, 0.31),
-                (7..=9, _) | (_, ..=21) => (0xFF9B38, 0.59),
-                (_, 22..=25) => (0xFFD05B, 0.80),
-                (_, 26..=28) => (0xFFEC9D, 0.92),
-                _ => (0xFFFACC, 1.0),
+                (6, _) | (_, 12) => (0xB46436, 0.24),
+                (7..=8, _) | (_, ..=17) => (0xD98A40, 0.44),
+                (_, 20..=23) => (0xE2A04C, 0.625),
+                (_, 24..=26) => (0xEAB963, 0.805),
+                _ => (0xF5D891, 0.96),
             };
-            finish(c, 0.34, 0.08).glow(glow)
+            finish(c, 0.385, 0.045).glow(glow)
         }
     }
 }
 
-/// Cloth-bound books of uneven heights, gilt spine labels and two large
-/// folios laid flat. Each row leaves a little darkness above the books.
+/// Uneven rows of cloth and leather spines. Leave space above the two
+/// folios laid flat. Only the treasured volumes have gilt labels.
 pub(super) fn books(x: i32, y: i32) -> Px {
-    const CLOTH: [u32; 7] = [0xB94A3F, 0x368C89, 0xCC8738, 0x57649E, 0x8E9C4F, 0xA45465, 0xE0BF82];
+    const CLOTH: [[u32; 3]; 7] = [
+        [0x703D33, 0x9D503E, 0xAD6449],
+        [0x374C47, 0x50736B, 0x66877C],
+        [0x875832, 0xB87B3F, 0xC59455],
+        [0x3B4053, 0x536076, 0x697386],
+        [0x4C5037, 0x777947, 0x898B55],
+        [0x603842, 0x844956, 0x9D6066],
+        [0x785E44, 0x9E8158, 0xB4986D],
+    ];
     let v = y % 16;
     match (x, v) {
-        (_, 0) => return finish(WALNUT[5], 0.54, 0.29),
-        (_, 1) => return workshop::sawn(x, y, 2),
-        (_, 2) | (0 | 31, _) => return recess(WALNUT[0]),
-        (1..=2 | 29..=30, _) => return workshop::sawn(y, x, 3),
+        (_, 0) => return finish(WALNUT[4], 0.49, 0.145),
+        (_, 1) => return timber(y, x, 3),
+        (0..=2 | 29..=31, _) => return timber(x, y, 2),
+        (_, 2) => return recess(WALNUT[0]),
         _ => {}
     }
+    let empty = recess(0x392D2C);
     if x >= 18 && y >= 16 {
         return match (x, v) {
-            (19..=27, 12 | 15) => finish(CLOTH[0], 0.46, 0.17),
-            (20..=27, 13..=14) => ink(if v == 13 { 0xD9AA72 } else { 0xFFE2A3 }),
-            (18..=25, 9 | 11) => finish(CLOTH[1], 0.43, 0.22),
-            (18..=24, 10) => ink(0xE5C38C),
-            _ => recess(0x261B29),
+            (19..=27, 12 | 15) | (27, 13..=14) => finish(CLOTH[0][1], 0.44, 0.12),
+            (20..=26, 13..=14) => ink(if v == 13 { 0xA98C61 } else { 0xC8AB76 }),
+            (18..=25, 9 | 11) => finish(CLOTH[1][1], 0.43, 0.12),
+            (18..=24, 10) => ink(0xB49A70),
+            _ => empty,
         };
     }
-    // Position, top, width and cloth colour of each spine. The two slim
-    // volumes on the right lean against the side of the case.
     let lean = (15 - v) / 5;
     let (left, top, width, cloth) = match (y / 16, x) {
         (0, 3..=7) => (3, 5, 5, 0),
@@ -198,13 +206,14 @@ pub(super) fn books(x: i32, y: i32) -> Px {
         _ => (15, 6, 3, 6),
     };
     let u = x - left;
-    if v < top || u < 0 || u >= width - 1 {
-        return recess(0x261B29);
+    if v < top || u < 0 || u >= width {
+        return empty;
     }
-    if (v == top + 2 && cloth != 4) || (v == 14 && width >= 4) || (v == 12 && cloth == 0) {
-        return finish(if u == 0 { 0xFFE39A } else { 0xDF9A49 }, 0.53, 0.58);
+    let shade = if v == top || u == width - 1 { 0 } else if u == 0 { 2 } else { 1 };
+    match (cloth, u, v) {
+        (0, 1..=3, 7..=8) | (5, 0..=2, 6) if width >= 4 => finish(0xC9A265, 0.45, 0.285),
+        (0 | 3, 0..=3, 13) | (1, 0..=2, 7) => finish(0xAD854D, 0.445, 0.21),
+        (4, 1..=2, 8..=10) if y >= 16 => finish(0x564835, 0.41, 0.095),
+        _ => finish(CLOTH[cloth][shade], if shade == 0 { 0.36 } else { 0.435 }, 0.08),
     }
-    let shadow = u == width - 2 || v == top;
-    let light = if shadow { 0.66 } else if u == 0 { 1.23 } else { 1.0 };
-    Px::new(tone(hex(CLOTH[cloth]), light), if shadow { 0.35 } else { 0.45 }).gloss(0.13)
 }

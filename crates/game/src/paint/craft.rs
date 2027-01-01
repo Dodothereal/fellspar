@@ -46,20 +46,20 @@ pub fn paint(t: Tex) -> Option<Art> {
         NoteAmber | NoteCyan | NoteRose | NoteGreen | StarDark | StarLit => detail(|x, y| courts::face(t, x, y)),
 
         LanternPlank | DuskPlank | CinderPlank | RimePlank | FenPlank => materials::planks(t),
-        Glass => materials::glass(0xB6E9F0, 0x5790AA, 0.10),
-        GlassAmber => materials::glass(0xF5A331, 0xB35619, 0.50),
-        GlassTeal => materials::glass(0x1AB4AD, 0x156182, 0.50),
-        GlassRose => materials::glass(0xEC6896, 0x963D72, 0.50),
+        Glass => materials::glass(0xB5D2D1, 0x6B8990, 0.10),
+        GlassAmber => materials::glass(0xD79847, 0x8B5230, 0.45),
+        GlassTeal => materials::glass(0x469E98, 0x315E68, 0.45),
+        GlassRose => materials::glass(0xD07686, 0x874F66, 0.45),
         Thatch => materials::thatch(),
         CopperPlate | CopperPatina | IronPlate | SunmetalPlate | StarsteelPlate => materials::plate(t),
-        FeltWhite => materials::felt(0xEEE9DC),
-        FeltGrey => materials::felt(0x9698A5),
-        FeltInk => materials::felt(0x323346),
-        FeltRed => materials::felt(0xC44349),
-        FeltOchre => materials::felt(0xE39B3F),
-        FeltMoss => materials::felt(0x789641),
-        FeltTeal => materials::felt(0x31998F),
-        FeltIndigo => materials::felt(0x5555AC),
+        FeltWhite => materials::felt(0xA29F92),
+        FeltGrey => materials::felt(0x717270),
+        FeltInk => materials::felt(0x37383D),
+        FeltRed => materials::felt(0x963E39),
+        FeltOchre => materials::felt(0xA57B40),
+        FeltMoss => materials::felt(0x738250),
+        FeltTeal => materials::felt(0x407F7A),
+        FeltIndigo => materials::felt(0x575F89),
 
         BenchTop => workshop::bench_top(),
         BenchSide => workshop::bench_side(),
@@ -70,10 +70,10 @@ pub fn paint(t: Tex) -> Option<Art> {
         BedrollTop | BedrollSide => workshop::bedroll(t == BedrollTop),
         LoomSide => workshop::loom(),
         WickBody => workshop::wick(),
-        LanternWarm => workshop::lantern(0xD94B1A, 0xFFAE32, 0xFFF4BB),
-        LanternCyan => workshop::lantern(0x1957A2, 0x29CAE8, 0xDCFFFF),
-        LanternRose => workshop::lantern(0x962A63, 0xFF5799, 0xFFEBDE),
-        LanternGreen => workshop::lantern(0x167353, 0x7CE755, 0xF0FFCA),
+        LanternWarm => workshop::lantern(0xB5602B, 0xF5B254, 0xFFF0BD),
+        LanternCyan => workshop::lantern(0x2D6482, 0x5CBECD, 0xC9F4F9),
+        LanternRose => workshop::lantern(0x974354, 0xF18391, 0xFFE1D4),
+        LanternGreen => workshop::lantern(0x427455, 0x90CB74, 0xE2F8C0),
         LanternCap => workshop::cap(),
         DoorLantern | DoorIron | HatchWood => workshop::door(t),
         Ladder => workshop::ladder(),
@@ -128,9 +128,9 @@ fn metal(c: u32) -> Px {
 }
 
 // Shared hardware on the workshop, waystone mounts and resonance machines.
-const IRON: [u32; 6] = [0x20202F, 0x353544, 0x515466, 0x798398, 0xB1BFCA, 0xEDF1E4];
-const BRASS: [u32; 6] = [0x502C2A, 0x854031, 0xBB6936, 0xEBA044, 0xFFDA74, 0xFFF5BD];
-const OAK: [u32; 6] = [0x482328, 0x71372B, 0xA15530, 0xC87D3E, 0xEBA851, 0xFFD58A];
+const IRON: [u32; 6] = [0x29292D, 0x46474B, 0x62666A, 0x858B8B, 0xAAB2B0, 0xD7D8CC];
+const BRASS: [u32; 6] = [0x593B2A, 0x7B5132, 0xA26E40, 0xC7904E, 0xE4B96A, 0xFAE5A3];
+const OAK: [u32; 6] = [0x48342C, 0x614334, 0x845A3F, 0xA97950, 0xC2996B, 0xDFBD89];
 
 /// A pair of lit facets and a dark foot on a two-pixel fastener.
 fn stud(p: &[u32; 6], x: i32, y: i32) -> Px {
@@ -164,11 +164,11 @@ fn crack(stage: u8) -> Art {
     };
     let mut art = detail(|x, y| {
         if open(x, y) {
-            recess(0x100E1C).alpha(0.89)
+            recess(0x211E1C).alpha(0.90)
         } else if open(x, y - 1) || open(x - 1, y) {
-            ink(0x988D81).alpha(0.55)
+            ink(0xCABB9D).alpha(0.48)
         } else {
-            ink(0x100E1C).alpha(0.0)
+            ink(0x211E1C).alpha(0.0)
         }
     });
     art.relief = 0.0;

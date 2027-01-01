@@ -3,10 +3,10 @@
 use super::*;
 use wheel::Tyre;
 
-const RED: u32 = 0xEB3843;
-const CHERRY: u32 = 0xA61C38;
-const CORAL: u32 = 0xF64A47;
-const CREAM: u32 = 0xFFF0CB;
+const RED: u32 = 0xCA4A43;
+const CHERRY: u32 = 0x8F303B;
+const CORAL: u32 = 0xDF6853;
+const CREAM: u32 = 0xF1E0BD;
 /// Centre and width, either side of the badge.
 const STRIPES: [(f32, f32); 2] = [(-0.137, 0.149), (0.137, 0.149)];
 

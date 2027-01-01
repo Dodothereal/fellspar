@@ -3,9 +3,9 @@
 use super::*;
 use wheel::Tyre;
 
-const PEARL: u32 = 0xDCEAF3;
-const SHADOW: u32 = 0x859FB7;
-const COBALT: u32 = 0x3056A9;
+const PEARL: u32 = 0xD1DDDE;
+const SHADOW: u32 = 0x899DA9;
+const COBALT: u32 = 0x3E639D;
 const NAVY: u32 = 0x223861;
 const CYAN: u32 = 0x3CD8E5;
 const GOLD: u32 = 0xFFB63D;

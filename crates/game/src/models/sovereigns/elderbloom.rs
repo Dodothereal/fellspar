@@ -4,10 +4,10 @@ use super::*;
 
 const BARK: u32 = 0x372039;
 const SHADE: u32 = 0x103739;
-const JADE: u32 = 0x128269;
-const MINT: u32 = 0x63D994;
-const BERRY: u32 = 0x8B164E;
-const ROSE: u32 = 0xF33187;
+const JADE: u32 = 0x34795F;
+const MINT: u32 = 0x72BA85;
+const BERRY: u32 = 0x83344B;
+const ROSE: u32 = 0xCE557A;
 const POLLEN: u32 = 0xFFDE60;
 pub(super) const HEART: u32 = 0xFFF9A2;
 
@@ -199,7 +199,7 @@ impl Orchid<'_> {
             let cup = -0.51 + 0.55 * open + 0.10 * (wave * 1.6 + a).sin() + 0.15 * p.recoil;
             s.joint(vec3(0.0, 0.0, if tall { 0.21 } else { 0.14 }) * k, rz(a) * rx(cup), |s| {
                 let mid = length * 0.61;
-                block(s, vec3(0.0, mid, 0.0) * k, vec3(breadth, length * 0.63, 0.22) * k, if a.abs() > 2.0 { 0xE72470 } else { ROSE });
+                block(s, vec3(0.0, mid, 0.0) * k, vec3(breadth, length * 0.63, 0.22) * k, if a.abs() > 2.0 { 0xAC4162 } else { ROSE });
                 s.joint(vec3(0.0, length * 0.86, 0.018) * k, rx(0.46) * rz(a * 0.115), |s| {
                     lit(s, vec3(0.0, 0.112, 0.0) * k, vec3(breadth * 0.67, 0.32, 0.16) * k, flush, 0.16 + 0.51 * open);
                 });

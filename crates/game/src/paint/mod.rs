@@ -1,11 +1,15 @@
 //! Procedural art. Every texture in the game is painted here at start-up.
 
+pub mod book;
 pub mod brush;
 mod craft;
 mod field;
 pub use field::noise_rgba;
 pub mod items;
 mod nature;
+mod pigments;
+#[cfg(test)]
+mod review;
 
 use brush::*;
 use fellspar_core::tex::Tex;
@@ -28,7 +32,9 @@ pub struct Material {
 
 pub fn material(t: Tex) -> Material {
     use Tex::*;
-    let scale = 1.0;
+    // Slow the repeat across unbroken ice. At two blocks per tile,
+    // a fine fracture has the same width as a 16-cell brushstroke.
+    let scale = if matches!(t, Ice | DeepIce) { 0.5 } else { 1.0 };
     let (sway, sheer) = match t {
         SunGrass | DuskGrass | EmberGrass | TealGrass | FrostTuft | Reed | Sunbell | Duskbell | EmberPoppy | Skyflax | Moonthistle
         | CaveFern | Brambleberry | Barley0 | Barley1 | Barley2 | Barley3 | Emberroot0 | Emberroot1 | Emberroot2 | Emberroot3
@@ -39,23 +45,24 @@ pub fn material(t: Tex) -> Material {
         HangingVine => (3.0, 0.5),
         _ => (0.0, 0.0),
     };
+    // Keep block-to-block shifts below the contrast in the painting.
+    // Larger patches come from a continuous field in terrain_tone.
     let vary = match t {
-        SunSward | DuskSward | EmberSward | MireSward | TealSward | Loam => -0.07,
-        SunSwardSide | DuskSwardSide | EmberSwardSide | MireSwardSide | TealSwardSide => 0.07,
-        Fellstone | Darkfell | Chalk | Ochrestone | Basalt | Cinderrock | Underbone | Scree => -0.09,
-        Sand | OchreSand | Snow => -0.055,
-        Marble | CoalSeam | CopperSeam | IronSeam | FellsparSeam | SunmetalSeam | StarsteelSeam => 0.055,
-        HeatherSward | SageSward | RoseSward | MossSward | AmberSward | AshSward => -0.07,
-        HeatherSwardSide | SageSwardSide | RoseSwardSide | MossSwardSide | AmberSwardSide | AshSwardSide => 0.07,
-        Pumice | Verdigris => -0.075,
-        Rosestone | Shale | Travertine | Jasper => 0.06,
+        SunSward | DuskSward | EmberSward | MireSward | TealSward | Loam
+        | HeatherSward | SageSward | RoseSward | MossSward | AmberSward | AshSward => -0.035,
+        SunSwardSide | DuskSwardSide | EmberSwardSide | MireSwardSide | TealSwardSide
+        | HeatherSwardSide | SageSwardSide | RoseSwardSide | MossSwardSide | AmberSwardSide | AshSwardSide => 0.035,
+        Fellstone | Darkfell | Chalk | Ochrestone | Basalt | Cinderrock | Underbone | Scree | Pumice | Verdigris => -0.045,
+        Sand | OchreSand | Snow | Mud | Salt | Clay => -0.025,
+        Marble | CoalSeam | CopperSeam | IronSeam | FellsparSeam | SunmetalSeam | StarsteelSeam
+        | Rosestone | Shale | Travertine | Jasper => 0.045,
         LanternLeaf | DuskLeaf | CinderLeaf | RimeLeaf | FenLeaf
-        | BlossomLeaf | GoldLeaf | WillowLeaf | SilverLeaf | PlumLeaf => 0.16,
-        Heather | Fireweed | CottonGrass | Starflower | Agave => 0.09,
-        SunGrass | DuskGrass | EmberGrass | TealGrass => 0.12,
+        | BlossomLeaf | GoldLeaf | WillowLeaf | SilverLeaf | PlumLeaf => 0.065,
+        Heather | Fireweed | CottonGrass | Starflower | Agave => 0.045,
+        SunGrass | DuskGrass | EmberGrass | TealGrass => 0.055,
         FellBrick | ChalkBrick | OchreBrick | DarkBrick | BasaltBrick | Rubble | MossyBrick
-        | ClayRoof | SlateShingle | RiverPaving | RoseBrick => 0.04,
-        LimePlaster | WovenRushes => 0.025,
+        | ClayRoof | SlateShingle | RiverPaving | RoseBrick => 0.025,
+        LimePlaster | WovenRushes => 0.016,
         _ => 0.0,
     };
     Material { scale, sway, sheer, vary }
@@ -99,13 +106,13 @@ pub fn bake(art: &Art) -> Layer {
         for y in 0..half {
             for x in 0..half {
                 let idx = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| ((y * 2 + dy) * size + x * 2 + dx) * 4);
-                let wsum: f32 = idx.iter().map(|&i| pc[i + 3] as f32 + 0.5).sum();
+                let coverage = idx.iter().map(|&i| pc[i + 3] as u32).sum::<u32>();
                 for ch in 0..3 {
                     // Average in linear light, weighted by coverage.
-                    let l: f32 = idx.iter().map(|&i| linear[pc[i + ch] as usize] * (pc[i + 3] as f32 + 0.5)).sum::<f32>() / wsum;
+                    let l = idx.iter().map(|&i| linear[pc[i + ch] as usize] * pc[i + 3] as f32).sum::<f32>() / coverage.max(1) as f32;
                     nc.push((l.powf(1.0 / 2.2) * 255.0 + 0.5) as u8);
                 }
-                nc.push((idx.iter().map(|&i| pc[i + 3] as u32).sum::<u32>() / 4) as u8);
+                nc.push((coverage / 4) as u8);
                 for ch in 0..4 {
                     ns.push((idx.iter().map(|&i| ps[i + ch] as u32).sum::<u32>() as f32 / 4.0 + 0.5) as u8);
                 }
@@ -126,7 +133,33 @@ pub fn bake(art: &Art) -> Layer {
         surface.push(ns);
         size = half;
     }
+    if cutout {
+        for (level, mip) in color.iter_mut().enumerate() {
+            pad_cutout_edges(mip.as_chunks_mut::<4>().0, SIZE >> level);
+        }
+    }
     Layer { color, surface }
+}
+
+// Bilinear filtering samples RGB on both sides of the alpha test. Extend
+// the pigment one texel into transparent space at every resolution so
+// leaves and slender blades keep their colour instead of a black fringe.
+// The sampler repeats. Only covered pixels can be sources, so this pass
+// is independent of traversal order and never changes the silhouette.
+fn pad_cutout_edges(pixels: &mut [[u8; 4]], size: usize) {
+    for i in 0..pixels.len() {
+        if pixels[i][3] != 0 { continue; }
+        let (x, y) = (i % size, i / size);
+        let (l, r) = ((x + size - 1) % size, (x + 1) % size);
+        let (u, d) = ((y + size - 1) % size, (y + 1) % size);
+        for (a, b) in [(l, y), (r, y), (x, u), (x, d), (l, u), (r, u), (l, d), (r, d)] {
+            let [red, green, blue, alpha] = pixels[b * size + a];
+            if alpha > 0 {
+                pixels[i] = [red, green, blue, 0];
+                break;
+            }
+        }
+    }
 }
 
 /// Texture layer of an item's icon.

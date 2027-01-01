@@ -13,7 +13,7 @@ mod relics;
 mod drill;
 mod tools;
 
-const PX: f32 = 1.0 / 64.0;
+pub(super) const PX: f32 = 1.0 / 64.0;
 
 fn part(s: &mut Stage, at: [i32; 3], dims: [i32; 3], color: u32) {
     let v = |a: [i32; 3]| Vec3::from_array(a.map(|n| n as f32 * PX));

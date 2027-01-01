@@ -1,285 +1,360 @@
 //! Sawn boards, roof bundles, woven felt, glazing and forged plate.
 
-use super::super::brush::{blend, tone};
+use super::super::brush::blend;
 use super::*;
+use crate::paint::pigments;
 
 pub(super) fn planks(t: Tex) -> Art {
-    let (p, offset) = match t {
-        Tex::DuskPlank => ([0x4F3053, 0x6A4068, 0x825880, 0x986F97, 0xAD83A8, 0xC298B9, 0xDDB9D0], 3),
-        Tex::CinderPlank => ([0x642C26, 0x8B3E29, 0xAE532F, 0xC66738, 0xDA814A, 0xF09B5D, 0xFFC582], 1),
-        Tex::RimePlank => ([0x64737D, 0x7C9196, 0x9CAFB0, 0xB6C7C4, 0xCAD7CD, 0xDEE7D9, 0xF2F7E5], 2),
-        Tex::FenPlank => ([0x55482C, 0x766336, 0x8C8342, 0xA29B4D, 0xB8B55D, 0xD3CB7B, 0xEADC9B], 5),
-        _ => ([0x946035, 0xB1743F, 0xC9904C, 0xDFA75E, 0xECBD72, 0xF9D38C, 0xFFE6A5], 0),
+    use Tex::*;
+    // The broad board carries the identifying cut. Each step is two pixels
+    // along the grain but only one across it. The narrower boards have ends.
+    let (p, start, split, end, grain) = match t {
+        // A fork in the dark heartwood.
+        DuskPlank => (
+            pigments::DUSK,
+            10, 8, 24,
+            [
+                b"...........-----",
+                b"....----.--.....",
+                b"----...-........",
+                b"...++...--......",
+                b"++++.....-xx--..",
+                b"..........++++..",
+            ],
+        ),
+        // Narrow red checks with a flame of pale sapwood.
+        CinderPlank => (
+            pigments::CINDER,
+            22, 10, 22,
+            [
+                b"......++++++....",
+                b"....+++....+++++",
+                b"++++....----....",
+                b"..---xxx-.......",
+                b"--..............",
+                b".............---",
+            ],
+        ),
+        // A small pine knot and close, straight grain.
+        RimePlank => (
+            pigments::RIME,
+            6, 9, 21,
+            [
+                b"...........+++++",
+                b"...---..........",
+                b"---...-----.....",
+                b"...-x-..........",
+                b"..+++++.........",
+                b".......++++.....",
+            ],
+        ),
+        // The olive-brown latewood opens out into a wide fan.
+        FenPlank => (
+            pigments::FEN,
+            0, 7, 22,
+            [
+                b"......----......",
+                b"....--....---...",
+                b"...-..+++...----",
+                b".--..++..++++...",
+                b"-..+++..........",
+                b"..+......----...",
+            ],
+        ),
+        // Lantern oak, a long eye surrounded by honey-coloured rays.
+        _ => (
+            pigments::LANTERN,
+            0, 10, 23,
+            [
+                b"......-----.....",
+                b"....--.....--...",
+                b"----...--....---",
+                b"......-xx--.....",
+                b"....++----++....",
+                b"......++++++....",
+            ],
+        ),
     };
-    // Three courses of quarter-sawn timber. Split highlights follow the
-    // growth rings around a knot in the broad board. The two narrower
-    // boards have staggered butt joints one half-square wide.
-    const GRAIN: [&[u8; 16]; 16] = [
-        b"....+++++.......",
-        b"...++....+++++..",
-        b"++..........--..",
-        b"...---....--....",
-        b"......----......",
-        b"................",
-        b"......------....",
-        b"...---.++++.---.",
-        b"---..+------+..-",
-        b"....++......++..",
-        b"......++++++....",
-        b"...+++........++",
-        b"......+++...++..",
-        b".---.....+++....",
-        b"....----........",
-        b"...........---..",
-    ];
-    // Pin knot cut through at a shallow angle. Keep the eye small, with
-    // a long sweep of pale latewood wrapping round the underside.
-    const KNOT: [&[u8; 16]; 7] = [
-        b".....------.....",
-        b"...--++++++--...",
-        b".-++........++-.",
-        b"--...--oo---..--",
-        b"..++..----..++..",
-        b"+...++++++++....",
-        b".........+++++++",
-    ];
     detail(|x, y| {
-        let y = (y + [0, 10, 22][offset as usize % 3]) % 32;
-        let (u, v, h, field) = match y {
-            0..10 => ((x + 6 + offset * 4) % 32, y, 10, 4usize),
-            10..22 => ((x + 8 + offset * 6) % 32, y - 10, 12, 3),
-            _ => ((x + 22 + offset * 4) % 32, y - 22, 10, 3),
+        let y = (y + start) & 31;
+        let (u, v, h, field) = if y < split {
+            ((x + end) & 31, y, split, 4)
+        } else if y < end {
+            ((x + start + 28) & 31, y - split, end - split, 3)
+        } else {
+            ((x + split - 3) & 31, y - end, 32 - end, 3)
         };
-        let joined = h == 10;
-        if v == h - 1 || (joined && u == 0) {
-            let deep = (joined && !(3..=29).contains(&u)) || (u + y) % 16 < 4;
-            return finish(p[usize::from(!deep)], if deep { 0.13 } else { 0.18 }, 0.06);
-        }
-        let bevel = (u + [0, 9, 21][(y - v) as usize / 10]) & 31;
-        if v == 0 {
-            return match bevel {
-                3..=10 | 24..=26 => finish(p[6], 0.39, 0.32),
-                16..=18 => finish(p[field], 0.32, 0.10),
-                _ => finish(p[field + 1], 0.40, 0.23),
+        let wide = h >= 12;
+        if v == h - 1 {
+            // Let the joint close up away from the butt end.
+            return match u {
+                0..=2 | 29..=31 if !wide => finish(p[0], 0.26, 0.06),
+                8..=13 | 20..=23 => finish(p[2], 0.37, 0.10),
+                _ => finish(p[1], 0.31, 0.07),
             };
         }
-        if v == 1 && (16..=19).contains(&bevel) {
-            return finish(p[5], 0.43, 0.27);
-        }
-        if joined {
+        if !wide {
             match (u, v) {
-                (31, _) | (30, 6..=8) | (1, 8) => return finish(p[1], 0.30, 0.11),
-                (1, _) => return finish(p[5], 0.39, 0.26),
-                (25..=30, 5) | (22..=24, 6) if y < 10 => return finish(p[2], 0.36, 0.11),
-                (25..=28, 6) if y < 10 => return finish(p[5], 0.46, 0.25),
-                (2..=6, 3) | (7..=8, 4) if y >= 22 => return finish(p[2], 0.35, 0.09),
-                (2..=5, 4) if y >= 22 => return finish(p[4], 0.46, 0.21),
+                (0, 0..=2) => return finish(p[1], 0.31, 0.07),
+                (0, _) => return finish(p[if v < h - 3 { 2 } else { 1 }], 0.33, 0.08),
+                (26..=31, 3) | (22..=25, 4) if y < split => return finish(p[2], 0.39, 0.10),
+                (3..=11, 2..=3) | (12..=16, 2) if y < split => return finish(p[5], 0.48, 0.16),
+                (1..=4, 4) | (5..=8, 5) | (18..=25, 2..=3) if y >= end => return finish(p[2], 0.40, 0.09),
+                (12..=17, 4) | (18..=22, 5) if y >= end => return finish(p[4], 0.47, 0.15),
+                _ => {}
+            }
+        } else if (3..9).contains(&v) {
+            match grain[v as usize - 3][u as usize / 2] {
+                b'x' => return finish(p[0], 0.32, 0.09),
+                b'-' => return finish(p[2], 0.40, 0.11),
+                b'+' => return finish(p[4], 0.48, 0.16),
                 _ => {}
             }
         }
-        if v == h - 2 && !(3..=8).contains(&bevel) {
-            return finish(p[field - 1], 0.36, 0.14);
-        }
-        let grain = if !joined && (10..26).contains(&u) && (3..10).contains(&v) {
-            KNOT[(v - 3) as usize][(u - 10) as usize]
-        } else {
-            GRAIN[y as usize / 2][u as usize / 2]
-        };
-        let level = if joined { 0.47 } else { 0.50 };
-        match grain {
-            b'o' => finish(p[1], 0.31, 0.15),
-            b'-' => finish(p[field - 1], level - 0.045, 0.12),
-            b'+' => finish(p[field + 1], level + 0.03, 0.23),
-            _ => finish(p[field], level, 0.17),
+        match (u, v) {
+            (2..=9 | 25..=28, 0) => finish(p[field + 1], 0.46, 0.17),
+            (13..=27, _) if v == h - 2 => finish(p[field - 1], 0.40, 0.10),
+            _ => finish(p[field], 0.44, 0.13),
         }
     })
 }
 
 pub(super) fn thatch() -> Art {
-    // Overlapping combs. The tips of the course above cast little stepped
-    // shadows on this one, continuing across the top and bottom boundary.
-    const STRAW: [u32; 7] = [0x775032, 0x946334, 0xB17D3B, 0xC99443, 0xDCAA54, 0xEFCA73, 0xFFE199];
+    // Combed sheaves, the tips from one course curling down over the
+    // next. Keep reeds together in fans, with just a few split ends.
+    const STRAW: [u32; 7] = [0x574331, 0x695335, 0x7F633E, 0x90744A, 0xA18655, 0xB49962, 0xCCAF72];
+    const TIPS: [i32; 16] = [1, 1, 2, 4, 4, 5, 3, 2, 2, 0, 0, 1, 3, 4, 2, 2];
+    let edge = |u: i32| TIPS[(u / 2) as usize];
     detail(|x, y| {
-        let mut row = y / 16;
-        let mut u = (x + row * 10) % 32;
-        let mut v = y % 16;
-        let tip = [4, 4, 3, 1, 2, 2, 5, 3, 2, 4, 0, 0, 2, 3, 1, 1][((x + (1 - row) * 10) % 32 / 2) as usize];
-        if v == tip || v == tip + 1 {
-            return finish(STRAW[usize::from(v > tip)], if v == tip { 0.14 } else { 0.25 }, 0.06);
+        let row = y / 16;
+        let above = (x + (1 - row) * 13) & 31;
+        let (u, v) = if y % 16 < edge(above) { (above, 16 + y % 16) } else { ((x + row * 13) & 31, y % 16) };
+        let tip = 15 + edge(u) - v;
+        let root = v - edge(above);
+        let shade = [3, 3, 4, 4, 4, 3, 2, 3, 3, 4, 4, 3, 4, 4, 3, 3][u as usize / 2];
+        match (u, tip) {
+            _ if root == 0 => finish(STRAW[usize::from(u > 8 && u < 18)], 0.26, 0.04),
+            _ if root <= 3 => finish(STRAW[shade - if root == 1 { 2 } else { 1 }], 0.35, 0.055),
+            (5 | 12 | 23, 0..=4) | (17, 0..=2) => finish(STRAW[1], 0.37, 0.055),
+            (8..=9, 1..=6) | (18..=19, 3..=7) | (26, 0..=4) => finish(STRAW[5], 0.54, 0.095),
+            (6..=8, 0) | (25..=27, 1) => finish(STRAW[6], 0.56, 0.10),
+            (1..=3, 3..=6) | (13..=14, 5..=7) | (27..=29, 5..=9) => finish(STRAW[shade + 1], 0.49, 0.08),
+            _ => finish(STRAW[shade], if tip < 3 { 0.51 } else { 0.44 }, 0.07),
         }
-        if v < tip {
-            row = 1 - row;
-            u = (x + row * 10) % 32;
-            v += 16;
-        }
-        let i = [4usize, 3, 5, 3, 4, 5, 5, 3, 4, 5, 4, 3, 5, 4, 4, 3][(u / 2) as usize];
-        // Shafts bow out from under the previous bundle, then split at
-        // their dry tips. Stagger the lit lengths instead of striping them.
-        let ridge = [5, 6, 9, 8, 7, 9, 10, 7][(u / 4) as usize];
-        let (level, height) = match v - ridge {
-            ..=-3 => (i - 1, 0.32),
-            -2..=-1 => (i, 0.39),
-            0..=4 if u % 2 == 0 => (i + 1, 0.53),
-            _ if v >= 15 && u % 2 == 1 => (i - 1, 0.48),
-            _ if v >= 16 => (i + 1, 0.59),
-            _ => (i, 0.46),
-        };
-        finish(STRAW[level], height, 0.10)
     })
 }
 
 pub(super) fn felt(c: u32) -> Art {
-    const NAP: [&[u8; 8]; 8] = [b"34322223", b"23233232", b"12224331", b"23322212", b"22213332", b"32322423", b"23431122", b"32223232"];
+    // Turn the nap in small sloping runs. The pale fibres sit on one
+    // shoulder of the folds, with long stretches of unbroken dyed wool.
+    const NAP: [&[u8; 16]; 16] = [
+        b".......---......",
+        b"......---.......",
+        b"....----........",
+        b"....--.....+++..",
+        b"..........++++..",
+        b"...++....+++....",
+        b"..+++....+......",
+        b".+++............",
+        b".+............--",
+        b"...........-----",
+        b"......+....--...",
+        b"....+++.........",
+        b"....+++.........",
+        b"..+++..........+",
+        b"+++.......-....+",
+        b".........--.....",
+    ];
+    let dye = hex(c);
+    let shadow = blend(dye, hex(0x342634), 0.075);
+    let fibre = blend(dye, hex(0xF5E7CF), 0.042);
     detail(|x, y| {
-        let v = NAP[y as usize / 2 % 8][(x / 2 + y / 16 * 4) as usize % 8] - b'1';
-        // Flattened tufts form short, offset runs. A few loose fibres
-        // turn back towards the light, with no selvage at the tile edge.
-        let nap = match (x, y) {
-            (7..=9, 6) | (25..=26, 13) | (19..=21, 24) | (2..=3, 29) => 0.055,
-            (8..=10, 7) | (26..=27, 14) | (19..=21, 25) | (3..=4, 30) => -0.06,
-            _ => 0.0,
+        // Oppose the nap on the cool bolts. Red and indigo in particular
+        // have close values on the small cloth pads of the logic blocks.
+        let x = if dye[2] > dye[0] { 31 - x } else { x };
+        let (pigment, h) = match (x, y) {
+            (5..=7, 12) | (4..=6, 13) | (24..=26, 7) | (10..=12, 23) => (blend(fibre, hex(0xF8EFDC), 0.034), 0.47),
+            (8..=10, 14) | (7..=9, 15) | (13..=15, 25) => (shadow, 0.38),
+            _ => match NAP[y as usize / 2][x as usize / 2] {
+                b'+' => (fibre, 0.455),
+                b'-' => (shadow, 0.39),
+                _ => (dye, 0.42),
+            },
         };
-        let k = [0.915, 0.975, 1.01, 1.055][v as usize] + nap;
-        Px::new(tone(hex(c), k), 0.37 + v as f32 * 0.045 + nap).gloss(0.04)
+        Px::new(pigment, h).gloss(0.025)
     })
 }
 
 pub(super) fn glass(c: u32, rim: u32, body: f32) -> Art {
+    // A single lead-free join per pane. Group the sky reflection into
+    // one stepped brushstroke and the much fainter return below it.
+    let tint = hex(c);
+    let sky = hex(0xE2E9DA);
+    let edge = hex(rim);
     detail(|x, y| {
-        let (u, v) = (x / 2, y / 2);
-        let glint = match (u, v) {
-            (2..=6, _) if u + v == 8 => 0.43,
-            (3..=4, _) if u + v == 10 => 0.26,
-            (10..=12, _) if u + v == 23 => 0.34,
-            (12, 8) | (7, 3) => 0.24,
-            _ => 0.0,
-        };
-        let (color, opacity, h) = if x == 0 || y == 0 {
-            (blend(hex(c), hex(0xFFFFFF), 0.44), 0.79, 0.47)
-        } else if x == 31 || y == 31 {
-            (hex(rim), 0.76, 0.36)
-        } else if (x == 1 && y < 9) || (y == 1 && x < 9) || (x >= 29 && y >= 29) {
-            (hex(0xFCFFFA), 0.87, 0.45)
+        let (near, far) = (x.min(y), x.max(y));
+        if far == 31 {
+            return Px::new(edge, 0.35).gloss(0.37).alpha(if (5..=26).contains(&near) { 0.50 } else { 0.68 });
+        }
+        if near == 0 && matches!(far, 1..=10 | 24..=28) {
+            return Px::new(blend(tint, sky, 0.49), 0.46).gloss(0.65).alpha(0.59);
+        }
+        if (far == 30 && (13..=23).contains(&near)) || (near == 0 && far > 10) {
+            return Px::new(blend(tint, edge, 0.37), 0.43).gloss(0.55).alpha(body + 0.12);
+        }
+        // Teal and rose have almost the same value against stone. A steep
+        // double fold and a low, broad reflection distinguish their cuts.
+        let (light, alpha) = if body > 0.3 && tint[1] > tint[0] {
+            match (x, y, 2 * x + y) {
+                (5..=12, 4..=18, 25..=29) => (0.56, 0.30),
+                (8..=12, 9..=18, 32..=34) => (0.38, 0.195),
+                (21..=25, 16..=25, 65..=68) => (0.205, 0.115),
+                (..=12, _, ..=24) => (0.12, 0.05),
+                _ => (0.0, 0.0),
+            }
+        } else if body > 0.3 && tint[2] > tint[1] {
+            match (x, y, x + 2 * y) {
+                (5..=15, 5..=11, 23..=26) => (0.33, 0.16),
+                (12..=26, 16..=25, 60..=65) => (0.55, 0.28),
+                (19..=27, 19..=25, 66..=69) => (0.255, 0.145),
+                _ => (0.0, 0.0),
+            }
         } else {
-            (blend(hex(c), hex(0xFFFFFF), glint * 1.6), body + glint, 0.4)
+            match (x, y, x + y) {
+                (5..=13, 4..=12, 15..=17) => (0.62, 0.32),
+                (3..=15, 3..=14, 15..=19) => (0.32, 0.16),
+                (5..=9, 11..=15, 20..=21) if body > 0.3 => (0.44, 0.21),
+                (19..=27, 18..=26, 44..=46) => (0.24, 0.12),
+                (..=13, _, ..=14) => (0.15, 0.055),
+                _ => (0.0, 0.0),
+            }
         };
-        // A rolled lip and slight bow in the pane. Tint and transmission
-        // stay independent of the surface relief, including stained glass.
-        let (height, gloss) = match x.min(31 - x).min(y.min(31 - y)) {
-            0 => (h - 0.07, 0.68),
-            1 => (h + 0.08, 0.84),
-            2..=4 => (h + 0.025, 0.91),
-            _ => (h, 0.92),
-        };
-        Px::new(color, height).gloss(gloss).alpha(opacity)
+        Px::new(blend(tint, sky, light), 0.40 + 0.04 * light).gloss(0.61 + light * 0.25).alpha(body + alpha)
     })
 }
 
 pub(super) fn plate(t: Tex) -> Art {
     use Tex::*;
-    let p = match t {
-        CopperPlate => [0x6B342D, 0x924531, 0xB96039, 0xD97C47, 0xF09F66, 0xFFCA8E, 0xFFE6AD],
-        CopperPatina => [0x234A51, 0x28645D, 0x33816D, 0x4FA389, 0x76C29E, 0xA1DAB3, 0xD6F1C4],
-        SunmetalPlate => [0x935426, 0xB36723, 0xE79724, 0xF5B532, 0xFFCC51, 0xFFE88B, 0xFFF9CA],
-        StarsteelPlate => [0x212449, 0x343867, 0x4D518D, 0x616DBC, 0x808EDD, 0xABBFF3, 0xE2F8FF],
-        _ => [0x444557, 0x616276, 0x868CA2, 0xA6ACBA, 0xC3CBD4, 0xDDE4E7, 0xFFFEF3],
+    // Socket, lip, shadow, satin face, two planes of reflection, and a
+    // small burnish on the fasteners. The oxide is matte even on its ridges.
+    let (p, gloss) = match t {
+        CopperPlate => ([0x55302D, 0x704032, 0x85513A, 0x986045, 0xA97453, 0xC58F68, 0xEAB58A], 0.42),
+        CopperPatina => ([0x384E49, 0x44615A, 0x53766B, 0x658B7C, 0x759B89, 0x8CAF9B, 0xB7C9AB], 0.17),
+        SunmetalPlate => ([0x684329, 0x80562B, 0x926D34, 0xA5823F, 0xB49650, 0xDAAF64, 0xF6DB97], 0.51),
+        StarsteelPlate => ([0x343448, 0x41445F, 0x515875, 0x606C8B, 0x7483A2, 0x91A7C2, 0xC4D8DD], 0.52),
+        _ => ([0x46494B, 0x5C6265, 0x777F82, 0x899295, 0x9FA8A8, 0xB4BDB9, 0xD1D5C9], 0.44),
     };
-    // Broad hammer planes turn through the light in steps. The verdigris
-    // has eaten into two corners, exposing islands of bare copper (c).
     const FORGED: [&[u8; 16]; 16] = [
-        b"4444444444444433",
-        b"4444445554443333",
-        b"4444455544433333",
-        b"4444454433333223",
-        b"4444443333332223",
-        b"4544333333222333",
-        b"4443333344444433",
-        b"4333334444443333",
         b"3333344444333333",
-        b"3334444333333322",
-        b"3344433333332222",
-        b"3443333333222223",
+        b"3333444443333333",
+        b"3344444433333333",
+        b"3444455333333333",
+        b"3444553333333333",
+        b"4444333333333444",
+        b"4433333333344443",
+        b"3333333334444433",
+        b"3333333444443333",
+        b"3333344443333332",
+        b"3333444333333222",
+        b"3334333333322222",
+        b"3333333332222223",
         b"3333333222222333",
-        b"3322222222233333",
-        b"3322222333333332",
-        b"3333333333332222",
+        b"3333322222333333",
+        b"3333222333333333",
+    ];
+    // The iron has been drawn out in long passes, the softer sunmetal
+    // beaten from the centre. Both keep the same mounting holes.
+    const ROLLED: [&[u8; 16]; 16] = [
+        b"3333333333333333",
+        b"3333333333333333",
+        b"3333333333444433",
+        b"3333444444444433",
+        b"3444444444433333",
+        b"3444444333333333",
+        b"3333333333333333",
+        b"3333333333333333",
+        b"3333333333444444",
+        b"3333334444444444",
+        b"3444444444333333",
+        b"4444443333333333",
+        b"3333333333222222",
+        b"3333322222222223",
+        b"3322222223333333",
+        b"3333333333333333",
+    ];
+    const BEATEN: [&[u8; 16]; 16] = [
+        b"3333333333333333",
+        b"3333344444433333",
+        b"3334444444443333",
+        b"3344455544444333",
+        b"3344554433344333",
+        b"3444443333333333",
+        b"3444433333333333",
+        b"3444333333333333",
+        b"3344333333332233",
+        b"3343333333322233",
+        b"3333333333222333",
+        b"3333333322223333",
+        b"3333322222233333",
+        b"3333332223333333",
+        b"3333333333333333",
+        b"3333333333333333",
     ];
     const OXIDE: [&[u8; 16]; 16] = [
-        b"4444444443323333",
-        b"444444443322cc33",
-        b"4444454432cc2233",
-        b"44455544322322c3",
-        b"4444433344333222",
-        b"4433333333344322",
-        b"4333333333444433",
-        b"4333333444443333",
-        b"3333444444333333",
-        b"3323344433333322",
-        b"3223333333222222",
-        b"3c22333332222233",
-        b"3cc2333222333333",
-        b"3222c23333333443",
-        b"33cc223333344333",
-        b"3333333333333222",
+        b"3333333333322233",
+        b"333333333222cc23",
+        b"3333334422ccc223",
+        b"333334442cc22333",
+        b"3334444222233333",
+        b"3344444333333333",
+        b"3444433333333333",
+        b"3333333333333444",
+        b"3333333333334444",
+        b"3333333333333443",
+        b"3322223333333333",
+        b"322cc22333333333",
+        b"322ccc2333333333",
+        b"3322c22333333333",
+        b"3332223333333333",
+        b"3333333333333333",
     ];
-    let patina = t == CopperPatina;
-    let gloss = match t {
-        CopperPatina => 0.25,
-        StarsteelPlate => 0.79,
-        _ => 0.59,
-    };
     detail(|x, y| {
-        let (u, v) = (x / 2, y / 2);
         let (a, b) = (x.min(31 - x), y.min(31 - y));
-        if t == StarsteelPlate && matches!((u, v), (6..=8, 6) | (7, 5..=8) | (10, 10) | (4, 11)) {
-            return metal(p[6]).glow(0.61);
-        }
-        // Domed heads and counterbores. The narrow shadow falls to the
-        // lower right of each head, even on the opposite side of the plate.
-        let (dx, dy) = (x - if x < 16 { 4 } else { 26 }, y - if y < 16 { 4 } else { 26 });
-        if (-1..=2).contains(&dx) && (-1..=2).contains(&dy) {
-            if (0..=1).contains(&dx) && (0..=1).contains(&dy) {
-                let i = [6, 4, 3, 2][(dx + 2 * dy) as usize];
-                return finish(p[i], 0.68, 0.76);
-            }
-            if dx == 0 || dx == 1 || dy == 0 || dy == 1 || dx + dy == 4 {
-                return finish(p[if dx + dy < 1 { 2 } else { 1 }], 0.33, gloss * 0.6);
-            }
-        }
-        let worn = matches!((x, y), (9..=11 | 24, 0..=1) | (0..=1, 21..=24) | (30, 8..=10));
-        match a.min(b) {
-            0 if x == 31 || y == 31 => return finish(p[0], 0.20, 0.16),
-            0 if worn => return finish(p[2], 0.31, 0.30),
-            0 => return finish(p[if a + b <= 7 { 5 } else { 4 }], 0.40, 0.55),
-            1 if x == 30 || y == 30 => return finish(p[if worn { 3 } else { 2 }], 0.41, 0.43),
-            1 if worn || x + y < 7 => return finish(p[5], 0.50, 0.67),
-            1 => return finish(p[4], 0.51, 0.47),
+        // Flush heads in shallow sockets. No outline round the plate.
+        match (a, b) {
+            (4..=5, 4..=5) => return finish(p[if y == 4 || y == 26 { 5 } else { 4 }], 0.55, 0.53),
+            (4..=5, 3 | 6) | (3 | 6, 4..=5) => return finish(p[if y == 6 || y == 28 { 1 } else { 2 }], 0.35, gloss * 0.55),
+            (0, 0..=6) | (1..=6, 0) if x == 31 || y == 31 => return finish(p[1], 0.37, 0.18),
+            (0, 0..=9) | (0..=8, 0) if x == 0 || y == 0 => return finish(p[4], 0.45, gloss),
+            _ if x == 31 || y == 31 => return finish(p[if a + b > 12 { 3 } else { 2 }], 0.40, gloss * 0.65),
             _ => {}
         }
-        let face = if patina { &OXIDE } else { &FORGED };
-        let mark = face[v as usize][u as usize];
-        if mark == b'c' {
-            let exposed = y % 2 == 0 && face[v as usize - 1][u as usize] != b'c';
-            return finish(if exposed { 0xDE9152 } else { 0xA2583A }, 0.39, 0.53);
+        if t == StarsteelPlate {
+            let (u, v) = ((x - 15).abs(), (y - 15).abs());
+            if (u == 0 && v <= 5) || (v == 0 && u <= 4) || u + v <= 2 {
+                return finish(p[6], 0.49, 0.58).glow(if u + v <= 1 { 0.57 } else { 0.29 });
+            }
+            if u + v <= 4 {
+                return finish(p[4], 0.46, 0.49);
+            }
         }
-        match (x, y) {
-            (7..=10, 9) | (11..=13, 8) | (21..=23, 18) => return finish(p[2], 0.40, gloss - 0.08),
-            (8..=10, 10) | (11..=12, 9) | (22..=24, 19) => return finish(p[4], 0.47, gloss + 0.10),
-            (14..=16, 5) | (3, 12..=14) => return finish(p[5], 0.49, 0.74),
+        let face = match t {
+            CopperPatina => &OXIDE,
+            IronPlate => &ROLLED,
+            SunmetalPlate => &BEATEN,
+            _ => &FORGED,
+        };
+        let mark = face[y as usize / 2][x as usize / 2];
+        if mark == b'c' {
+            let exposed = y % 2 == 0 && face[y as usize / 2 - 1][x as usize / 2] != b'c';
+            return finish(if exposed { 0xC48A5F } else { 0xA3674C }, 0.40, 0.37);
+        }
+        match (t, x, y) {
+            (IronPlate, 12..=17, 19) | (IronPlate, 18..=20, 18) => return finish(p[1], 0.37, 0.24),
+            (IronPlate, 12..=16, 20) | (CopperPlate, 7..=10, 9) | (SunmetalPlate, 6..=7, 11..=14) => return finish(p[5], 0.46, 0.54),
             _ => {}
         }
         let i = (mark - b'0') as usize;
-        let polished = i >= 4;
-        let h = if a.min(b) <= 3 {
-            0.44
-        } else if polished {
-            0.54
-        } else {
-            0.49
-        };
-        // Patina diffuses the reflection. The copper peeking through it
-        // and the surviving burnished edges still catch sharp glints.
-        let c = blend(hex(p[3]), hex(p[i]), if patina { 0.68 } else { 0.83 });
-        Px::new(c, h).gloss(if polished { gloss + 0.08 } else { gloss })
+        finish(p[i], [0.0, 0.0, 0.40, 0.44, 0.48, 0.49][i], if i >= 4 { gloss + 0.06 } else { gloss })
     })
 }

@@ -1,21 +1,21 @@
 //! The Six Vigils. The haft of each close-range weapon passes through
 //! (4, 12) on the same diagonal as the smith's tools.
-use super::{Art, GOLD, IVORY, LEAF, Ramp, icon, it, ramp};
+use super::{Art, BRASS, GOLD, IVORY, LEAF, Ramp, icon, it, ramp};
 
-const RUSSET: Ramp = ramp([0x401F2D, 0x712B27, 0xA64024, 0xDC6330, 0xFC9E4B, 0xFFE599]).finish(0.39, 0.0);
-const GLASS: Ramp = ramp([0x20234C, 0x14426E, 0x087F90, 0x10CBBD, 0x6EFFF1, 0xEBFFFF]).finish(0.91, 0.38);
-const ROSE: Ramp = ramp([0x451B4A, 0x891C61, 0xC52779, 0xF04CA4, 0xFF91CD, 0xFFE3F4]).finish(0.64, 0.29);
-const LACQUER: Ramp = ramp([0x321727, 0x5C1429, 0x932033, 0xC73336, 0xF96746, 0xFFC391]).finish(0.64, 0.0);
-const JADE: Ramp = ramp([0x142D3B, 0x115152, 0x137D68, 0x21BC82, 0x6EF6B4, 0xDCFFCC]).finish(0.65, 0.19);
-const LAPIS: Ramp = ramp([0x1E1A3F, 0x2D2A6A, 0x3547AB, 0x386CE4, 0x63C4FF, 0xD4FBFF]).finish(0.72, 0.24);
-const NIGHT: Ramp = ramp([0x181434, 0x261E51, 0x392475, 0x5D36A9, 0x9752E2, 0xD6AEFF]).finish(0.39, 0.05);
-const SILVER: Ramp = ramp([0x252A50, 0x465581, 0x688CBB, 0x99C8ED, 0xC7F1FF, 0xFFFFFF]).finish(0.78, 0.13);
+const RUSSET: Ramp = ramp([0x362329, 0x643728, 0x89422E, 0xB15B34, 0xD7864E, 0xE9B56F]).finish(0.12, 0.0);
+const GLASS: Ramp = ramp([0x1B2A38, 0x284456, 0x386C78, 0x469B9B, 0x7CC7BA, 0xC2E8CF]).finish(0.42, 0.2);
+const ROSE: Ramp = ramp([0x392239, 0x66324E, 0x984665, 0xC46183, 0xD989A0, 0xEEC1B9]).finish(0.14, 0.11);
+const LACQUER: Ramp = ramp([0x35212A, 0x5F2931, 0x8B3234, 0xAE4238, 0xCF6747, 0xE59668]).finish(0.32, 0.0);
+const JADE: Ramp = ramp([0x1B2D31, 0x28483F, 0x346955, 0x45916D, 0x71BA8F, 0xB9DEAC]).finish(0.27, 0.12);
+const LAPIS: Ramp = ramp([0x22243D, 0x303864, 0x394F85, 0x466EA2, 0x729FCA, 0xAED1DD]).finish(0.32, 0.12);
+const NIGHT: Ramp = ramp([0x211E30, 0x332D4D, 0x4C3D6B, 0x6E5489, 0x9775AA, 0xC6A7CE]).finish(0.045, 0.0);
+const SILVER: Ramp = ramp([0x252A3D, 0x435474, 0x637E9B, 0x8BA7BA, 0xB7CCCE, 0xDFE8DA]).finish(0.18, 0.05);
 
 fn inks(id: u16) -> [Ramp; 3] {
     match id {
         it::BRIAR_CLEAVER => [RUSSET, IVORY, LEAF],
         it::PRISM_BOW => [GLASS, ROSE, IVORY],
-        it::CHIME_MAUL => [LACQUER, GOLD, IVORY],
+        it::CHIME_MAUL => [LACQUER, BRASS, IVORY],
         it::BLOOM_REAPER => [JADE, ROSE, GOLD],
         it::SOLAR_LANCE => [GOLD, LAPIS, IVORY],
         it::GALE_BOOTS => [LAPIS, SILVER, GOLD],
@@ -34,67 +34,67 @@ pub(super) fn paint(id: u16) -> Art {
     let rows: &[&str] = match id {
         // A tusk curls around the beard. A second one sweeps up from the poll.
         it::BRIAR_CLEAVER => &[
-            ".....F....ed",
-            "...FFED..ecb.F",
-            "..FE4334dc21.E",
-            ".FE43322b4DCED",
-            ".ED32ceeb21CB",
-            "FD321db1ed1",
-            "ED21cb..421",
-            "DC1....421",
+            "....FF...ed",
+            "...FEE4..ddb.E",
+            "..FE4433dc21.E",
+            ".EE43333233CED",
+            ".E4333dec22CB",
+            "ED332ddbc21",
+            "DD32cb..331",
+            "DC2....431",
             "DC....edb",
-            ".CD..421",
+            ".DD..431",
             "....321",
             "...edb",
-            "..421",
+            "..431",
             ".DC1",
         ],
-        // The glint on the string passes through the open glass limbs.
+        // Two pieces of rose glass clasp the swept, blue-green limbs.
         it::PRISM_BOW => &[
-            "...4F",
-            "..43Be",
-            "E432..e",
-            "DE1.E..e",
-            ".C3D2...e",
-            ".1451....e",
-            "..3B......e",
+            "...4E",
+            "..45De",
+            "ED43..e",
+            "DC343..e",
+            ".C443...e",
+            ".2432....e",
+            "..2C......e",
             "..1ed......e",
-            "...1ec......e",
-            "....14321..4.f",
-            ".....15DE432EF",
-            "......22.1BED3",
+            "...1dc......e",
+            "....14323333.e",
+            ".....24ED434ED",
+            "......22.23DD2",
             "..........D4",
             "..........E",
         ],
-        // Flared brass lip, red enamel body and a hanging clapper.
+        // A tilted bell with a deep open mouth and an ivory-tipped clapper.
         it::CHIME_MAUL => &[
             "....FE",
-            ".F.FECD33..ED",
-            ".DCE42332DDC1",
-            ".FE432EDC242B",
-            "..D32EFC13221B",
-            "..B2DCC11321DC",
-            "...DC1121B2DC",
-            "......EC..DC",
-            ".....B21...B",
-            "....421",
+            "...FE4343",
+            "..FE443333D",
+            ".ED4433EE3CD",
+            ".DC333ED22C22",
+            ".D23332212221C",
+            "DC222211.12DC",
+            "C0011.ED..DC",
+            ".0d0.DC1..D",
+            ".fe.431",
             "...EDB",
             "..321",
-            ".32B",
-            "EDB",
+            ".43B",
+            "DCB",
         ],
         // A jade crescent grows out of an orchid with a pollen-gold throat.
         it::BLOOM_REAPER => &[
-            "....45543..FE",
-            "..4533221.EEC",
-            ".4421...EDDC.E",
-            ".32......EfeDC",
-            "42......CDedB",
-            "3......32.CDC",
-            "2.....421..B",
-            "1....421",
+            "....44443.DD",
+            "..5543332.EEC",
+            ".54322..DDDC.E",
+            ".432.....EfeDD",
+            "432.....DDecC",
+            "32.....32.CDC",
+            "3.....431..B",
+            "2....431",
             "....EDB",
-            "...421",
+            "...431",
             "..321",
             ".EDB",
             "431",
@@ -102,53 +102,52 @@ pub(super) fn paint(id: u16) -> Art {
         ],
         // Paired scorpion claws close around the lapis sun wheel.
         it::SOLAR_LANCE => &[
-            ".............5",
-            "...........554",
-            "......54..54E3",
-            ".....43..54D2",
-            ".....3..54C1",
-            ".....435421.4",
-            "......5EC2.43",
-            ".....43DA332",
-            "....DC232",
-            "...432",
-            "..DCB",
-            ".432",
+            ".............f",
+            "...........f54",
+            "......54..e443",
+            ".....43..e4D2",
+            ".....3..54D22",
+            ".....4344D22.4",
+            "......4FD2..43",
+            ".....44ED3332",
+            "....ED23222",
+            "...EDC",
+            "..43C",
+            ".DCB",
             "EDB",
             "32",
         ],
-        // A moon brooch above two trailing star-spun wings.
+        // A crescent clasp and torn hem frame two long, quiet folds.
         it::STAR_MANTLE => &[
-            "...ED....DE",
-            "..EF432234FE",
-            ".ED3CEDDEC3DE",
-            "DB24EC55CE42BD",
-            "A1234dfed4321A",
-            ".e320DeeD023e",
-            ".d4131DC1314d",
-            ".c3142002413c",
-            "d21d31..13d12d",
-            "c1252c..c2521c",
-            "d2132e..e2312d",
-            "e434d....d434e",
-            ".eef......fee",
-            "..f........f",
+            "....43..34",
+            "..ED432234DE",
+            ".DEED3ff3DEED",
+            "DC33Dee22D33CD",
+            "C2332dfed2332C",
+            ".23332dd23332",
+            ".233221122332",
+            ".432231132234",
+            ".432231132234",
+            "43213322331234",
+            "332132..231233",
+            "32.3ed..de3.23",
+            "ed.3......3.de",
+            ".d..........d",
         ],
-        // Frost feathers sweep back from each cuff. Gold catches separate
-        // the wings from the blue greaves, even in a small quick slot.
+        // Frost feathers flare back from the two gold clasps.
         it::GALE_BOOTS => &[
             "......F",
-            "......EF..EF",
-            "F......DEF43",
-            "EF..EFD.Efe1",
-            ".DEF431.Dc32",
-            "E.Efe21..241",
-            ".DDc32...132ED",
-            "..B241...1EDDC",
-            "...132ED.0BCCB",
-            "...1EDDC..001",
-            "...0BCCB",
-            "....001",
+            "......EE...EF",
+            "F......EE.E43",
+            "EE...EF.DEdc",
+            ".EE.E43.Dd32",
+            "E.DEdc...432",
+            ".DDd32...332ED",
+            "..C432...2EEDD",
+            "...332ED.1CCCB",
+            "...2EEDD..111",
+            "...1CCCB",
+            "....111",
         ],
         _ => unreachable!(),
     };
