@@ -1,6 +1,7 @@
 //! The gramophone shares the score bank with the live soundtrack. Discovery
 //! lives in the journal. Nothing in the music player grants a reward.
 use super::{
+    engine::score as vehicles,
     keepers,
     music::{Track, world},
 };
@@ -53,6 +54,8 @@ pub const DISCS: &[Disc] = &[
     Disc::new(&keepers::STORMCROWN, "Stormcrown", 113, Some(Ruin::TempestRoost)),
     Disc::new(&keepers::MOONWAKE, "Moonwake", 122, Some(Ruin::StarfallPalace)),
     Disc::new(&keepers::KILNHEART, "Kilnheart", 146, Some(Ruin::Ironworks)),
+    Disc::new(&vehicles::ROAD, "On the road", 124, None),
+    Disc::new(&vehicles::FLIGHT, "In flight", 134, None),
 ];
 
 impl super::Audio {

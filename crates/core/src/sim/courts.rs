@@ -85,12 +85,15 @@ impl Sim {
         self.creatures.iter().find(|c| !c.dead && c.vigil.as_ref().is_some_and(|d| d.bound))
     }
 
-    /// The caller checks whether the player is still in the world before
-    /// presenting the journal action. Streaming checks the landing as usual.
+    /// A mounted player's position belongs to the vehicle. Do not start a
+    /// second landing at home while the simulation is streaming the cockpit.
+    pub fn safe_to_recall(&self) -> bool {
+        !self.player.dead && self.fleet.current().is_none() && self.keeper().is_none()
+            && self.trial.is_none() && self.siege.is_none() && !self.landing && !self.check_landing
+    }
+
     pub fn recall(&mut self) -> bool {
-        if self.player.journal.cache_count() < 6 || self.player.dead || self.keeper().is_some()
-            || self.trial.is_some() || self.siege.is_some() || self.landing || self.check_landing
-        { return false; }
+        if self.player.journal.cache_count() < 6 || !self.safe_to_recall() { return false; }
         self.player.relocate(self.player.spawn);
         self.check_landing = true;
         self.events.push(Event::Teleported);
@@ -231,6 +234,10 @@ impl Sim {
         }
         let body = kind.traits().body;
         let q = home.floor().as_ivec3();
+        if self.fleet.intersects(body.bounds(home)) {
+            self.events.push(Event::Say("Move the vehicle away from the centre of the court first."));
+            return;
+        }
         if !self.world.ready(q.x, q.z) || !body.has_floor(&self.world, home)
             || body.stuck(&self.world, home) || body.fluid(&self.world, home).is_some()
             || self.player.pos.distance_squared(home) < (body.half + 0.5).powi(2)

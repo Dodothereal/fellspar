@@ -105,6 +105,26 @@ fn three_pairs_unlock_independently_and_clears_do_not_consume_the_crest() {
 }
 
 #[test]
+fn recall_waits_for_dismount_and_a_parked_car_blocks_a_keeper_spawn() {
+    use crate::vehicle::{Placement, VehicleKind};
+    let mut s = flat();
+    s.player.mode = Mode::Shape;
+    s.player.journal.caches = 63;
+    s.player.spawn = DVec3::X * 8.0;
+    s.deploy_vehicle(Placement { kind: VehicleKind::Roadster, turns: 0 }, true).unwrap();
+    let seat = s.player.pos;
+    assert!(!s.recall() && !s.check_landing);
+    assert_eq!(s.player.pos, seat);
+    s.fleet.abandon();
+    s.player.relocate(DVec3::ZERO);
+    s.call_keeper(Ruin::BriarRing, Kind::Thornback, seat);
+    assert!(s.keeper().is_none());
+    assert!(s.recall());
+    assert_eq!(s.player.pos, s.player.spawn);
+    assert_eq!(s.fleet.vehicles().len(), 1);
+}
+
+#[test]
 fn only_real_reliquaries_grant_seals_and_return_home_waits_until_safe() {
     let mut s = flat();
     for k in Ruin::COURTS[..6].iter().copied() {
@@ -483,3 +503,35 @@ fn star_mantle_glides_and_brakes_but_needs_air_to_arrest_a_fall() {
 
 
 mod survival;
+
+#[test]
+fn guided_rockets_can_finish_a_duel_and_a_mounted_save_keeps_the_crest() {
+    use crate::vehicle::{Controls, Placement, VehicleKind};
+    let mut sim = flat();
+    sim.player.mode = Mode::Shape;
+    let home = sim.player.pos - DVec3::Z * 26.0;
+    sim.call_keeper(Ruin::BriarRing, Kind::Thornback, home);
+    sim.deploy_vehicle(Placement { kind: VehicleKind::Rover, turns: 0 }, true).unwrap();
+    let eye = sim.player.eye();
+    let controls = Controls { aim: Some((eye, home + DVec3::Y - eye)), ..Default::default() };
+    for _ in 0..50 { sim.drive(controls, 1.0 / 120.0); }
+    assert!(sim.fleet.track().is_some_and(|t| t.locked() && t.name == "Thornback"));
+    for _ in 0..3 {
+        if sim.keeper().is_none() { break; }
+        sim.drive(Controls { secondary: true, ..controls }, 1.0 / 120.0);
+        assert_eq!(sim.fleet.shots().len(), 1);
+        for _ in 0..18 {
+            for _ in 0..6 { sim.drive(controls, 1.0 / 120.0); }
+            sim.tick_fleet();
+        }
+    }
+    assert_eq!(sim.player.journal.wins(Ruin::BriarRing), 1);
+    let bytes = serde_json::to_vec(&Realm::snapshot(&sim, false)).unwrap();
+    let saved = serde_json::from_slice::<Realm>(&bytes).unwrap().resume(1, sim.player);
+    assert_eq!(saved.fleet.current().unwrap().kind, VehicleKind::Rover);
+    assert!(saved.keeper().is_none() && saved.fleet.shots().is_empty());
+    assert_eq!(saved.player.journal.wins(Ruin::BriarRing), 1);
+    let trophies: u16 = saved.creatures.iter().filter(|c| c.kind == Kind::Drop && c.item.id == id::THORN_CREST)
+        .map(|c| c.item.n).sum();
+    assert_eq!(trophies, 2);
+}

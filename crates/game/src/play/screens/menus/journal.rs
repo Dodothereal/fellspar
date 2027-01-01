@@ -334,11 +334,6 @@ fn index(ui: &mut Ui, gpu: &Gpu, sim: &Sim, book: &mut AdventureBook, r: Rect) {
     }
 }
 
-fn recall_ready(sim: &Sim) -> bool {
-    sim.keeper().is_none() && sim.trial.is_none() && sim.siege.is_none()
-        && !sim.player.dead && !sim.landing && !sim.check_landing
-}
-
 fn progress(sim: &Sim, book: &AdventureBook, kind: Ruin) -> String {
     let history = &sim.player.journal;
     match (kind, history.siege_best, history.climb_best) {
@@ -397,8 +392,9 @@ pub fn journal(ui: &mut Ui, gpu: &Gpu, sim: &Sim, book: &mut AdventureBook) -> P
     let y = r.y + 680.0;
     let mut out = Pick::None;
     if ui.button(gpu, Rect::new(x, y, 150.0, 58.0), "Close", true) { out = Pick::Back; }
+    let recall = if sim.fleet.current().is_some() { "Exit vehicle first" } else { "Return home" };
     if sim.world.generator.has_vigils() && history.cache_count() == 6
-        && ui.button(gpu, Rect::new(x + 163.0, y, 226.0, 58.0), "Return home", recall_ready(sim)) {
+        && ui.button(gpu, Rect::new(x + 163.0, y, 226.0, 58.0), recall, sim.safe_to_recall()) {
         out = Pick::Recall;
     }
     let b = Rect::new(x + 404.0, y, 356.0, 58.0);
@@ -556,14 +552,14 @@ mod tests {
     #[test]
     fn return_home_stays_disabled_between_siege_waves() {
         let mut sim = wanderer(Dimension::Cinder);
-        assert!(recall_ready(&sim));
+        assert!(sim.safe_to_recall());
         sim.siege = Some(fellspar_core::sim::courts::Siege {
             home: sim.player.pos, round: 2, ticks: 410, wait: 50, encore: false,
         });
         assert!(sim.keeper().is_none() && sim.trial.is_none());
-        assert!(!recall_ready(&sim));
+        assert!(!sim.safe_to_recall());
         sim.siege = None;
-        assert!(recall_ready(&sim));
+        assert!(sim.safe_to_recall());
     }
 
     #[test]

@@ -39,13 +39,13 @@ The Ironworks in Cinderdeep is an independent challenge. Three waves of guards p
 
 ## Reasons to return
 
-- Search each of the six Surface combat sites for a hidden reliquary. Collect all six seals to unlock **Return home** in the journal outside fights and trials.
+- Search each of the six Surface combat sites for a hidden reliquary. Collect all six seals to unlock **Return home** in the journal outside fights and trials. Get out of your vehicle before returning.
 - Ring a cleared bell while holding its matching crest for a harder encore. Master all six Surface encores to gain ten percentage points of guard.
 - Craft a **Vigil Bell** at the workbench with four Copper Bars, one Fell Brick and one Lumen Dust. Choose a keeper with **J** and **Enter**, then ring your own bell facing a broad, clear floor. Leave room eight to ten blocks ahead. In new Wander worlds, win the original fight first. In worlds made before this update you can follow the same combat progression with a crafted bell. The new structures and trials need fresh terrain generation in a new world.
 
 ## Music at home
 
-Use a Chime, three Copper Bars and two planks at a workbench to build a **Gramophone**. Right-click it, browse with the wheel or arrow keys, and press **Enter** to lower the needle. Each keeper unlocks its battle theme in Wander. Shape has the entire collection. Press **Esc** to keep listening while you build nearby. **Space** stops playback in the record browser. Breaking the cabinet, going 32 blocks away or changing worlds stops the record.
+Use a Chime, three Copper Bars and two planks at a workbench to build a **Gramophone**. Right-click it, browse with the wheel or arrow keys, and press **Enter** to lower the needle. Each keeper unlocks its battle theme in Wander. Shape has the entire collection of 24 records, including the driving and flight themes. Press **Esc** to keep listening while you build nearby. **Space** stops playback in the record browser. Breaking the cabinet, going 32 blocks away or changing worlds stops the record.
 
 ![The gramophone playing Moonwake's theme](images/gramophone.png)
 
