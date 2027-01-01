@@ -35,6 +35,12 @@ Left click to mine or strike. Right click to use, eat or place.
 Choose an item with 1 through 0 or the mouse wheel.
 E opens the satchel and recipe book. Click a missing ingredient for its recipe.
 
+Try a new Wander world on seed 2026. Press J, 1, then Enter to chart Briar Ring.
+Right-click its bell to challenge Thornback. J also lists the three trials.
+In Shape, press E and choose Vehicles. Right-click to deploy and take control.
+C changes cameras and V exits. Cannons and rockets can destroy buildings.
+Craft a Gramophone with a Chime, three Copper Bars and two planks.
+
 Press M near home or use a waystone to travel to Cinderdeep or Skyreach.
 You can always return to the Surface through the atlas.
 

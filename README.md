@@ -19,7 +19,7 @@
 
 ## Play
 
-These links point to the latest published release. This guide describes the source build, including features added since 0.4.0.
+**[Fellspar 0.5.0 · Keepers and Flight](https://github.com/Dodothereal/fellspar/releases/tag/v0.5.0)** brings eleven adventures, four drivable or flyable vehicles and a 24-piece soundtrack. The downloads below follow the latest release.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
@@ -30,7 +30,9 @@ The Windows build is cross-compiled and unsigned. The Mac app is ad hoc signed a
 
 Choose **New world**. **Wander** starts with an empty satchel. **Shape** gives you flight and a catalogue of building materials. Try seed `2026` to start in a meadow by the sea. Press **H** for an illustrated guide that pauses the world.
 
-The screenshots come from scripted play. The walkthroughs use a stocked hotbar and fixed 60 Hz input. In the live game the counter measures rendered frames.
+Watch the [adventure tour](https://github.com/Dodothereal/fellspar/releases/download/v0.5.0/Fellspar-Adventures.mp4) or [fleet showcase](https://github.com/Dodothereal/fellspar/releases/download/v0.5.0/Fellspar-Fleet.mp4), or browse the [full-resolution screenshots](https://github.com/Dodothereal/fellspar/releases/download/v0.5.0/Fellspar-Screenshots.zip). These captures use scripted play, a stocked hotbar and fixed 60 Hz input. The tours skip long journeys and shorten battles.
+
+Listen to the [music sampler](https://github.com/Dodothereal/fellspar/releases/download/v0.5.0/Fellspar-Sampler.mp3) or download the [complete soundtrack and playlist](https://github.com/Dodothereal/fellspar/releases/download/v0.5.0/Fellspar-Soundtrack.zip). All music and effects are included in both game builds.
 
 ### Ring a Vigil Bell
 
@@ -194,7 +196,7 @@ Version 0.3.1 fills gaps under the water when generating seabeds, including uned
 
 Opening an older world creates a playable backup inside its folder before the game upgrades it. Saves from 0.1 and 0.2 use `backup-v0.1.0` and `backup-v0.2.0`. The 0.3 and 0.4 releases shared a save format, so both use `backup-v0.4.0`. If the name is taken by a different copy, a number is added. A failed backup stops the upgrade. Browsing the world list leaves the saves alone.
 
-**Keep upgraded saves in this build or later.** The 0.4.0 release cannot open an upgraded save. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds` before using the older version. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.
+**Keep upgraded saves in 0.5.0 or later.** The 0.4.0 release cannot open an upgraded save. To revisit the old save, close the game and copy the backup into a **new folder** directly under `worlds` before using the older version. For an independent backup, copy the complete world folder, including `realms`, to another location while the game is closed. Permanently deleting an archived world removes its internal backup too.
 
 <p>
   <img src="docs/images/mirefen.jpg" width="49%" alt="Trees in the Mirefen">
