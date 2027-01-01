@@ -75,6 +75,35 @@ pub struct SectionMesh {
     /// Unoccupied distance from the bottom and top of a distant section,
     /// in eighth-voxel coordinates. Full-detail sections leave this zero.
     pub empty_y: [i16; 2],
+    /// Tight 3D bounding box of all quads in eighth-voxel local coordinates.
+    pub bounds_min: [i16; 3],
+    pub bounds_max: [i16; 3],
+}
+
+/// Measure tight 3D local bounds (in eighth-voxel coordinates) across all quads.
+pub fn measure_bounds(quads: &[Quad]) -> ([i16; 3], [i16; 3]) {
+    if quads.is_empty() {
+        return ([0; 3], [0; 3]);
+    }
+    let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+    for q in quads {
+        let o = q.origin();
+        let (w, h) = q.size();
+        let (w, h) = (w as i32, h as i32);
+        let (x1, y1, z1) = match q.face() {
+            0 | 1 => (o[0], o[1] + h, o[2] + w),
+            2 | 3 => (o[0] + w, o[1], o[2] + h),
+            4 | 5 => (o[0] + w, o[1] + h, o[2]),
+            _ => (o[0] + w, o[1] + h, o[2] + w),
+        };
+        lo[0] = lo[0].min(o[0]);
+        lo[1] = lo[1].min(o[1]);
+        lo[2] = lo[2].min(o[2]);
+        hi[0] = hi[0].max(x1);
+        hi[1] = hi[1].max(y1);
+        hi[2] = hi[2].max(z1);
+    }
+    ([lo[0] as i16, lo[1] as i16, lo[2] as i16], [hi[0] as i16, hi[1] as i16, hi[2] as i16])
 }
 
 /// Bit `a * 6 + b` is set when light could pass from face `a` to face `b`.
@@ -375,7 +404,8 @@ fn finish_mesh(v: &Volume, w: &Work) -> SectionMesh {
         quads.extend_from_slice(q);
     }
     start[GROUPS] = quads.len() as u32;
-    SectionMesh { quads, start, sunlit, links, empty_y: [0; 2] }
+    let (bounds_min, bounds_max) = if v.far { ([0; 3], [0; 3]) } else { measure_bounds(&quads) };
+    SectionMesh { quads, start, sunlit, links, empty_y: [0; 2], bounds_min, bounds_max }
 }
 
 /// Cull all six directions in one pass over the occupied rows. Only the
@@ -1200,15 +1230,10 @@ fn mesh_far_in(f: &FarColumn, v: &mut Volume, w: &mut Work) -> Vec<(i32, Section
     // Measure the packed geometry on the meshing worker, so uploading
     // a whole view doesn't have to scan millions of quads a second time.
     for (_, m) in &mut out {
-        let (mut lo, mut hi) = (256, 0);
-        for q in &m.quads {
-            let y = q.origin()[1];
-            // Horizontal quads grow along X and Z. All others grow up.
-            let height = if q.face() / 2 == 1 { 0 } else { q.size().1 as i32 };
-            lo = lo.min(y);
-            hi = hi.max(y + height);
-        }
-        m.empty_y = [lo as i16, (256 - hi) as i16];
+        let (lo, hi) = measure_bounds(&m.quads);
+        m.bounds_min = lo;
+        m.bounds_max = hi;
+        m.empty_y = [lo[1], 256 - hi[1]];
     }
     out
 }

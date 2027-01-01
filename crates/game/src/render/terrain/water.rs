@@ -164,6 +164,80 @@ pub(super) fn window(items: &[Item], cutouts: &bounds::Cutouts, v: &ViewSet, vie
     Some(runs)
 }
 
+/// Split planar reflection geometry into:
+/// - `opaque`: sections strictly on the visible side of `view.plane`, opaque faces only
+///   (zero `discard` in fragment shader -> full hardware Early-Z/HSR, sorted front-to-back).
+/// - `clip`: water-straddling sections plus all cutout faces (drawn after `opaque`).
+pub(super) fn append_reflection(
+    items: &[Item],
+    cutouts: &bounds::Cutouts,
+    v: &ViewSet,
+    view: View,
+    data: &mut Batches,
+    out: &mut u32,
+) -> Option<(Run, Run)> {
+    let start_all = *out;
+    let commands = data.entries.len();
+    let eye = view.eye;
+    let underwater = eye.y > 0.0;
+    let mut visible: Vec<(f32, usize, u32, bool)> = Vec::with_capacity(512);
+    for (idx, it) in items.iter().enumerate() {
+        let b = it.bounds;
+        #[cfg(test)]
+        let b = if cutouts.unpruned { bounds::Bounds::full(it.size) } else { b };
+        if underwater {
+            if it.origin.y as f32 + b.min.y > view.plane { continue; }
+        } else if it.origin.y as f32 + b.max.y < view.plane { continue; }
+        let origin = (it.origin - v.cam_block).as_vec3() - v.cam_frac;
+        let lo = origin + b.min;
+        let hi = origin + b.max;
+        if !view.frustum.touches_box(lo, hi) { continue; }
+        let d2 = eye.distance_squared(eye.clamp(lo, hi));
+        if underwater && d2 > 128.0 * 128.0 { continue; }
+        let facing = [lo.x < eye.x, hi.x > eye.x, lo.y < eye.y, hi.y > eye.y, lo.z < eye.z, hi.z > eye.z];
+        let mask = facing.iter().enumerate().fold(0u32, |m, (i, &on)| m | (on as u32) << i);
+        let strict = if underwater {
+            it.origin.y as f32 + b.max.y <= view.plane
+        } else {
+            it.origin.y as f32 + b.min.y >= view.plane
+        };
+        visible.push((d2, idx, mask, strict));
+    }
+    visible.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let opq_start = *out;
+    for &(_, idx, mask, strict) in &visible {
+        if strict {
+            push_faces(data, out, &items[idx], mask);
+            if data.clipped {
+                data.entries.truncate(commands);
+                data.clipped = false;
+                *out = start_all;
+                return None;
+            }
+        }
+    }
+    let opaque = Run { start: opq_start, count: *out - opq_start };
+
+    let clip_start = *out;
+    for &(_, idx, mask, strict) in &visible {
+        let it = &items[idx];
+        if strict {
+            cutouts.push_far_cutouts(data, out, it, mask);
+        } else {
+            cutouts.push_far(data, out, it, mask);
+        }
+        if data.clipped {
+            data.entries.truncate(commands);
+            data.clipped = false;
+            *out = start_all;
+            return None;
+        }
+    }
+    let clip = Run { start: clip_start, count: *out - clip_start };
+    Some((opaque, clip))
+}
+
 /// Capture the underside of overhangs as well as objects outside the main
 /// frustum. The camera's list cannot supply those faces. No water, transparent
 /// sheets or tiny grass blades enter this pass.
@@ -175,25 +249,25 @@ pub(super) fn append(items: &[Item], cutouts: &bounds::Cutouts, v: &ViewSet, vie
     let eye = if side.is_some() { view.eye * 0.5 } else { view.eye };
     let underwater = side.is_none() && eye.y > 0.0;
     for it in items {
-        let trim = it.trim;
+        let b = it.bounds;
         #[cfg(test)]
-        let trim = if cutouts.unpruned { bounds::Trim::default() } else { trim };
+        let b = if cutouts.unpruned { bounds::Bounds::full(it.size) } else { b };
         if underwater {
-            if it.origin.y as f32 + trim.bottom > view.plane { continue; }
-        } else if it.origin.y as f32 + it.size - trim.top < view.plane { continue; }
-        let lo = (it.origin - v.cam_block).as_vec3() - v.cam_frac;
-        let half = it.size * 0.5;
-        let hi = lo + it.size;
+            if it.origin.y as f32 + b.min.y > view.plane { continue; }
+        } else if it.origin.y as f32 + b.max.y < view.plane { continue; }
+        let origin = (it.origin - v.cam_block).as_vec3() - v.cam_frac;
+        let lo = origin + b.min;
+        let hi = origin + b.max;
         if let Some(side) = side {
             // A sample always belongs to the dominant horizontal axis,
             // in +X, -X, +Z, -Z order. Keep a margin for filtering.
             let far = [hi.x, -lo.x, hi.z, -lo.z][side];
             let across = if side < 2 { lo.z.max(-hi.z) } else { lo.x.max(-hi.x) };
             if far < -1.0 || far + 2.0 + it.size * 0.03 < across { continue; }
-        } else if !view.frustum.touches_mesh(lo + half, half + 1.0, trim) { continue; }
+        } else if !view.frustum.touches_box(lo, hi) { continue; }
         // Less than 0.5% of even the least-absorbed channel returns.
         if underwater && eye.distance_squared(eye.clamp(lo, hi)) > 128.0 * 128.0 { continue; }
-        let facing = [lo.x < eye.x, hi.x > eye.x, lo.y + trim.bottom < eye.y, hi.y - trim.top > eye.y, lo.z < eye.z, hi.z > eye.z];
+        let facing = [lo.x < eye.x, hi.x > eye.x, lo.y < eye.y, hi.y > eye.y, lo.z < eye.z, hi.z > eye.z];
         let mask = facing.iter().enumerate().fold(0u32, |m, (i, &on)| m | (on as u32) << i);
         cutouts.push_far(data, out, it, mask);
         if data.clipped {

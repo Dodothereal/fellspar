@@ -47,26 +47,29 @@ struct Pixel {
     rel: vec3<f32>,
     px: vec2<f32>,
     uv: vec2<f32>,
-    light: vec4<f32>,
-    ao: f32,
+    light: vec4<HALF>,
+    ao: HALF,
     layer: u32,
     face: u32,
-    mat: vec4<f32>,
+    mat: vec4<HALF>,
+    avg: vec4<HALF>,
 };
 
 fn pixel(pos: vec4<f32>, light: vec4<HALF>, ao: HALF, id: u32) -> Pixel {
     var p: Pixel;
     p.rel = rel_of(pos);
     p.px = pos.xy;
-    p.light = vec4<f32>(light);
-    p.ao = f32(ao);
+    p.light = light;
+    p.ao = ao;
     p.layer = id & 1023u;
     p.face = id >> 10u;
-    p.mat = materials[p.layer];
+    let m = materials[p.layer];
+    p.mat = vec4<HALF>(m.hint);
+    p.avg = vec4<HALF>(m.avg);
     // Textures are aligned to the world and repeat within a few blocks.
     let b = p.rel + F.cam_frac.xyz + vec3<f32>(F.cam_block.xyz & vec3<i32>(63));
     // A cutout leaf and its solid replacement share the same one-block tile.
-    p.uv = select(select(vec2<f32>(b.x, -b.y), vec2<f32>(b.x, b.z), p.face == 2u || p.face == 3u), vec2<f32>(b.z, -b.y), p.face < 2u) * p.mat.x;
+    p.uv = select(select(vec2<f32>(b.x, -b.y), vec2<f32>(b.x, b.z), p.face == 2u || p.face == 3u), vec2<f32>(b.z, -b.y), p.face < 2u) * m.hint.x;
     if p.layer == LAYER_EMBER {
         // One art pixel per step. The falls descend quickly, pools drift
         // slowly. Both repeat at whole tile boundaries, even across chunks.
@@ -80,122 +83,111 @@ fn pixel(pos: vec4<f32>, light: vec4<HALF>, ao: HALF, id: u32) -> Pixel {
 // Keep broad color and relief coherent across detail levels and through
 // the 16,384-block coordinate wrap. Project height into the same sample
 // so large cliffs have strata instead of vertical strips of one color.
-fn terrain_tone(i: Pixel, n: vec3<f32>, hash: f32, footprint: f32) -> vec3<f32> {
+fn terrain_tone(i: Pixel, n: vec3<HALF>, hash: HALF, footprint: f32) -> vec3<HALF> {
     // Keep distinct faces on overcast days and inside shadowed valleys.
-    let side = (0.092 * abs(n.z) - 0.12 * abs(n.x)) * (1.0 - i.mat.z * 0.55);
-    if i.mat.w == 0.0 { return vec3<f32>(1.0 + side); }
+    let side = (HALF(0.092) * abs(n.z) - HALF(0.12) * abs(n.x)) * (HALF(1.0) - i.mat.z * HALF(0.55));
+    if i.mat.w == HALF(0.0) { return vec3<HALF>(HALF(1.0) + side); }
 
-    let variation = (hash - 0.5) * 2.0 * abs(i.mat.w) * (1.0 - smoothstep(0.20, 0.80, footprint));
-    let crown = i.mat.y == 2.0;
+    let variation = (hash - HALF(0.5)) * HALF(2.0) * abs(i.mat.w) * HALF(1.0 - smoothstep(0.20, 0.80, footprint));
+    let crown = i.mat.y == HALF(2.0);
     let rate = select(1.0 / 128.0, 1.0 / 32.0, crown);
     // The noise texture has no mip chain. Ease out its contrast once a
     // pixel covers several branches, keeping the average crown brightness.
-    let base = 1.0 + variation + side - select(0.0, 0.075, crown);
-    let contrast = 1.0 - smoothstep(0.03, 0.16, footprint * rate);
-    if contrast == 0.0 { return vec3<f32>(base); }
+    let base = HALF(1.0) + variation + side - select(HALF(0.0), HALF(0.075), crown);
+    let contrast = HALF(1.0 - smoothstep(0.03, 0.16, footprint * rate));
+    if contrast == HALF(0.0) { return vec3<HALF>(base); }
     let coord = (world_xz(i.rel) + vec2<f32>(0.62, -0.85) * world_y(i.rel)) * rate;
-    let field = (textureSampleLevel(noise_tex, noise_smp, coord, 0.0).rg - vec2<f32>(0.5)) * contrast;
-    let warm = field.g * 0.095;
-    let patches = dot(field, select(vec2<f32>(0.48, 0.16), vec2<f32>(1.18, 0.93), crown));
-    return vec3<f32>(base + patches) + vec3<f32>(warm, 0.0, -warm);
+    let field = (vec2<HALF>(textureSampleLevel(noise_tex, noise_smp, coord, 0.0).rg) - vec2<HALF>(HALF(0.5))) * contrast;
+    let warm = field.g * HALF(0.095);
+    let patches = dot(field, select(vec2<HALF>(HALF(0.48), HALF(0.16)), vec2<HALF>(HALF(1.18), HALF(0.93)), crown));
+    return vec3<HALF>(base + patches) + vec3<HALF>(warm, HALF(0.0), -warm);
 }
 
-fn cell_hash(i: Pixel) -> f32 {
+fn cell_hash(i: Pixel) -> HALF {
     let cell = vec3<i32>(floor(i.rel - face_normal(i.face) * 0.5 + F.cam_frac.xyz)) + F.cam_block.xyz;
-    return hash_block(cell);
+    return HALF(hash_block(cell));
 }
 
 // The diffuse terms of shade() with a flat normal and one shadow tap.
 // Keep the same AO, block-light tint, transmission and backlight.
-fn distant_light(i: Pixel, n: vec3<f32>, glow: f32) -> vec3<f32> {
+fn distant_light(i: Pixel, n: vec3<HALF>, glow: HALF) -> vec3<HALF> {
     let sky = light_curve(i.light.x);
-    let amb = mix(F.ambient_down.rgb, F.ambient_up.rgb, n.y * 0.5 + 0.5) * sky + vec3<f32>(0.0035, 0.0045, 0.0075);
-    let raw = dot(n, F.light_dir.xyz);
-    let facing = max(raw, 0.0);
-    let direct = mix(facing * smoothstep(-0.02, 0.08, raw), 0.42 + 0.45 * facing, i.mat.z);
-    let seen = smoothstep(0.35, 0.85, i.light.x);
-    var sun = vec3<f32>(0.0);
-    if direct > 0.0 && seen > 0.0 {
-        var back = 0.0;
-        if i.mat.z > 0.0 {
+    let amb = mix(vec3<HALF>(F.ambient_down.rgb), vec3<HALF>(F.ambient_up.rgb), n.y * HALF(0.5) + HALF(0.5)) * sky
+        + vec3<HALF>(HALF(0.0035), HALF(0.0045), HALF(0.0075));
+    let l = vec3<HALF>(F.light_dir.xyz);
+    let raw = dot(n, l);
+    let facing = max(raw, HALF(0.0));
+    let direct = mix(facing * HALF(smoothstep(-0.02, 0.08, f32(raw))), HALF(0.42) + HALF(0.45) * facing, i.mat.z);
+    let seen = HALF(smoothstep(0.35, 0.85, f32(i.light.x)));
+    var sun = vec3<HALF>(HALF(0.0));
+    if direct > HALF(0.0) && seen > HALF(0.0) {
+        var back = HALF(0.0);
+        if i.mat.z > HALF(0.0) {
             let t = sq(max(dot(normalize(i.rel), F.light_dir.xyz), 0.0));
-            back = i.mat.z * t * t * t * 0.35;
+            back = i.mat.z * HALF(t * t * t * 0.35);
         }
-        sun = F.light_color.rgb * (direct + back) * far_shadow(i.rel, n) * cloud_shade(i.rel) * seen;
+        sun = vec3<HALF>(F.light_color.rgb) * (direct + back) * HALF(far_shadow(i.rel, vec3<f32>(n)) * cloud_shade(i.rel)) * seen;
     }
-    let b = vec3<f32>(light_curve(i.light.y), light_curve(i.light.z), light_curve(i.light.w));
-    let block = b * vec3<f32>(1.9, 1.75, 1.8);
-    return amb * i.ao + sun * mix(i.ao, 1.0, 0.6) + block * mix(i.ao, 1.0, 0.25) + glow * mix(2.6, 1.05, F.sun_dir.w * sky);
+    let b = light_curve_v3(i.light.yzw);
+    let block = b * vec3<HALF>(HALF(1.9), HALF(1.75), HALF(1.8));
+    return amb * i.ao + sun * mix(i.ao, HALF(1.0), HALF(0.6)) + block * mix(i.ao, HALF(1.0), HALF(0.25))
+        + glow * mix(HALF(2.6), HALF(1.05), HALF(F.sun_dir.w) * sky);
 }
 
-// Trilinear filtering uses the long axis in both directions. On an
-// oblique floor or wall it can erase still-resolvable lateral texels.
-// The parallelogram area / long axis estimates the short footprint.
-// Once the long axis spans a whole tile the average colour is at least
-// as close to a supersampled image, and much cheaper.
 fn oblique(dx: vec2<f32>, dy: vec2<f32>, footprint: f32) -> bool {
     if footprint <= 1.0 / 32.0 || footprint >= 1.0 { return false; }
     return 2.0 * abs(dx.x * dy.y - dx.y * dy.x) < footprint * footprint;
 }
 
-fn surface(i: Pixel, col: vec4<f32>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f32>, hash: f32, footprint: f32, filtered: bool) -> vec4<f32> {
-    let n = face_normal(i.face);
+fn surface(i: Pixel, col: vec4<HALF>, dx: vec2<f32>, dy: vec2<f32>, flip: vec2<f32>, hash: HALF, footprint: f32, filtered: bool) -> vec4<f32> {
+    let n = vec3<HALF>(face_normal(i.face));
     var color = col.rgb;
-    if i.mat.y == 2.0 && col.a < 0.42 {
+    if i.mat.y == HALF(2.0) && col.a < HALF(0.42) {
         // Where the solid crown closes a hole, show shaded leaves behind it.
         // Fully transparent texels in the finest mip have black RGB.
-        color = textureSampleLevel(albedo_tex, far_smp, i.uv, i.layer, 3.0).rgb * 0.72;
+        color = vec3<HALF>(textureSampleLevel(albedo_tex, far_smp, i.uv, i.layer, 3.0).rgb) * HALF(0.72);
     }
     let albedo = color * terrain_tone(i, n, hash, footprint);
 
-    // F.rx is the change in view ray per pixel. A narrower lens or higher
-    // resolution keeps relief longer, even after a section changes passes.
-    // Bound the range so the small shadow cascades stay in use at low
-    // resolution and extreme zoom never pays for gloss kilometres away.
     let pitch2 = dot(i.rel, i.rel) * clamp(dot(F.rx.xyz, F.rx.xyz), sq(1.0 / 4096.0), sq(1.0 / 640.0));
-    // Dither only the change in shadow filter, after relief has faded out.
     let detailed = pitch2 < sq(0.18 + dither(i.px) * 0.05);
-    // Coarse meshes can carry skylight alone. Read average emission from
-    // the one-texel mip instead of inferring it from incoming block light.
-    // Only glowing materials still need their pattern beyond relief range.
-    var sur = vec4<f32>(0.0);
-    if !detailed && i.mat.y != 2.0 {
-        sur = textureLoad(surface_tex, vec2<i32>(0), i.layer, textureNumLevels(surface_tex) - 1u);
-    }
-    if detailed || (sur.w > 0.0 && footprint < 1.0) {
+    // Precomputed average emission in materials[].avg.w eliminates surface_tex
+    // reads on all non-glowing distant pixels.
+    var sur = vec4<HALF>(HALF(0.0), HALF(0.0), HALF(0.0), select(i.avg.w, HALF(0.0), i.mat.y == HALF(2.0)));
+    if detailed || (sur.w > HALF(0.0) && footprint < 1.0) {
         if filtered {
-            sur = textureSampleGrad(surface_tex, oblique_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+            sur = vec4<HALF>(textureSampleGrad(surface_tex, oblique_smp, i.uv * flip, i.layer, dx * flip, dy * flip));
         } else {
-            sur = textureSampleGrad(surface_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+            sur = vec4<HALF>(textureSampleGrad(surface_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip));
         }
     }
     var glow = sur.w;
     if i.layer == LAYER_EMBER {
-        let pulse = textureSampleLevel(noise_tex, noise_smp, world_xz(i.rel) * 0.03 + F.cam_frac.w * 0.01, 0.0).g;
-        glow *= 0.7 + pulse * 0.9;
+        let pulse = HALF(textureSampleLevel(noise_tex, noise_smp, world_xz(i.rel) * 0.03 + F.cam_frac.w * 0.01, 0.0).g);
+        glow *= HALF(0.7) + pulse * HALF(0.9);
     }
-    var c: vec3<f32>;
+    var c: vec3<HALF>;
     if detailed {
-        let relief = 1.0 - smoothstep(sq(0.055), sq(0.18), pitch2);
+        let relief = HALF(1.0 - smoothstep(sq(0.055), sq(0.18), pitch2));
         var s: Surface;
         s.albedo = albedo;
         s.flat_normal = n;
         s.normal = n;
         if i.face < 6u {
-            let b = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, -1.0), i.face == 2u || i.face == 3u);
-            let nm = (sur.xy * 2.0 - 1.0) * flip * relief;
-            s.normal = normalize(n + axis_u(i.face) * nm.x + b * nm.y);
+            let b = select(vec3<HALF>(HALF(0.0), HALF(1.0), HALF(0.0)), vec3<HALF>(HALF(0.0), HALF(0.0), HALF(-1.0)), i.face == 2u || i.face == 3u);
+            let nm = (sur.xy * HALF(2.0) - HALF(1.0)) * vec2<HALF>(flip) * relief;
+            s.normal = normalize(n + vec3<HALF>(axis_u(i.face)) * nm.x + b * nm.y);
         }
         s.light = i.light;
         s.ao = i.ao;
-        s.gloss = max(sur.z, F.storm.x * 0.55 * max(n.y, 0.0) * step(0.9, i.light.x)) * relief;
+        s.gloss = max(sur.z, HALF(F.storm.x * 0.55) * max(n.y, HALF(0.0)) * select(HALF(0.0), HALF(1.0), i.light.x >= HALF(0.9))) * relief;
         s.glow = glow;
         s.sheer = i.mat.z;
         c = shade(s, i.rel, i.px);
     } else {
         c = albedo * distant_light(i, n, glow);
     }
-    return settle(fog(c, i.rel), i.px);
+    return settle_half(fog(c, i.rel), i.px);
 }
 
 // Near and far sections share the same pipeline. Resolve detail per pixel.
@@ -206,17 +198,10 @@ fn fs_opaque(v: VOut) -> OpaqueOutput {
     var dx = dpdx(i.uv);
     var dy = dpdy(i.uv);
     var footprint = sqrt(max(dot(dx, dx), dot(dy, dy)));
-    // For opaque axis-aligned blocks, the world-space face is a plane.
-    // Recover its exact eighth-block depth then differentiate the ray/plane
-    // intersection. Unlike helper-lane differences, these gradients are
-    // independent of triangles, tile scheduling and neighboring faces.
-    // Sloping fluid surfaces and canopies retain their existing filters.
-    // The differences above still rule out surfaces that are clearly too
-    // near, too far or facing the camera, with a margin for their error.
     var filtered = false;
     if SUPPORT_OBLIQUE_FILTER && footprint > 1.0 / 40.0 && footprint < 1.1
         && 1.7 * abs(dx.x * dy.y - dx.y * dy.x) < footprint * footprint
-        && i.mat.y != 2.0 && i.layer != LAYER_EMBER && i.face < 6u {
+        && i.mat.y != HALF(2.0) && i.layer != LAYER_EMBER && i.face < 6u {
         let axis = i.face >> 1u;
         let ray = F.r0.xyz + F.rx.xyz * v.pos.x + F.ry.xyz * v.pos.y;
         if abs(ray[axis]) > 1e-6 {
@@ -225,35 +210,40 @@ fn fs_opaque(v: VOut) -> OpaqueOutput {
             let rel = ray * depth;
             let drx = (F.rx.xyz - ray * (F.rx[axis] / ray[axis])) * depth;
             let dry = (F.ry.xyz - ray * (F.ry[axis] / ray[axis])) * depth;
-            let tx = select(select(drx.xy * vec2<f32>(1.0, -1.0), drx.xz, axis == 1u), drx.zy * vec2<f32>(1.0, -1.0), axis == 0u) * i.mat.x;
-            let ty = select(select(dry.xy * vec2<f32>(1.0, -1.0), dry.xz, axis == 1u), dry.zy * vec2<f32>(1.0, -1.0), axis == 0u) * i.mat.x;
+            let scale_x = materials[i.layer].hint.x;
+            let tx = select(select(drx.xy * vec2<f32>(1.0, -1.0), drx.xz, axis == 1u), drx.zy * vec2<f32>(1.0, -1.0), axis == 0u) * scale_x;
+            let ty = select(select(dry.xy * vec2<f32>(1.0, -1.0), dry.xz, axis == 1u), dry.zy * vec2<f32>(1.0, -1.0), axis == 0u) * scale_x;
             let major = sqrt(max(dot(tx, tx), dot(ty, ty)));
             filtered = oblique(tx, ty, major);
             if filtered {
                 let b = rel + F.cam_frac.xyz + vec3<f32>(F.cam_block.xyz & vec3<i32>(63));
-                i.uv = select(select(b.xy * vec2<f32>(1.0, -1.0), b.xz, axis == 1u), b.zy * vec2<f32>(1.0, -1.0), axis == 0u) * i.mat.x;
+                i.uv = select(select(b.xy * vec2<f32>(1.0, -1.0), b.xz, axis == 1u), b.zy * vec2<f32>(1.0, -1.0), axis == 0u) * scale_x;
                 dx = tx;
                 dy = ty;
                 footprint = major;
             }
         }
     }
-    var h = 0.5;
+    var h = HALF(0.5);
     var flip = vec2<f32>(1.0);
-    var col: vec4<f32>;
+    var col: vec4<HALF>;
     if footprint >= 1.0 {
-        // A whole tile falls inside one pixel. Its coverage-weighted linear
-        // average is already in the last mip. Skip filtering and cell work.
-        col = textureLoad(albedo_tex, vec2<i32>(0), i.layer, textureNumLevels(albedo_tex) - 1u);
+        if i.mat.y != HALF(2.0) {
+            // Exact coverage-weighted linear average precomputed from last mip.
+            col = vec4<HALF>(i.avg.rgb, HALF(1.0));
+        } else {
+            col = vec4<HALF>(textureLoad(albedo_tex, vec2<i32>(0), i.layer, textureNumLevels(albedo_tex) - 1u));
+        }
     } else {
-        if i.mat.w != 0.0 { h = cell_hash(i); }
-        if i.mat.w < 0.0 {
-            flip = select(vec2<f32>(1.0), vec2<f32>(-1.0), vec2<f32>(h, fract(h * 2.0)) < vec2<f32>(0.5));
+        if i.mat.w != HALF(0.0) { h = cell_hash(i); }
+        if i.mat.w < HALF(0.0) {
+            let hf = f32(h);
+            flip = select(vec2<f32>(1.0), vec2<f32>(-1.0), vec2<f32>(hf, fract(hf * 2.0)) < vec2<f32>(0.5));
         }
         if filtered {
-            col = textureSampleGrad(albedo_tex, oblique_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+            col = vec4<HALF>(textureSampleGrad(albedo_tex, oblique_smp, i.uv * flip, i.layer, dx * flip, dy * flip));
         } else {
-            col = textureSampleGrad(albedo_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip);
+            col = vec4<HALF>(textureSampleGrad(albedo_tex, tex_smp, i.uv * flip, i.layer, dx * flip, dy * flip));
         }
     }
     return opaque_output(surface(i, col, dx, dy, flip, h, footprint, filtered));
@@ -265,11 +255,11 @@ fn fs_cutout(v: CutOut) -> OpaqueOutput {
     if i.face >= 6u { i.uv = vec2<f32>(v.uv); }
     let dx = dpdx(i.uv);
     let dy = dpdy(i.uv);
-    let col = textureSampleGrad(albedo_tex, tex_smp, i.uv, i.layer, dx, dy);
-    if col.a < 0.42 {
+    let col = vec4<HALF>(textureSampleGrad(albedo_tex, tex_smp, i.uv, i.layer, dx, dy));
+    if col.a < HALF(0.42) {
         // Only close canopy holes, never the gaps around grass or sprays.
         // Finish before the renderer starts drawing solid leaves at 150.
-        if i.mat.y != 2.0 || i.face >= 6u || dither(i.px) >= smoothstep(96.0, 146.0, length(i.rel)) { discard; }
+        if i.mat.y != HALF(2.0) || i.face >= 6u || dither(i.px) >= smoothstep(96.0, 146.0, length(i.rel)) { discard; }
     }
     let footprint = sqrt(max(dot(dx, dx), dot(dy, dy)));
     return opaque_output(surface(i, col, dx, dy, vec2<f32>(1.0), cell_hash(i), footprint, false));

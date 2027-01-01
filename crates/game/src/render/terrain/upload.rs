@@ -242,10 +242,10 @@ impl NodeGpu {
 }
 
 impl Terrain {
-    fn slot(&mut self, node: Node, sy: i32) -> u32 {
+    fn slot(&mut self, node: Node, sy: i32, bounds: [u32; 4]) -> u32 {
         let slot = self.slots.pop().expect("preflighted section count");
         let s = node.size();
-        self.section_data[slot as usize] = SectionGpu { origin: [node.x * s, sy * s, node.z * s], level: node.level as u32 };
+        self.section_data[slot as usize] = SectionGpu { origin: [node.x * s, sy * s, node.z * s], level: node.level as u32, bounds };
         debug_assert!(self.pages.marked[slot as usize / PAGE]);
         slot
     }
@@ -295,6 +295,7 @@ impl Terrain {
         self.quads = bigger;
         self.ranges.grow(capacity);
         self.generation += 1;
+        self.rebuild_cull_bind(gpu);
         true
     }
 
@@ -346,8 +347,16 @@ impl Terrain {
         // batch. A section edited in place needs no metadata change.
         for &s in self.slots.iter().rev().take(slots) { self.pages.mark(s); }
         for e in puts {
-            if let SceneEvent::Put(n, _) = e && let Some(g) = self.nodes.get(n) {
-                for p in &g.parts { self.pages.mark(p.slot); }
+            match e {
+                SceneEvent::Put(n, _) => if let Some(g) = self.nodes.get(n) {
+                    for p in &g.parts { self.pages.mark(p.slot); }
+                }
+                SceneEvent::PutSection(n, sy, _) => if let Some(g) = self.nodes.get(n)
+                    && let Some(p) = g.parts.iter().find(|p| p.sy == *sy)
+                {
+                    self.pages.mark(p.slot);
+                }
+                SceneEvent::Drop(_) => {}
             }
         }
         if !self.pages.reserve(gpu, &self.sections) || !self.pending.staging.write(gpu, &self.quads, span, puts) {
@@ -390,10 +399,11 @@ impl Terrain {
             };
             for (sy, m) in parts {
                 if m.quads.is_empty() { continue; }
-                let slot = self.slot(*n, *sy);
+                let bounds = bounds::Bounds::from_mesh(m, *n);
+                let slot = self.slot(*n, *sy, bounds.gpu);
                 self.pools[slot as usize] = water::Pool::from_mesh(m, *n, *sy);
                 self.visibility.cutouts.set(slot, m);
-                out.parts.push(Part { sy: *sy, slot, first, start: m.start, sunlit: m.sunlit, trim: bounds::Trim::from_mesh(m, *n) });
+                out.parts.push(Part { sy: *sy, slot, first, start: m.start, sunlit: m.sunlit, bounds });
                 first += m.quads.len() as u32;
             }
             self.nodes.insert(*n, out);
@@ -420,23 +430,25 @@ impl Terrain {
             if kept.len == 0 {
                 self.slots.push(parts.remove(i).slot);
             } else {
-                // Both slot and origin are unchanged; no metadata upload.
+                // Slot and origin are unchanged; update tight GPU bounds in place.
+                let bounds = bounds::Bounds::from_mesh(m, node);
                 let p = &mut parts[i];
                 p.first = kept.at;
                 p.start = m.start;
-                p.trim = bounds::Trim::from_mesh(m, node);
+                p.bounds = bounds;
                 p.sunlit = m.sunlit;
+                self.section_data[p.slot as usize].bounds = bounds.gpu;
                 self.pools[p.slot as usize] = water::Pool::from_mesh(m, node, sy);
                 self.visibility.cutouts.set(p.slot, m);
             }
             self.free_except(old, kept);
             if kept.at != old.at || kept.len < old.len { self.pending.wake(); }
         } else if kept.len != 0 {
-            let slot = self.slot(node, sy);
+            let bounds = bounds::Bounds::from_mesh(m, node);
+            let slot = self.slot(node, sy, bounds.gpu);
             self.pools[slot as usize] = water::Pool::from_mesh(m, node, sy);
             self.visibility.cutouts.set(slot, m);
-            let trim = bounds::Trim::from_mesh(m, node);
-            self.nodes.get_mut(&node).unwrap().parts.push(Part { sy, slot, first: kept.at, start: m.start, sunlit: m.sunlit, trim });
+            self.nodes.get_mut(&node).unwrap().parts.push(Part { sy, slot, first: kept.at, start: m.start, sunlit: m.sunlit, bounds });
         }
         true
     }

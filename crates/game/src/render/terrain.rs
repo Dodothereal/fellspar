@@ -28,13 +28,16 @@ const BATCH: u32 = 256;
 const PAGE: usize = 64;
 const PAGES: usize = MAX_SECTIONS as usize / PAGE;
 /// Quads per draw call, limited by the shared index buffer.
-pub const PER_DRAW: u32 = 65_536;
+pub const PER_DRAW: u32 = 262_144;
+/// Maximum indirect draw slots for GPU-culled opaque terrain (32 * 262,144 = 8.39M quads).
+pub const INDIRECT_SLOTS: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct SectionGpu {
     origin: [i32; 3],
     level: u32,
+    bounds: [u32; 4],
 }
 
 #[repr(C)]
@@ -72,11 +75,30 @@ fn expansion_bind(gpu: &Gpu, pipeline: &wgpu::ComputePipeline, batches: &wgpu::B
     })
 }
 
+/// Byte offsets inside `cull_state`: counters (32 B), dispatch_args (48 B), indirect (1280 B), scan_info (16 B), block_sums (8192 B).
+pub const DISPATCH_OFFSET: u64 = 32;
+pub const SCATTER_DISPATCH_OFFSET: u64 = DISPATCH_OFFSET + 24;
+pub const INDIRECT_OFFSET: u64 = 80;
+const META_OFFSET: u64 = INDIRECT_OFFSET + (INDIRECT_SLOTS as u64 * 2) * 20;
+const CULL_STATE_BYTES: u64 = META_OFFSET + 16 + 2048 * 4;
+
+fn cull_bind_group(gpu: &Gpu, layout: &wgpu::BindGroupLayout, buffers: [&wgpu::Buffer; 8]) -> wgpu::BindGroup {
+    let entries: [wgpu::BindGroupEntry; 8] = std::array::from_fn(|i| wgpu::BindGroupEntry {
+        binding: i as u32,
+        resource: buffers[i].as_entire_binding(),
+    });
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("cull"),
+        layout,
+        entries: &entries,
+    })
+}
+
 /// One drawable section.
 #[derive(Clone)]
 struct Part {
     sy: i32,
-    trim: bounds::Trim,
+    bounds: bounds::Bounds,
     slot: u32,
     first: u32,
     start: [u32; GROUPS + 1],
@@ -91,7 +113,7 @@ struct NodeGpu {
 #[derive(Clone, Copy)]
 struct Item {
     origin: IVec3,
-    trim: bounds::Trim,
+    bounds: bounds::Bounds,
     size: f32,
     first: u32,
     slot: u32,
@@ -153,8 +175,8 @@ pub struct DrawLists {
     pub far: Run,
     pub cutout: Run,
     pub blend: Run,
-    /// Only present when the cached water view needs a refresh.
-    pub reflection: Option<Run>,
+    /// Only present when the cached water view needs a refresh: `(opaque_no_discard, clipped_and_cutout)`.
+    pub reflection: Option<(Run, Run)>,
     /// Above-water land visible along rays bent outside the main image.
     pub window: Option<[Run; 4]>,
     pub local_water: bool,
@@ -181,11 +203,10 @@ pub struct TerrainStats {
 /// or temporal jitter. Keep it through camera turns.
 struct Candidate {
     index: u32,
-    trim: bounds::Trim,
     faces: u32,
     distance2: f32,
-    centre: Vec3,
-    half: f32,
+    lo: Vec3,
+    hi: Vec3,
 }
 
 /// Stream order follows the quadtree. One conservative cube can reject
@@ -240,7 +261,8 @@ struct Visibility {
 impl Visibility {
     /// Append to a shared expansion buffer. Only the primary view owns
     /// the cached prefix. A second frustum can start after existing runs.
-    fn append_main(&mut self, items: &[Item], frustum: &Frustum, data: &mut Batches, offset: u32) -> (DrawLists, u32) {
+    /// Returns `(lists, out_quads, opaque_far_batch_end)`.
+    fn append_main(&mut self, items: &[Item], frustum: &Frustum, data: &mut Batches, offset: u32) -> (DrawLists, u32, usize) {
         let mut lists = DrawLists::default();
         let mut out = offset;
         let near = &mut self.near;
@@ -250,7 +272,7 @@ impl Visibility {
         far.clear();
         blend.clear();
         for c in &self.candidates {
-            if !frustum.touches_mesh(c.centre, c.half, c.trim) { continue; }
+            if !frustum.touches_box(c.lo, c.hi) { continue; }
             let it = &items[c.index as usize];
             let faces = c.faces & frustum.faces;
             #[cfg(test)]
@@ -262,7 +284,7 @@ impl Visibility {
                 far.push((c.index, faces));
             }
             if it.start[G_BLEND + 1] > it.start[G_BLEND] {
-                blend.push((c.centre.length_squared(), c.index));
+                blend.push((((c.lo + c.hi) * 0.5).length_squared(), c.index));
             }
         }
         for &(i, faces, _) in near.iter() {
@@ -274,6 +296,7 @@ impl Visibility {
             self.cutouts.push_far(data, &mut out, &items[i as usize], faces);
         }
         lists.far = Run { start, count: out - start };
+        let opaque_far_batches = data.entries.len();
         let start = out;
         for &(i, _, foliage) in near.iter() {
             let it = &items[i as usize];
@@ -288,7 +311,7 @@ impl Visibility {
             push(data, &mut out, &items[i as usize], G_BLEND, G_BLEND + 1);
         }
         lists.blend = Run { start, count: out - start };
-        (lists, out)
+        (lists, out, opaque_far_batches)
     }
 }
 
@@ -297,7 +320,15 @@ pub struct Terrain {
     pub sections: wgpu::Buffer,
     pub visible: wgpu::Buffer,
     pub index: wgpu::Buffer,
+    pub cull_state: wgpu::Buffer,
+    pub dispatch_args: wgpu::Buffer,
+    pub cull_frame_layout: wgpu::BindGroupLayout,
+    pub hiz_read_layout: wgpu::BindGroupLayout,
     batches: wgpu::Buffer,
+    cull_batches_buf: wgpu::Buffer,
+    rejected_batches: wgpu::Buffer,
+    retest_batches: wgpu::Buffer,
+    kept_meta: wgpu::Buffer,
     ranges: Ranges,
     quad_limit: u32,
     pending: upload::Pending,
@@ -314,8 +345,21 @@ pub struct Terrain {
     list_version: u64,
     stale: bool,
     batch_data: Batches,
+    cull_batches: Batches,
+    cull_batches_len: usize,
+    cull_batches_dirty: bool,
+    opaque_far_cap: u32,
     expand: wgpu::ComputePipeline,
     expand_bind: wgpu::BindGroup,
+    cull_layout: wgpu::BindGroupLayout,
+    cull_pass1_pipe: wgpu::ComputePipeline,
+    scan_blocks_pipe: wgpu::ComputePipeline,
+    scan_spine_pipe: wgpu::ComputePipeline,
+    scatter_pass1_pipe: wgpu::ComputePipeline,
+    cull_pass2_batches_pipe: wgpu::ComputePipeline,
+    cull_pass2_retest_pipe: wgpu::ComputePipeline,
+    fill_indirect2_pipe: wgpu::ComputePipeline,
+    cull_bind: wgpu::BindGroup,
     pub stats: TerrainStats,
     /// Bumped when a buffer was replaced and bind groups must be rebuilt.
     pub generation: u32,
@@ -372,13 +416,14 @@ impl Frustum {
     }
 
     #[inline(always)]
-    fn touches_mesh(&self, centre: Vec3, half: f32, trim: bounds::Trim) -> bool {
-        let centre = centre.with_y(centre.y + (trim.bottom - trim.top) * 0.5);
-        let cut = (trim.bottom + trim.top) * 0.5;
+    pub(crate) fn touches_box(&self, lo: Vec3, hi: Vec3) -> bool {
+        let centre = (lo + hi) * 0.5;
+        let half = (hi - lo) * 0.5;
         let side = self.x * centre.x + self.y * centre.y + self.z * centre.z + self.w
-            + self.extent * half - self.y.abs() * cut;
+            + self.x.abs() * half.x + self.y.abs() * half.y + self.z.abs() * half.z;
         side.cmpge(Vec4::ZERO).all()
-            && self.depth.truncate().dot(centre) + self.depth.w + half * self.depth_extent >= self.depth.y.abs() * cut
+            && self.depth.truncate().dot(centre) + self.depth.w
+                + self.depth.x.abs() * half.x + self.depth.y.abs() * half.y + self.depth.z.abs() * half.z >= 0.0
     }
 }
 
@@ -408,12 +453,19 @@ impl Terrain {
 
     fn with_capacity(gpu: &Gpu, capacity: u32) -> Terrain {
         use wgpu::BufferUsages as U;
+        use wgpu::ShaderStages as S;
         let quad_limit = (gpu.storage_limit() / 16) as u32;
         let capacity = capacity.min(quad_limit);
         let quads = gpu.buffer("quads", capacity as u64 * 16, U::STORAGE | U::COPY_DST | U::COPY_SRC);
-        let sections = gpu.buffer("sections", MAX_SECTIONS as u64 * 16, U::STORAGE | U::COPY_DST);
+        let sections = gpu.buffer("sections", (MAX_SECTIONS as usize * size_of::<SectionGpu>()) as u64, U::STORAGE | U::COPY_DST);
         let visible = gpu.buffer("visible quads", VISIBLE_START as u64 * 8, U::STORAGE | U::COPY_SRC | U::COPY_DST);
         let batches = gpu.buffer("batches", (ROW * size_of::<Batch>()) as u64, U::STORAGE | U::COPY_DST);
+        let cull_batches_buf = gpu.buffer("cull batches", (ROW * size_of::<Batch>()) as u64, U::STORAGE | U::COPY_DST);
+        let rejected_batches = gpu.buffer("rejected batches", (ROW * 4) as u64, U::STORAGE);
+        let retest_batches = gpu.buffer("retest batches", (ROW * 64) as u64, U::STORAGE);
+        let kept_meta = gpu.buffer("kept meta", (ROW * 40) as u64, U::STORAGE);
+        let cull_state = gpu.buffer("cull state", CULL_STATE_BYTES, U::STORAGE | U::INDIRECT | U::COPY_DST | U::COPY_SRC);
+        let dispatch_args = gpu.buffer("cull dispatch", 36, U::INDIRECT | U::COPY_DST);
         let index = gpu.buffer("quad indices", PER_DRAW as u64 * 24, U::INDEX | U::COPY_DST);
         let mut idx = Vec::with_capacity(PER_DRAW as usize * 6);
         for q in 0..PER_DRAW {
@@ -430,17 +482,87 @@ impl Terrain {
             cache: None,
         });
         let expand_bind = expansion_bind(gpu, &expand, &batches, &visible);
+
+        let cull_frame_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cull frame"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: S::COMPUTE,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let ro = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None };
+        let rw = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None };
+        let ce = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: S::COMPUTE, ty, count: None };
+        let cull_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cull"),
+            entries: &[ce(0, ro), ce(1, ro), ce(2, ro), ce(3, rw), ce(4, rw), ce(5, rw), ce(6, rw), ce(7, rw)],
+        });
+        let hiz_read_layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hiz read"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: S::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let cull_pl = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cull"),
+            bind_group_layouts: &[Some(&cull_frame_layout), Some(&cull_layout), Some(&hiz_read_layout)],
+            immediate_size: 0,
+        });
+        let (half_enable, half_ty) = if gpu.half { ("enable f16;\n", "f16") } else { ("", "f32") };
+        let common_cull = include_str!("../shaders/common.wgsl").replace("HALF", half_ty);
+        let cull_src = include_str!("../shaders/cull.wgsl")
+            .replace("WATER_LAYER", &(fellspar_core::tex::Tex::Water as u32).to_string())
+            .replace("EMBER_LAYER", &(fellspar_core::tex::Tex::Emberflow as u32).to_string())
+            .replace("PER_DRAW_QUADS_", &PER_DRAW.to_string());
+        let cull_mod = gpu.shader("cull", &[half_enable, &common_cull, &cull_src]);
+        let make_cull = |label, entry| gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&cull_pl),
+            module: &cull_mod,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let cull_pass1_pipe = make_cull("cull pass 1", "cull_pass1");
+        let scan_blocks_pipe = make_cull("scan pass 1 blocks", "scan_pass1_blocks");
+        let scan_spine_pipe = make_cull("scan pass 1 spine", "scan_pass1_spine");
+        let scatter_pass1_pipe = make_cull("scatter pass 1", "scatter_pass1");
+        let cull_pass2_batches_pipe = make_cull("cull pass 2 batches", "cull_pass2_batches");
+        let cull_pass2_retest_pipe = make_cull("cull pass 2 retest", "cull_pass2_retest");
+        let fill_indirect2_pipe = make_cull("fill indirect 2", "fill_indirect_pass2");
+        let cull_bind = cull_bind_group(
+            gpu, &cull_layout,
+            [&cull_batches_buf, &quads, &sections, &visible, &cull_state, &rejected_batches, &retest_batches, &kept_meta],
+        );
+        let limit = (gpu.storage_limit() / 8) as u32;
         Terrain {
             quads,
             sections,
             visible,
             index,
+            cull_state,
+            dispatch_args,
+            cull_frame_layout,
+            hiz_read_layout,
             batches,
+            cull_batches_buf,
+            rejected_batches,
+            retest_batches,
+            kept_meta,
             ranges: Ranges::new(capacity),
             quad_limit,
             pending: upload::Pending::default(),
             slots: (0..MAX_SECTIONS).rev().collect(),
-            section_data: vec![SectionGpu { origin: [0; 3], level: 0 }; MAX_SECTIONS as usize],
+            section_data: vec![SectionGpu { origin: [0; 3], level: 0, bounds: [0; 4] }; MAX_SECTIONS as usize],
             pools: vec![water::Pool::default(); MAX_SECTIONS as usize],
             pages: upload::Pages::new(),
             visibility: Visibility::default(),
@@ -451,12 +573,32 @@ impl Terrain {
             caves: caves::Caves::default(),
             list_version: u64::MAX,
             stale: true,
-            batch_data: Batches { entries: Vec::new(), limit: (gpu.storage_limit() / 8) as u32, clipped: false },
+            batch_data: Batches { entries: Vec::new(), limit, clipped: false },
+            cull_batches: Batches { entries: Vec::new(), limit, clipped: false },
+            cull_batches_len: 0,
+            cull_batches_dirty: false,
+            opaque_far_cap: 0,
             expand,
             expand_bind,
+            cull_layout,
+            cull_pass1_pipe,
+            scan_blocks_pipe,
+            scan_spine_pipe,
+            scatter_pass1_pipe,
+            cull_pass2_batches_pipe,
+            cull_pass2_retest_pipe,
+            fill_indirect2_pipe,
+            cull_bind,
             stats: TerrainStats::default(),
             generation: 0,
         }
+    }
+
+    fn rebuild_cull_bind(&mut self, gpu: &Gpu) {
+        self.cull_bind = cull_bind_group(
+            gpu, &self.cull_layout,
+            [&self.cull_batches_buf, &self.quads, &self.sections, &self.visible, &self.cull_state, &self.rejected_batches, &self.retest_batches, &self.kept_meta],
+        );
     }
 
     /// Drop everything, for switching worlds.
@@ -467,6 +609,11 @@ impl Terrain {
         self.slots.clear();
         self.slots.extend((0..MAX_SECTIONS).rev());
         self.batch_data.clipped = false;
+        self.cull_batches.entries.clear();
+        self.cull_batches.clipped = false;
+        self.cull_batches_len = 0;
+        self.cull_batches_dirty = false;
+        self.opaque_far_cap = 0;
         self.items.clear();
         self.stands.clear();
         self.stale = true;
@@ -531,7 +678,7 @@ impl Terrain {
             for p in &g.parts {
                 self.items.push(Item {
                     origin: IVec3::new(n.x * size, p.sy * size, n.z * size),
-                    trim: p.trim,
+                    bounds: p.bounds,
                     size: size as f32,
                     first: p.first,
                     slot: p.slot,
@@ -586,18 +733,18 @@ impl Terrain {
             for i in st.first..st.first + st.count {
                 let it = &self.items[i as usize];
                 if !it.seen || !(it.near || self.caves.outside) { continue; }
-                let lo = (it.origin - v.cam_block).as_vec3() - v.cam_frac;
-                let hi = lo + it.size;
-                let trim = it.trim;
+                let origin = (it.origin - v.cam_block).as_vec3() - v.cam_frac;
+                let b = it.bounds;
                 #[cfg(test)]
-                let trim = if vis.cutouts.unpruned { bounds::Trim::default() } else { trim };
-                if !sight.shows(hi.y - trim.top + 1.0) { continue; }
+                let b = if vis.cutouts.unpruned { bounds::Bounds::full(it.size) } else { b };
+                let lo = origin + b.min;
+                let hi = origin + b.max;
+                if !sight.shows(hi.y + 0.25) { continue; }
                 // A +X face can only be seen from its +X side, and so on.
-                let toward = [lo.x < 0.0, hi.x > 0.0, lo.y + trim.bottom < 0.0, hi.y - trim.top > 0.0, lo.z < 0.0, hi.z > 0.0];
+                let toward = [lo.x < 0.0, hi.x > 0.0, lo.y < 0.0, hi.y > 0.0, lo.z < 0.0, hi.z > 0.0];
                 let faces = toward.iter().enumerate().fold(0u32, |m, (f, &t)| m | (t as u32) << f);
-                let distance2 = Vec3::ZERO.clamp(lo, hi).length_squared();
-                let half = it.size * 0.5;
-                vis.candidates.push(Candidate { index: i, trim, faces, distance2, centre: lo + half, half: half + 1.0 });
+                let distance2 = Vec3::ZERO.clamp(origin, origin + Vec3::splat(it.size)).length_squared();
+                vis.candidates.push(Candidate { index: i, faces, distance2, lo, hi });
             }
         }
     }
@@ -608,7 +755,12 @@ impl Terrain {
             return (lists, out);
         }
         let data = &mut self.batch_data;
-        let (lists, out) = vis.append_main(&self.items, &v.main, data, 0);
+        let (lists, out, split) = vis.append_main(&self.items, &v.main, data, 0);
+        self.cull_batches.entries.clear();
+        self.cull_batches.entries.extend(data.entries.drain(..split));
+        self.cull_batches_len = self.cull_batches.entries.len();
+        self.cull_batches_dirty = true;
+        self.opaque_far_cap = lists.opaque.count + lists.far.count;
         vis.prefix = (!data.clipped).then_some((v.main, lists, out));
         (lists, out)
     }
@@ -650,10 +802,11 @@ impl Terrain {
                     let i = b * CasterBlock::SIZE + mask.trailing_zeros() as usize;
                     mask &= mask - 1;
                     let it = &self.items[i];
-                    let lo = (it.origin - v.cam_block).as_vec3() - v.cam_frac;
-                    let half = it.size * 0.5;
-                    if !f.touches(lo + half, half + 1.0) { continue; }
-                    if clip.as_ref().is_some_and(|g| !g.keeps(lo + half, half + 1.0)) { continue; }
+                    let origin = (it.origin - v.cam_block).as_vec3() - v.cam_frac;
+                    let lo = origin + it.bounds.min;
+                    let hi = origin + it.bounds.max;
+                    if !f.touches_box(lo, hi) { continue; }
+                    if clip.as_ref().is_some_and(|g| !g.keeps_box((lo + hi) * 0.5, (hi - lo) * 0.5)) { continue; }
                     push_faces(data, &mut out, it, faces);
                     if it.start[last] > it.start[G_CUTOUT] {
                         cut.push(i as u32);
@@ -669,7 +822,7 @@ impl Terrain {
         }
         let quads_shadow = out - self.stats.quads_drawn;
         if let Some(view) = reflection && !data.clipped {
-            lists.reflection = water::append(&self.items, &self.visibility.cutouts, v, view, None, data, &mut out);
+            lists.reflection = water::append_reflection(&self.items, &self.visibility.cutouts, v, view, data, &mut out);
             if view.window && lists.reflection.is_some() {
                 lists.window = water::window(&self.items, &self.visibility.cutouts, v, view, data, &mut out);
             }
@@ -689,10 +842,51 @@ impl Terrain {
             let (width, rows) = dispatch_size(data.len());
             data.resize(width * rows, Batch::default());
         }
-        if !data.is_empty() {
-            let prefix = data[0].out;
+        let prefix = if self.cull_batches_dirty { 0 } else { data.first().map_or(self.opaque_far_cap, |b| b.out) };
+        let has_expand = !data.is_empty();
+        if has_expand || out > 0 {
             self.ensure_expansion(gpu, prefix, out);
+        }
+        if has_expand {
             gpu.queue.write_buffer(&self.batches, 0, bytemuck::cast_slice(&self.batch_data.entries));
+        }
+        if self.cull_batches_dirty {
+            self.cull_batches_dirty = false;
+            if self.cull_batches.entries.len() > ROW {
+                let (width, rows) = dispatch_size(self.cull_batches.entries.len());
+                self.cull_batches.entries.resize(width * rows, Batch::default());
+            }
+            self.cull_batches_len = self.cull_batches.entries.len();
+            if !self.cull_batches.entries.is_empty() {
+                let n = self.cull_batches.entries.len();
+                let bytes = (n * size_of::<Batch>()) as u64;
+                let rej_bytes = (n * 4) as u64;
+                let ret_bytes = (n * 64) as u64;
+                let kept_bytes = (n * 40) as u64;
+                let mut resized = false;
+                if bytes > self.cull_batches_buf.size() {
+                    self.cull_batches_buf = gpu.buffer("cull batches", bytes.next_power_of_two(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+                    resized = true;
+                }
+                if rej_bytes > self.rejected_batches.size() {
+                    self.rejected_batches = gpu.buffer("rejected batches", rej_bytes.next_power_of_two(), wgpu::BufferUsages::STORAGE);
+                    resized = true;
+                }
+                if ret_bytes > self.retest_batches.size() {
+                    self.retest_batches = gpu.buffer("retest batches", ret_bytes.next_power_of_two(), wgpu::BufferUsages::STORAGE);
+                    resized = true;
+                }
+                if kept_bytes > self.kept_meta.size() {
+                    self.kept_meta = gpu.buffer("kept meta", kept_bytes.next_power_of_two(), wgpu::BufferUsages::STORAGE);
+                    resized = true;
+                }
+                if resized {
+                    self.rebuild_cull_bind(gpu);
+                }
+                gpu.queue.write_buffer(&self.cull_batches_buf, 0, bytemuck::cast_slice(&self.cull_batches.entries));
+                let meta = [n as u32, (n.div_ceil(512)) as u32, 0u32, 0u32];
+                gpu.queue.write_buffer(&self.cull_state, META_OFFSET, bytemuck::bytes_of(&meta));
+            }
         }
         lists
     }
@@ -704,6 +898,7 @@ impl Terrain {
         let commands = (self.batch_data.entries.len() * size_of::<Batch>()) as u64;
         let size = count as u64 * 8;
         if commands <= self.batches.size() && size <= self.visible.size() { return; }
+        let mut visible_grew = false;
         if commands > self.batches.size() {
             self.batches = gpu.buffer("batches", commands.next_power_of_two(), U::STORAGE | U::COPY_DST);
         }
@@ -719,12 +914,80 @@ impl Terrain {
             }
             self.visible = next;
             self.generation += 1;
+            visible_grew = true;
         }
         self.expand_bind = expansion_bind(gpu, &self.expand, &self.batches, &self.visible);
+        if visible_grew {
+            self.rebuild_cull_bind(gpu);
+        }
     }
 
     pub fn needs_expansion(&self) -> bool {
         !self.batch_data.entries.is_empty()
+    }
+
+    pub fn needs_cull(&self) -> bool {
+        self.cull_batches_len > 0
+    }
+
+    pub fn opaque_indirect_slots(&self) -> u32 {
+        if self.cull_batches_len == 0 { return 0; }
+        self.opaque_far_cap.div_ceil(PER_DRAW).min(INDIRECT_SLOTS)
+    }
+
+    pub fn cull_pass1_scan(&self, pass: &mut wgpu::ComputePass, frame_cull: &wgpu::BindGroup, hiz_read: &wgpu::BindGroup) {
+        let n = self.cull_batches_len;
+        if n == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.cull_pass1_pipe);
+        pass.set_bind_group(0, frame_cull, &[]);
+        pass.set_bind_group(1, &self.cull_bind, &[]);
+        pass.set_bind_group(2, hiz_read, &[]);
+        let (width, rows) = dispatch_size(n);
+        pass.dispatch_workgroups(width as u32, rows as u32, 1);
+        pass.set_pipeline(&self.scan_blocks_pipe);
+        pass.dispatch_workgroups(n.div_ceil(512) as u32, 1, 1);
+        pass.set_pipeline(&self.scan_spine_pipe);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
+    pub fn scatter_pass1(&self, pass: &mut wgpu::ComputePass, frame_cull: &wgpu::BindGroup, hiz_read: &wgpu::BindGroup) {
+        if self.cull_batches_len == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.scatter_pass1_pipe);
+        pass.set_bind_group(0, frame_cull, &[]);
+        pass.set_bind_group(1, &self.cull_bind, &[]);
+        pass.set_bind_group(2, hiz_read, &[]);
+        pass.dispatch_workgroups_indirect(&self.dispatch_args, 24);
+    }
+
+    pub fn cull_pass2(&self, pass: &mut wgpu::ComputePass, frame_cull: &wgpu::BindGroup, hiz_read: &wgpu::BindGroup) {
+        if self.cull_batches_len == 0 {
+            return;
+        }
+        pass.set_bind_group(0, frame_cull, &[]);
+        pass.set_bind_group(1, &self.cull_bind, &[]);
+        pass.set_bind_group(2, hiz_read, &[]);
+        pass.set_pipeline(&self.cull_pass2_batches_pipe);
+        pass.dispatch_workgroups_indirect(&self.dispatch_args, 0);
+        pass.set_pipeline(&self.cull_pass2_retest_pipe);
+        pass.dispatch_workgroups_indirect(&self.dispatch_args, 12);
+        pass.set_pipeline(&self.fill_indirect2_pipe);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+
+    /// Diagnostic readback of `[pass1_quads, rejected_batches, retest_quads, pass2_quads]`.
+    pub fn read_cull_counters(&self, gpu: &Gpu) -> [u32; 4] {
+        let buf = gpu.buffer("read cull count", 16, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.cull_state, 0, &buf, 0, 16);
+        gpu.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        let bytes = buf.slice(..).get_mapped_range().unwrap();
+        *bytemuck::from_bytes(&bytes[..16])
     }
 
     pub fn expand(&self, pass: &mut wgpu::ComputePass) {
@@ -740,6 +1003,35 @@ impl Terrain {
 
     pub fn memory(&self) -> (u64, u64) {
         (self.ranges.used as u64 * 16, self.ranges.capacity as u64 * 16)
+    }
+
+    /// Breakdown of currently visible quads by category for profiling.
+    pub fn quad_breakdown(&self) -> [u32; 6] {
+        // [near_opaque, near_cutout, near_foliage, far_L0_opaque, far_L0_cutout, far_L1plus]
+        let mut out = [0u32; 6];
+        for &(i, faces, foliage) in &self.visibility.near {
+            let it = &self.items[i as usize];
+            for f in 0..G_CUTOUT {
+                if faces & (1 << f) != 0 { out[0] += it.start[f + 1] - it.start[f]; }
+            }
+            out[1] += it.start[G_FOLIAGE] - it.start[G_CUTOUT];
+            if foliage { out[2] += it.start[G_BLEND] - it.start[G_FOLIAGE]; }
+        }
+        for &(i, faces) in &self.visibility.far {
+            let it = &self.items[i as usize];
+            let mut opq = 0;
+            for f in 0..G_CUTOUT {
+                if faces & (1 << f) != 0 { opq += it.start[f + 1] - it.start[f]; }
+            }
+            let cut = it.start[G_FOLIAGE] - it.start[G_CUTOUT];
+            if it.near {
+                out[3] += opq;
+                out[4] += cut;
+            } else {
+                out[5] += opq + cut;
+            }
+        }
+        out
     }
 }
 

@@ -68,8 +68,6 @@ fn history(uv: vec2<f32>, subject: bool) -> Past {
     s += vec4<f32>(center.rgb, 1.0) * w12.x * w12.y;
     s += vec4<f32>(right.rgb, 1.0) * w3.x * w12.y;
     s += vec4<f32>(down.rgb, 1.0) * w12.x * w3.y;
-    // Keep the depth tag free of the cubic filter's negative lobes.
-    // Reject a landscape sample if any tap touched a hand or animal.
     let outer = max(max(left.a, right.a), max(up.a, down.a));
     let tag = select(max(center.a, outer), center.a, subject);
     let lowest = min(center.a, min(min(left.a, right.a), min(up.a, down.a)));
@@ -185,36 +183,39 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Two horizontally adjacent pixels share two columns of their
-    // 3x3 neighbourhoods. Alternating signs turn a fine difference
-    // into the sum of the two columns, regardless of pair alignment.
-    // Even a rejected pixel must supply its column to a valid partner.
-    let phase = f32(pixel.x & 1) * 2.0 - 1.0;
-    let pair = dpdxFine(select(0.0, phase, valid));
-    // The pair is zero only when both reject. Its sign is the right pixel's phase.
-    let direction = select(-1.0, 1.0, pair > 0.0);
+    // All four pixels in a 2x2 quad share their 4x4 neighbourhood. Each
+    // pixel loads only its own centre plus three outside halo texels (4
+    // total instead of 9), then combines them via fine quad derivatives.
+    let px_sign = f32(pixel.x & 1) * 2.0 - 1.0;
+    let py_sign = f32(pixel.y & 1) * 2.0 - 1.0;
+    let dx_dir = select(-1.0, 1.0, dpdxFine(px_sign) > 0.0);
+    let dy_dir = select(-1.0, 1.0, dpdyFine(py_sign) > 0.0);
+    let v_row = dpdxFine(select(0.0, px_sign, valid)) * dx_dir;
+    let quad_valid = dpdyFine(v_row * py_sign) * dy_dir;
     let c = squash(cur);
-    var column = vec3<f32>(0.0);
-    var squares = vec3<f32>(0.0);
-    if pair != 0.0 {
-        let middle = ycocg(c);
-        let top = neighbour(vec2<i32>(px.x, y0));
-        let bottom = neighbour(vec2<i32>(px.x, y1));
-        column = middle + top + bottom;
-        squares = middle*middle + top*top + bottom*bottom;
+    var m0 = vec3<f32>(0.0);
+    var hx = vec3<f32>(0.0);
+    var hy = vec3<f32>(0.0);
+    var hc = vec3<f32>(0.0);
+    if quad_valid > 0.0 {
+        let edge_x = select(x0, x1, px_sign * dx_dir > 0.0);
+        let edge_y = select(y0, y1, py_sign * dy_dir > 0.0);
+        m0 = ycocg(c);
+        hx = neighbour(vec2<i32>(edge_x, px.y));
+        hy = neighbour(vec2<i32>(px.x, edge_y));
+        hc = neighbour(vec2<i32>(edge_x, edge_y));
     }
-    let sum = dpdxFine(column * phase) * direction;
-    let sum2 = dpdxFine(squares * phase) * direction;
+    let m0_x = dpdxFine(m0 * px_sign) * dx_dir;
+    let hy_x = dpdxFine(hy * px_sign) * dx_dir;
+    let sum = dpdyFine((m0_x + hx) * py_sign) * dy_dir + hy_x + hc;
+    let m02 = m0 * m0;
+    let m02_x = dpdxFine(m02 * px_sign) * dx_dir;
+    let hy2_x = dpdxFine((hy * hy) * px_sign) * dx_dir;
+    let sum2 = dpdyFine((m02_x + hx * hx) * py_sign) * dy_dir + hy2_x + hc * hc;
     if !valid { return vec4<f32>(cur, tag); }
 
-    // Only the outside column is private to this pixel.
-    let edge = select(x0, x1, phase * direction > 0.0);
-    let middle = neighbour(vec2<i32>(edge, px.y));
-    let top = neighbour(vec2<i32>(edge, y0));
-    let bottom = neighbour(vec2<i32>(edge, y1));
-    let m1 = (sum + middle + top + bottom) / 9.0;
-    let m2 = sum2 + middle*middle + top*top + bottom*bottom;
-    let dev = sqrt(max(m2 / 9.0 - m1 * m1, vec3<f32>(0.0)));
+    let m1 = sum * (1.0 / 9.0);
+    let dev = sqrt(max(sum2 * (1.0 / 9.0) - m1 * m1, vec3<f32>(0.0)));
     var old = ycocg(squash(prev.rgb));
     let ext = dev * 1.35 + 0.0015;
     // Pull stale history toward the current neighbourhood instead of clamping hard.
@@ -227,31 +228,31 @@ fn fs_taa(i: POut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_down(i: POut) -> @location(0) vec4<f32> {
     let t = 1.0 / vec2<f32>(textureDimensions(src));
-    var c = textureSampleLevel(src, src_smp, i.uv, 0.0).rgb * 4.0;
-    c += textureSampleLevel(src, src_smp, i.uv + t * vec2<f32>(-1.0, -1.0), 0.0).rgb;
-    c += textureSampleLevel(src, src_smp, i.uv + t * vec2<f32>(1.0, -1.0), 0.0).rgb;
-    c += textureSampleLevel(src, src_smp, i.uv + t * vec2<f32>(-1.0, 1.0), 0.0).rgb;
-    c += textureSampleLevel(src, src_smp, i.uv + t * vec2<f32>(1.0, 1.0), 0.0).rgb;
-    return vec4<f32>(min(c / 8.0, vec3<f32>(24.0)), 1.0);
+    var c = vec3<HALF>(textureSampleLevel(src, src_smp, i.uv, 0.0).rgb) * HALF(4.0);
+    c += vec3<HALF>(textureSampleLevel(src, src_smp, i.uv + t * vec2<f32>(-1.0, -1.0), 0.0).rgb);
+    c += vec3<HALF>(textureSampleLevel(src, src_smp, i.uv + t * vec2<f32>(1.0, -1.0), 0.0).rgb);
+    c += vec3<HALF>(textureSampleLevel(src, src_smp, i.uv + t * vec2<f32>(-1.0, 1.0), 0.0).rgb);
+    c += vec3<HALF>(textureSampleLevel(src, src_smp, i.uv + t * vec2<f32>(1.0, 1.0), 0.0).rgb);
+    return vec4<f32>(vec3<f32>(min(c * HALF(0.125), vec3<HALF>(HALF(24.0)))), 1.0);
 }
 
 @fragment
 fn fs_up(i: POut) -> @location(0) vec4<f32> {
     // The four diagonals share a half-texel origin.
     let uv = i.uv - 0.5 / vec2<f32>(textureDimensions(src));
-    var c = textureSampleLevel(src, src_smp, i.uv, 0.0, vec2<i32>(-1, 0)).rgb;
-    c += textureSampleLevel(src, src_smp, i.uv, 0.0, vec2<i32>(1, 0)).rgb;
-    c += textureSampleLevel(src, src_smp, i.uv, 0.0, vec2<i32>(0, -1)).rgb;
-    c += textureSampleLevel(src, src_smp, i.uv, 0.0, vec2<i32>(0, 1)).rgb;
-    c += textureSampleLevel(src, src_smp, uv, 0.0).rgb * 2.0;
-    c += textureSampleLevel(src, src_smp, uv, 0.0, vec2<i32>(1, 0)).rgb * 2.0;
-    c += textureSampleLevel(src, src_smp, uv, 0.0, vec2<i32>(0, 1)).rgb * 2.0;
-    c += textureSampleLevel(src, src_smp, uv, 0.0, vec2<i32>(1, 1)).rgb * 2.0;
-    return vec4<f32>(c / 12.0, 1.0);
+    var c = vec3<HALF>(textureSampleLevel(src, src_smp, i.uv, 0.0, vec2<i32>(-1, 0)).rgb);
+    c += vec3<HALF>(textureSampleLevel(src, src_smp, i.uv, 0.0, vec2<i32>(1, 0)).rgb);
+    c += vec3<HALF>(textureSampleLevel(src, src_smp, i.uv, 0.0, vec2<i32>(0, -1)).rgb);
+    c += vec3<HALF>(textureSampleLevel(src, src_smp, i.uv, 0.0, vec2<i32>(0, 1)).rgb);
+    var d = vec3<HALF>(textureSampleLevel(src, src_smp, uv, 0.0).rgb);
+    d += vec3<HALF>(textureSampleLevel(src, src_smp, uv, 0.0, vec2<i32>(1, 0)).rgb);
+    d += vec3<HALF>(textureSampleLevel(src, src_smp, uv, 0.0, vec2<i32>(0, 1)).rgb);
+    d += vec3<HALF>(textureSampleLevel(src, src_smp, uv, 0.0, vec2<i32>(1, 1)).rgb);
+    return vec4<f32>(vec3<f32>((c + d * HALF(2.0)) * HALF(1.0 / 12.0)), 1.0);
 }
 
 // Filmic curve with a straight middle, so painted colours survive.
-fn film(x: vec3<f32>) -> vec3<f32> {
+fn film(x: vec3<HALF>) -> vec3<HALF> {
     const p = 1.0;
     const a = 1.02;
     const m = 0.24;
@@ -261,15 +262,14 @@ fn film(x: vec3<f32>) -> vec3<f32> {
     const s0 = m + l0;
     const s1 = m + a * l0;
     const c2 = a * p / (p - s1);
-    // Fold the constant factors into the toe scale and shoulder exponent.
     const toe_scale = pow(m, 1.0 - c);
     const slope = -c2 / p;
     const bias = log(p - s1) - slope * s0;
-    let w = smoothstep(vec3<f32>(0.0), vec3<f32>(m), x);
-    let toe = toe_scale * pow(x, vec3<f32>(c));
-    let shoulder = p - exp(slope * x + bias);
-    let mid = a * x + (m - a * m);
-    return select(mix(toe, mid, w), shoulder, x >= vec3<f32>(s0));
+    let w = smoothstep(vec3<HALF>(HALF(0.0)), vec3<HALF>(HALF(m)), x);
+    let toe = HALF(toe_scale) * pow(x, vec3<HALF>(HALF(c)));
+    let shoulder = HALF(p) - exp(HALF(slope) * x + HALF(bias));
+    let mid = HALF(a) * x + HALF(m - a * m);
+    return select(mix(toe, mid, w), shoulder, x >= vec3<HALF>(HALF(s0)));
 }
 
 // A single filtered shadow tap per volume sample. The submerged march is
@@ -344,39 +344,33 @@ fn beams(uv: vec2<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_final(i: POut) -> @location(0) vec4<f32> {
-    var c: vec3<f32>;
+    var c: vec3<HALF>;
     if (F.frame_index.w & 2u) == 0u {
-        // At native resolution without TAA, keep the exact source texel.
-        // No neighbour reads or artificial halos on fine details.
-        c = textureLoad(src, vec2<i32>(i.pos.xy), 0).rgb;
+        c = vec3<HALF>(textureLoad(src, vec2<i32>(i.pos.xy), 0).rgb);
     } else {
-        // Keep the centre bilinear at fractional scales. Offsets from
-        // the containing texel centre use the sampler's edge clamp.
         let centre = (floor(i.uv * F.viewport.xy) + 0.5) * F.viewport.zw;
-        c = textureSampleLevel(src, src_smp, i.uv, 0.0).rgb;
-        let n = textureSampleLevel(src, src_smp, centre, 0.0, vec2<i32>(0, -1)).rgb;
-        let s = textureSampleLevel(src, src_smp, centre, 0.0, vec2<i32>(0, 1)).rgb;
-        let e = textureSampleLevel(src, src_smp, centre, 0.0, vec2<i32>(1, 0)).rgb;
-        let w = textureSampleLevel(src, src_smp, centre, 0.0, vec2<i32>(-1, 0)).rgb;
+        c = vec3<HALF>(textureSampleLevel(src, src_smp, i.uv, 0.0).rgb);
+        let n = vec3<HALF>(textureSampleLevel(src, src_smp, centre, 0.0, vec2<i32>(0, -1)).rgb);
+        let s = vec3<HALF>(textureSampleLevel(src, src_smp, centre, 0.0, vec2<i32>(0, 1)).rgb);
+        let e = vec3<HALF>(textureSampleLevel(src, src_smp, centre, 0.0, vec2<i32>(1, 0)).rgb);
+        let w = vec3<HALF>(textureSampleLevel(src, src_smp, centre, 0.0, vec2<i32>(-1, 0)).rgb);
         let lo = min(c, min(min(n, s), min(e, w)));
         let up = max(c, max(max(n, s), max(e, w)));
-        c = clamp(c + (c * 4.0 - n - s - e - w) * 0.16, lo, up);
+        c = clamp(c + (c * HALF(4.0) - n - s - e - w) * HALF(0.16), lo, up);
     }
     if (F.frame_index.w & 1u) != 0u {
-        let bloom = textureSampleLevel(aux, src_smp, i.uv, 0.0).rgb;
-        c = mix(c, bloom, 0.055);
+        let bloom = vec3<HALF>(textureSampleLevel(aux, src_smp, i.uv, 0.0).rgb);
+        c = mix(c, bloom, HALF(0.055));
     }
-    if (F.frame_index.w & 32u) != 0u { c += beams(i.uv); }
-    c *= F.weather.w;
+    if (F.frame_index.w & 32u) != 0u { c += vec3<HALF>(beams(i.uv)); }
+    c *= HALF(F.weather.w);
     let v = i.uv - 0.5;
-    c *= 1.0 - dot(v, v) * 0.34;
-    // Wash gathers at the edges of sight first.
+    c *= HALF(1.0 - dot(v, v) * 0.34);
     if F.wash.w > 0.0 {
         let ring = smoothstep(0.05, 0.75, length(v) * 1.2);
-        c = mix(c, F.wash.rgb, F.wash.w * mix(ring, 1.0, smoothstep(0.6, 1.0, F.wash.w)));
+        c = mix(c, vec3<HALF>(F.wash.rgb), HALF(F.wash.w * mix(ring, 1.0, smoothstep(0.6, 1.0, F.wash.w))));
     }
-    c = film(max(c, vec3<f32>(0.0)));
-    // A touch of dither hides banding in the evening sky.
-    c += (dither(i.pos.xy) - 0.5) / 255.0;
-    return vec4<f32>(c, 1.0);
+    c = film(max(c, vec3<HALF>(HALF(0.0))));
+    c += HALF((dither(i.pos.xy) - 0.5) / 255.0);
+    return vec4<f32>(vec3<f32>(c), 1.0);
 }

@@ -158,33 +158,33 @@ fn actor_color(i: VOut, front: bool, reflected: bool) -> vec4<f32> {
     let tint = unpack4x8unorm(a.tint);
     if col.a * tint.a < 0.42 { discard; }
     if reflected && !mirror_visible(i.rel) { discard; }
-    let base = col.rgb * pow(tint.rgb, vec3<f32>(2.2));
+    let base = vec3<HALF>(col.rgb * pow(tint.rgb, vec3<f32>(2.2)));
     if (a.flags & 4u) != 0u {
-        if reflected { return vec4<f32>(reflected_fog(base, i.rel, mirror_origin()), i.pos.w); }
-        return settle(fog(base, i.rel), i.pos.xy);
+        if reflected { return vec4<f32>(vec3<f32>(reflected_fog(base, i.rel, mirror_origin())), i.pos.w); }
+        return settle_half(fog(base, i.rel), i.pos.xy);
     }
     var s: Surface;
     s.albedo = base;
-    s.flat_normal = i.normal * select(-1.0, 1.0, front);
-    let bit = cross(s.flat_normal, i.tangent);
+    s.flat_normal = vec3<HALF>(i.normal * select(-1.0, 1.0, front));
+    let bit = cross(vec3<f32>(s.flat_normal), i.tangent);
     let nm = (sur.xy * 2.0 - 1.0) * 0.8;
-    s.normal = normalize(s.flat_normal + i.tangent * nm.x - bit * nm.y);
-    s.light = a.light;
-    s.ao = 0.82 + 0.18 * s.flat_normal.y;
-    s.gloss = sur.z;
-    s.glow = sur.w + f32(a.flags >> 8u & 255u) / 255.0;
-    s.sheer = 0.0;
+    s.normal = vec3<HALF>(normalize(vec3<f32>(s.flat_normal) + i.tangent * nm.x - bit * nm.y));
+    s.light = vec4<HALF>(a.light);
+    s.ao = HALF(0.82) + HALF(0.18) * s.flat_normal.y;
+    s.gloss = HALF(sur.z);
+    s.glow = HALF(sur.w + f32(a.flags >> 8u & 255u) / 255.0);
+    s.sheer = HALF(0.0);
     var c = shade(s, i.rel, i.pos.xy);
-    let hurt = f32(a.flags >> 16u & 255u) / 255.0;
-    c = mix(c, vec3<f32>(1.0, 0.12, 0.08) * (0.25 + lum1(c)), hurt * 0.65);
-    if reflected { return vec4<f32>(reflected_fog(c, i.rel, mirror_origin()), i.pos.w); }
+    let hurt = HALF(f32(a.flags >> 16u & 255u) / 255.0);
+    c = mix(c, vec3<HALF>(HALF(1.0), HALF(0.12), HALF(0.08)) * (HALF(0.25) + lum1(c)), hurt * HALF(0.65));
+    if reflected { return vec4<f32>(vec3<f32>(reflected_fog(c, i.rel, mirror_origin())), i.pos.w); }
     if (a.flags & 2u) != 0u {
         // A little sky bounce keeps the near side of the grip legible
         // when the sun is behind it, without illuminating a dark cave.
-        let bounce = F.ambient_up.rgb * light_curve(s.light.x) * 0.21;
-        return settle(c + base * bounce, i.pos.xy);
+        let bounce = vec3<HALF>(F.ambient_up.rgb) * light_curve(s.light.x) * HALF(0.21);
+        return settle_half(c + base * bounce, i.pos.xy);
     }
-    return settle(fog(c, i.rel), i.pos.xy);
+    return settle_half(fog(c, i.rel), i.pos.xy);
 }
 
 @fragment
@@ -199,7 +199,7 @@ fn fs_mirror_actor(i: VOut, @builtin(front_facing) front: bool) -> @location(0) 
     return actor_color(i, front, true);
 }
 
-fn lum1(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
+fn lum1(c: vec3<HALF>) -> HALF { return dot(c, vec3<HALF>(HALF(0.2126), HALF(0.7152), HALF(0.0722))); }
 
 struct Cascade { matrix: mat4x4<f32> };
 @group(2) @binding(0) var<uniform> C: Cascade;

@@ -44,28 +44,51 @@ fn vs_window(@builtin(vertex_index) vid: u32, @builtin(instance_index) side: u32
     return land_vertex(vid, side);
 }
 
+fn land_shade(i: Reflected, layer: u32, face: u32, m: Material, uv: vec2<f32>, col: vec4<HALF>, window: bool) -> vec4<f32> {
+    let n = vec3<HALF>(face_normal(face));
+    var glow = HALF(0.0);
+    if m.avg.w > 0.0 {
+        glow = HALF(textureSample(reflect_sur, reflect_smp, uv, layer).a);
+    }
+    let light = i.light;
+    let ao = i.ao;
+    let sky = light_curve(light.x);
+    let diffuse = mix(vec3<HALF>(F.ambient_down.rgb), vec3<HALF>(F.ambient_up.rgb), n.y * HALF(0.5) + HALF(0.5)) * sky;
+    let lit = max(dot(n, vec3<HALF>(F.light_dir.xyz)), HALF(0.0));
+    let direct = mix(lit, HALF(0.42) + HALF(0.45) * lit, HALF(m.hint.z));
+    var sun = vec3<HALF>(HALF(0.0));
+    if direct > HALF(0.0) && light.x > HALF(0.35) {
+        sun = vec3<HALF>(F.light_color.rgb) * direct * HALF(smoothstep(0.35, 0.85, f32(light.x)) * far_shadow(i.rel, vec3<f32>(n)) * cloud_shade(i.rel));
+    }
+    let lamps = light_curve_v3(light.yzw);
+    let color = col.rgb * ((diffuse + HALF(0.004)) * ao + sun * mix(ao, HALF(1.0), HALF(0.6)) + lamps * HALF(1.8) + glow * mix(HALF(2.6), HALF(1.05), HALF(F.sun_dir.w) * sky));
+    if window { return vec4<f32>(vec3<f32>(fog(color, i.rel)), 1.0); }
+    return vec4<f32>(vec3<f32>(reflected_fog(color, i.rel, F.mirror_eye.xyz)), i.pos.w);
+}
+
 fn land_color(i: Reflected, window: bool) -> vec4<f32> {
     let layer = i.id & 1023u;
     let face = i.id >> 10u;
-    let n = face_normal(face);
+    let m = materials[layer];
     let b = i.rel + F.cam_frac.xyz + vec3<f32>(F.cam_block.xyz & vec3<i32>(63));
-    let uv = select(select(vec2<f32>(b.x, -b.y), b.xz, face == 2u || face == 3u), vec2<f32>(b.z, -b.y), face < 2u) * materials[layer].x;
-    let col = textureSample(reflect_tex, reflect_smp, uv, layer);
-    let glow = textureSample(reflect_sur, reflect_smp, uv, layer).a;
+    let uv = select(select(vec2<f32>(b.x, -b.y), b.xz, face == 2u || face == 3u), vec2<f32>(b.z, -b.y), face < 2u) * m.hint.x;
+    let col = vec4<HALF>(textureSample(reflect_tex, reflect_smp, uv, layer));
     let visible = select(mirror_visible(i.rel), i.rel.y > F.r0.w, window);
-    if !visible || col.a < 0.35 { discard; }
+    if !visible || col.a < HALF(0.35) { discard; }
+    return land_shade(i, layer, face, m, uv, col, window);
+}
 
-    let light = vec4<f32>(i.light);
-    let ao = f32(i.ao);
-    let sky = light_curve(light.x);
-    let diffuse = mix(F.ambient_down.rgb, F.ambient_up.rgb, n.y * 0.5 + 0.5) * sky;
-    let lit = max(dot(n, F.light_dir.xyz), 0.0);
-    let direct = mix(lit, 0.42 + 0.45 * lit, materials[layer].z);
-    let sun = F.light_color.rgb * direct * smoothstep(0.35, 0.85, light.x) * far_shadow(i.rel, n) * cloud_shade(i.rel);
-    let lamps = vec3<f32>(light_curve(light.y), light_curve(light.z), light_curve(light.w));
-    let color = col.rgb * ((diffuse + 0.004) * ao + sun * mix(ao, 1.0, 0.6) + lamps * 1.8 + glow * mix(2.6, 1.05, F.sun_dir.w * sky));
-    if window { return vec4<f32>(fog(color, i.rel), 1.0); }
-    return vec4<f32>(reflected_fog(color, i.rel, F.mirror_eye.xyz), i.pos.w);
+// No-discard opaque reflection fragment shader: enables full hardware Early-Z/HSR
+// for sections strictly on the visible side of the water plane.
+@fragment
+fn fs_reflect_opaque(i: Reflected) -> @location(0) vec4<f32> {
+    let layer = i.id & 1023u;
+    let face = i.id >> 10u;
+    let m = materials[layer];
+    let b = i.rel + F.cam_frac.xyz + vec3<f32>(F.cam_block.xyz & vec3<i32>(63));
+    let uv = select(select(vec2<f32>(b.x, -b.y), b.xz, face == 2u || face == 3u), vec2<f32>(b.z, -b.y), face < 2u) * m.hint.x;
+    let col = vec4<HALF>(textureSample(reflect_tex, reflect_smp, uv, layer));
+    return land_shade(i, layer, face, m, uv, col, false);
 }
 
 @fragment
@@ -80,7 +103,7 @@ fn fs_window(i: Reflected) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_reflect_sky(i: VOut) -> @location(0) vec4<f32> {
-    if F.weather.z > 0.5 { return vec4<f32>(water_fog(vec3<f32>(0.0), 240.0, F.r0.w), 0.0); }
+    if F.weather.z > 0.5 { return vec4<f32>(vec3<f32>(water_fog(vec3<HALF>(HALF(0.0)), 240.0, F.r0.w)), 0.0); }
     let h = F.inv_reflection * vec4<f32>(i.ndc, 0.5, 1.0);
-    return vec4<f32>(sky_full(normalize(h.xyz), true, F.mirror_eye.xyz), 0.0);
+    return vec4<f32>(vec3<f32>(sky_full(normalize(h.xyz), true, F.mirror_eye.xyz)), 0.0);
 }

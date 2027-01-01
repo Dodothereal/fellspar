@@ -27,8 +27,8 @@ Fellspar $version | Windows x64
 Extract the entire ZIP, then open Fellspar.exe.
 Use a GPU with DirectX 12 or Vulkan. Worlds are stored in %APPDATA%\Fellspar.
 
-Open an existing world to see the new textures. Your buildings and inventory
-carry over. Fellspar 0.6.0 uses the same save format as 0.5.0.
+Open an existing world as usual. Your buildings and inventory
+carry over. Fellspar $version uses the same save format as 0.5.0 and 0.6.0.
 
 H opens the field guide. Press Esc to pause or adjust settings.
 Press H then 9 for wildlife or 0 for building materials.

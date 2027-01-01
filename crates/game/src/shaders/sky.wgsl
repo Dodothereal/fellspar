@@ -200,11 +200,11 @@ fn aurora(dir: vec3<f32>) -> vec3<f32> {
     return tint * band * fade * sq(max(0.0, 0.35 + folds.y * 0.51 + shafts.x * 0.69));
 }
 
-fn sky_full(ray: vec3<f32>, detail: bool, eye: vec3<f32>) -> vec3<f32> {
+fn sky_full(ray: vec3<f32>, detail: bool, eye: vec3<f32>) -> vec3<HALF> {
     let dir = normalize(ray);
     var c = atmosphere(dir);
-    let night = F.fog.w;
-    let above = smoothstep(-0.02, 0.06, dir.y);
+    let night = HALF(F.fog.w);
+    let above = HALF(smoothstep(-0.02, 0.06, dir.y));
     let cinder = F.frame_index.z == 1u;
     let skyreach = F.frame_index.z == 2u;
     // Looking down between islands reveals a rolling cloud sea. Sample it
@@ -214,27 +214,25 @@ fn sky_full(ray: vec3<f32>, detail: bool, eye: vec3<f32>) -> vec3<f32> {
         let under = world_xz(eye) + dir.xz * depth / max(-dir.y, 0.02);
         let swell = textureSampleLevel(noise_tex, noise_smp, under * 0.00052 + F.cam_frac.w * 0.0009, 0.0).r;
         let billow = textureSampleLevel(noise_tex, noise_smp, under * 0.002 - F.cam_frac.w * 0.0012, 0.0).g;
-        let layer = smoothstep(0.31, 0.77, swell * 0.74 + billow * 0.26);
-        let below = mix(F.zenith.rgb * 0.65, F.horizon.rgb * 1.26, layer);
-        c = mix(c, below, smoothstep(0.01, 0.45, -dir.y));
+        let layer = HALF(smoothstep(0.31, 0.77, swell * 0.74 + billow * 0.26));
+        let below = mix(vec3<HALF>(F.zenith.rgb) * HALF(0.65), vec3<HALF>(F.horizon.rgb) * HALF(1.26), layer);
+        c = mix(c, below, HALF(smoothstep(0.01, 0.45, -dir.y)));
     }
-    if detail && above > 0.0 {
+    if detail && above > HALF(0.0) {
         var space = vec3<f32>(0.0);
-        if night > 0.01 { space = stars(dir) * night; }
+        if F.fog.w > 0.01 { space = stars(dir) * F.fog.w; }
         let s = dot(dir, F.sun_dir.xyz);
         if cinder {
-            let ring = smoothstep(0.991, 0.996, s) - smoothstep(0.997, 0.998, s);
-            c = mix(c + space * above, vec3<f32>(0.045, 0.008, 0.02), smoothstep(0.996, 0.998, s) * above);
-            c += vec3<f32>(2.8, 0.75, 0.14) * ring * above;
+            let ring = HALF(smoothstep(0.991, 0.996, s) - smoothstep(0.997, 0.998, s));
+            c = mix(c + vec3<HALF>(space) * above, vec3<HALF>(HALF(0.045), HALF(0.008), HALF(0.02)), HALF(smoothstep(0.996, 0.998, s)) * above);
+            c += vec3<HALF>(HALF(2.8), HALF(0.75), HALF(0.14)) * ring * above;
         } else {
-            // Light from the sun and stars passes behind both moons. Our
-            // atmosphere, aurora and cloud decks are in front of them all.
             let disc = smoothstep(0.99955, 0.99975, s);
             space += F.glow.rgb * disc * 22.0;
             space = moon(dir, F.moon_a, false, space);
             space = moon(dir, F.moon_b, true, space);
-            c += space * above;
-            if skyreach && night > 0.01 { c += aurora(dir) * night; }
+            c += vec3<HALF>(space) * above;
+            if skyreach && F.fog.w > 0.01 { c += vec3<HALF>(aurora(dir)) * night; }
         }
     }
     // Two cloud decks on a gently curved ceiling.
@@ -243,29 +241,27 @@ fn sky_full(ray: vec3<f32>, detail: bool, eye: vec3<f32>) -> vec3<f32> {
         if base > 20.0 {
             let t = base / (dir.y + 0.035 * (1.0 - dir.y));
             let p = world_xz(eye) + dir.xz * t;
-            let d = cloud_density(p);
-            if d > 0.0 {
-                // Blend the two sampling offsets through twilight to avoid
-                // a jump when the shadow caster switches to the moon.
-                let toward = mix(normalize(F.sun_dir.xz), normalize(F.moon_a.xz), select(night, 0.0, cinder)) * 95.0;
-                let lit = 1.0 - cloud_density(p + toward) * 0.75;
-                let rim = pow(max(dot(dir, F.sun_dir.xyz), 0.0), 8.0);
-                let day = F.light_color.rgb * 0.30 * F.sun_dir.w;
-                let billow = sky_noise(p * 0.0031 + F.cam_frac.w * 0.002).x;
-                let diffuse = 0.9 + 0.16 * lit - 0.24 * d + 0.53 * billow;
-                var cc = (F.ambient_up.rgb * 0.62 + F.horizon.rgb * 0.22) * diffuse;
-                cc += day * (0.25 + 0.94 * lit + billow * 0.48) + F.glow.rgb * rim * lit * 0.55;
-                if !cinder && night > 0.0 {
-                    let ice = max(0.0, dot(dir, F.moon_a.xyz) * 6.0 - 5.0);
-                    let rust = max(0.0, dot(dir, F.moon_b.xyz) * 9.0 - 8.0);
-                    let cold = sq(ice) * (0.54 - 0.46 * dot(F.sun_dir.xyz, F.moon_a.xyz));
-                    let warm = sq(rust) * (0.54 - 0.46 * dot(F.sun_dir.xyz, F.moon_b.xyz));
-                    let scatter = vec3<f32>(0.16, 0.26, 0.53) * cold + vec3<f32>(0.37, 0.096, 0.056) * warm;
-                    cc += scatter * night * lit * (1.0 - 0.76 * d);
+            let d = HALF(cloud_density(p));
+            if d > HALF(0.0) {
+                let toward = mix(normalize(F.sun_dir.xz), normalize(F.moon_a.xz), select(F.fog.w, 0.0, cinder)) * 95.0;
+                let lit = HALF(1.0 - cloud_density(p + toward) * 0.75);
+                let rim = HALF(sq(sq(sq(max(dot(dir, F.sun_dir.xyz), 0.0)))));
+                let day = vec3<HALF>(F.light_color.rgb) * HALF(0.30 * F.sun_dir.w);
+                let billow = HALF(sky_noise(p * 0.0031 + F.cam_frac.w * 0.002).x);
+                let diffuse = HALF(0.9) + HALF(0.16) * lit - HALF(0.24) * d + HALF(0.53) * billow;
+                var cc = (vec3<HALF>(F.ambient_up.rgb) * HALF(0.62) + vec3<HALF>(F.horizon.rgb) * HALF(0.22)) * diffuse;
+                cc += day * (HALF(0.25) + HALF(0.94) * lit + billow * HALF(0.48)) + vec3<HALF>(F.glow.rgb) * rim * lit * HALF(0.55);
+                if !cinder && night > HALF(0.0) {
+                    let ice = HALF(max(0.0, dot(dir, F.moon_a.xyz) * 6.0 - 5.0));
+                    let rust = HALF(max(0.0, dot(dir, F.moon_b.xyz) * 9.0 - 8.0));
+                    let cold = ice * ice * HALF(0.54 - 0.46 * dot(F.sun_dir.xyz, F.moon_a.xyz));
+                    let warm = rust * rust * HALF(0.54 - 0.46 * dot(F.sun_dir.xyz, F.moon_b.xyz));
+                    let scatter = vec3<HALF>(HALF(0.16), HALF(0.26), HALF(0.53)) * cold + vec3<HALF>(HALF(0.37), HALF(0.096), HALF(0.056)) * warm;
+                    cc += scatter * night * lit * (HALF(1.0) - HALF(0.76) * d);
                 }
-                cc *= 1.0 - 0.45 * F.storm.x;
-                cc += vec3<f32>(0.7, 0.75, 1.0) * F.storm.z;
-                let fade = smoothstep(0.012, 0.16, dir.y) * (1.0 - smoothstep(3500.0, 9000.0, t));
+                cc *= HALF(1.0 - 0.45 * F.storm.x);
+                cc += vec3<HALF>(HALF(0.7), HALF(0.75), HALF(1.0)) * HALF(F.storm.z);
+                let fade = HALF(smoothstep(0.012, 0.16, dir.y) * (1.0 - smoothstep(3500.0, 9000.0, t)));
                 c = mix(c, cc, d * fade);
             }
         }
@@ -301,17 +297,17 @@ fn air_ray(dir: vec3<f32>, n: vec3<f32>) -> vec4<f32> {
 fn fs_sky(i: VOut) -> OpaqueOutput {
     let h = F.inv_view_proj * vec4<f32>(i.ndc, 0.5, 1.0);
     let dir = normalize(h.xyz / h.w);
-    if F.weather.z > 1.5 { return opaque_output(settle(fog(vec3<f32>(0.0), dir * 400.0), i.pos.xy)); }
+    if F.weather.z > 1.5 { return opaque_output(settle_half(fog(vec3<HALF>(HALF(0.0)), dir * 400.0), i.pos.xy)); }
     if F.weather.z > 0.5 {
         if dir.y > 0.35 {
             let d = F.r0.w / dir.y;
             let rel = dir * d;
             let air = air_ray(dir, surface_slope(rel));
             if air.w > 0.0 {
-                return opaque_output(settle(water_fog(sky_full(air.xyz, true, rel), d, F.r0.w), i.pos.xy));
+                return opaque_output(settle_half(water_fog(sky_full(air.xyz, true, rel), d, F.r0.w), i.pos.xy));
             }
         }
-        return opaque_output(settle(water_fog(vec3<f32>(0.0), 240.0, F.r0.w), i.pos.xy));
+        return opaque_output(settle_half(water_fog(vec3<HALF>(HALF(0.0)), 240.0, F.r0.w), i.pos.xy));
     }
-    return opaque_output(settle(sky_full(dir, true, vec3<f32>(0.0)), i.pos.xy));
+    return opaque_output(settle_half(sky_full(dir, true, vec3<f32>(0.0)), i.pos.xy));
 }

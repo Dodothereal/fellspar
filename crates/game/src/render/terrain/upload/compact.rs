@@ -111,7 +111,7 @@ fn overlapping_moves_match_a_snapshot_for_every_eight_quad_layout() {
     start[0] = 0;
     for layout in 0..3usize.pow(8) {
         let mut parts: [Part; 8] = std::array::from_fn(|i| Part {
-            first: i as u32, slot: i as u32, sy: 0, start, sunlit: true, trim: Default::default(),
+            first: i as u32, slot: i as u32, sy: 0, start, sunlit: true, bounds: Default::default(),
         });
         let mut pattern = layout;
         let mut live = Vec::new();

@@ -63,6 +63,7 @@ struct FrameData {
     inv_reflection: Mat4,
     mirror_eye: Vec4,
     hand_reproject: Mat4,
+    prev_view_proj: Mat4,
 }
 
 /// Where the camera is and what the air is like.
@@ -228,6 +229,9 @@ struct TargetLayouts {
     water: wgpu::BindGroupLayout,
     contact: wgpu::BindGroupLayout,
     post: wgpu::BindGroupLayout,
+    hiz_depth: wgpu::BindGroupLayout,
+    hiz_mip: wgpu::BindGroupLayout,
+    hiz_read: wgpu::BindGroupLayout,
 }
 
 struct Targets {
@@ -239,6 +243,8 @@ struct Targets {
     moving: wgpu::TextureView,
     history: [wgpu::TextureView; 2],
     bloom: Vec<wgpu::TextureView>,
+    hiz_read_bind: wgpu::BindGroup,
+    hiz_passes: Vec<(bool, wgpu::BindGroup, u32, u32)>,
     water_bind: wgpu::BindGroup,
     contact_bind: wgpu::BindGroup,
     reflected: wgpu::TextureView,
@@ -280,6 +286,13 @@ pub struct GpuTimes {
     pub mirror: f32,
     pub post: f32,
     pub total: f32,
+    pub pass1: f32,
+    pub hiz: f32,
+    pub cull2: f32,
+    pub pass2: f32,
+    pub taa: f32,
+    pub bloom: f32,
+    pub finish: f32,
 }
 
 struct Timing {
@@ -289,8 +302,10 @@ struct Timing {
     busy: Arc<Mutex<Option<bool>>>,
     period: f32,
     stages: [bool; STAGES as usize],
+    shafts: bool,
+    raw: bool,
 }
-const STAGES: u32 = 6;
+const STAGES: u32 = 13;
 
 /// Keep the scene and its overlay in the same submission. Map profiling
 /// results only after the resolve commands have reached the queue.
@@ -312,6 +327,7 @@ pub struct Renderer {
     frame_layout: wgpu::BindGroupLayout,
     frame_bind: wgpu::BindGroup,
     frame_lite: wgpu::BindGroup,
+    frame_cull: wgpu::BindGroup,
     shadow_map: wgpu::Texture,
     shadow_smp: wgpu::Sampler,
     noise_view: wgpu::TextureView,
@@ -336,6 +352,7 @@ pub struct Renderer {
     cutout: ScenePipelines,
     blend: [[wgpu::RenderPipeline; 2]; 2],
     contact: [wgpu::RenderPipeline; 2],
+    reflect_opaque: wgpu::RenderPipeline,
     reflect_land: wgpu::RenderPipeline,
     window_land: wgpu::RenderPipeline,
     reflect_sky: wgpu::RenderPipeline,
@@ -348,6 +365,8 @@ pub struct Renderer {
     down: wgpu::RenderPipeline,
     up: wgpu::RenderPipeline,
     finish: wgpu::RenderPipeline,
+    hiz_depth_pipe: wgpu::ComputePipeline,
+    hiz_mip_pipe: wgpu::ComputePipeline,
     targets: Targets,
     timing: Option<Timing>,
     /// GPU timestamp queries are needed for benchmarks and F3 only.
@@ -356,6 +375,7 @@ pub struct Renderer {
     /// Frames since history was last reset.
     settled: u32,
     last: Option<(Mat4, DVec3)>,
+    last_jittered: Option<(Mat4, DVec3)>,
     last_grip: Option<(u16, Mat4)>,
 }
 
@@ -440,28 +460,29 @@ impl Renderer {
         );
 
         // Shaders.
-        let common = include_str!("../shaders/common.wgsl");
-        let quad = include_str!("../shaders/quad.wgsl").replace("WATER_LAYER", &(Tex::Water as u32).to_string()).replace("EMBER_LAYER", &(Tex::Emberflow as u32).to_string());
         let (enable, number) = if gpu.half { ("enable f16;\n", "f16") } else { ("", "f32") };
+        let common = include_str!("../shaders/common.wgsl").replace("HALF", number);
+        let quad = include_str!("../shaders/quad.wgsl").replace("WATER_LAYER", &(Tex::Water as u32).to_string()).replace("EMBER_LAYER", &(Tex::Emberflow as u32).to_string());
         let aniso = gpu.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
         let ground = include_str!("../shaders/terrain.wgsl")
             .replace("HALF", number)
             .replace("SUPPORT_OBLIQUE_FILTER", if aniso { "true" } else { "false" });
-        let terrain_mod = gpu.shader("terrain", &[enable, common, &quad, &ground]);
-        let shadow_mod = gpu.shader("shadow", &[common, &quad, include_str!("../shaders/shadow.wgsl")]);
-        let water_common = include_str!("../shaders/water_common.wgsl");
-        let water = include_str!("../shaders/water.wgsl");
-        let water_tir = include_str!("../shaders/water_tir.wgsl");
-        let water_blend = include_str!("../shaders/water_blend.wgsl").replace("ICE_LAYER", &(Tex::Ice as u32).to_string());
-        let sky = include_str!("../shaders/sky.wgsl");
-        let water_mod = gpu.shader("water", &[common, &quad, sky, water_common, water, &water_blend, include_str!("../shaders/contacts.wgsl")]);
+        let terrain_mod = gpu.shader("terrain", &[enable, &common, &quad, &ground]);
+        let shadow_mod = gpu.shader("shadow", &[enable, &common, &quad, include_str!("../shaders/shadow.wgsl")]);
+        let water_common = include_str!("../shaders/water_common.wgsl").replace("HALF", number);
+        let water = include_str!("../shaders/water.wgsl").replace("HALF", number);
+        let water_tir = include_str!("../shaders/water_tir.wgsl").replace("HALF", number);
+        let water_blend = include_str!("../shaders/water_blend.wgsl").replace("ICE_LAYER", &(Tex::Ice as u32).to_string()).replace("HALF", number);
+        let sky = include_str!("../shaders/sky.wgsl").replace("HALF", number);
+        let water_mod = gpu.shader("water", &[enable, &common, &quad, &sky, &water_common, &water, &water_blend, include_str!("../shaders/contacts.wgsl")]);
         // Keep the original module for above-water and ember scenes. The
         // alternative only avoids refraction when immersion rules out transmission.
-        let water_below = gpu.shader("submerged blend", &[common, &quad, sky, water_common, water_tir, &water_blend, include_str!("../shaders/contacts.wgsl")]);
-        let sky_mod = gpu.shader("sky", &[common, sky]);
+        let water_below = gpu.shader("submerged blend", &[enable, &common, &quad, &sky, &water_common, &water_tir, &water_blend, include_str!("../shaders/contacts.wgsl")]);
+        let sky_mod = gpu.shader("sky", &[enable, &common, &sky]);
         let mirror = include_str!("../shaders/reflection.wgsl").replace("HALF", number);
-        let mirror_mod = gpu.shader("reflections", &[enable, common, &quad, sky, &mirror]);
-        let post_mod = gpu.shader("post", &[common, include_str!("../shaders/post.wgsl")]);
+        let mirror_mod = gpu.shader("reflections", &[enable, &common, &quad, &sky, &mirror]);
+        let post_src = include_str!("../shaders/post.wgsl").replace("HALF", number);
+        let post_mod = gpu.shader("post", &[enable, &common, &post_src]);
 
         struct Pipe<'a> {
             label: &'a str,
@@ -533,6 +554,7 @@ impl Renderer {
             cull: None,
         })));
         let sky_pipe = scene_pipelines(&gpu, |targets| make(Pipe { label: "sky", module: &sky_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_sky"), targets, depth: Some((C::GreaterEqual, false, none)), cull: None }));
+        let reflect_opaque = make(Pipe { label: "shore opaque", module: &mirror_mod, groups: &world, vs: "vs_reflect", fs: Some("fs_reflect_opaque"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
         let reflect_land = make(Pipe { label: "shore", module: &mirror_mod, groups: &world, vs: "vs_reflect", fs: Some("fs_reflect"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
         let window_land = make(Pipe { label: "Snell window", module: &mirror_mod, groups: &world, vs: "vs_window", fs: Some("fs_window"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, true, none)), cull: back });
         let reflect_sky = make(Pipe { label: "reflected sky", module: &mirror_mod, groups: &[Some(&frame_layout)], vs: "vs_sky", fs: Some("fs_reflect_sky"), targets: &[color_target(HDR, None)], depth: Some((C::GreaterEqual, false, none)), cull: None });
@@ -556,10 +578,23 @@ impl Renderer {
             None => prepare_assets(),
         };
         let (albedo, surface) = upload_layers(&gpu, &layers);
-        drop(layers);
+        let srgb_to_linear = |v: u8| {
+            let c = v as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
         let mats = paint::materials();
-        let materials = gpu.buffer("materials", (mats.len() * 16) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
-        gpu.queue.write_buffer(&materials, 0, bytemuck::cast_slice(&mats));
+        let mat_gpu: Vec<[f32; 8]> = mats.iter().zip(&layers).map(|(m, layer)| {
+            let c = layer.color.last().map_or(&[0, 0, 0, 255][..], |v| v.as_slice());
+            let s = layer.surface.last().map_or(&[128, 128, 0, 0][..], |v| v.as_slice());
+            [
+                m.scale, m.sway, m.sheer, m.vary,
+                srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]),
+                s[3] as f32 / 255.0,
+            ]
+        }).collect();
+        drop(layers);
+        let materials = gpu.buffer("materials", (mat_gpu.len() * 32) as u64, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        gpu.queue.write_buffer(&materials, 0, bytemuck::cast_slice(&mat_gpu));
         let tex_smp = dev.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("materials"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -606,11 +641,60 @@ impl Renderer {
         let frame_lite = dev.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("frame lite"), layout: &lite_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() }] });
 
         let terrain = Terrain::new(&gpu);
-        let actors = ActorPass::new(&gpu, common, actors::Layouts { frame: &frame_layout, lite: &lite_layout, cascade: &cascade_layout }, &albedo, &surface, &tex_smp);
+        let frame_cull = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame cull"),
+            layout: &terrain.cull_frame_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buf.as_entire_binding() }],
+        });
+        let hiz_storage = wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: Fmt::R32Float,
+            view_dimension: D::D2,
+        };
+        let hiz_entries = |src_ty| [
+            entry(0, S::COMPUTE, uniform()),
+            entry(1, S::COMPUTE, src_ty),
+            entry(2, S::COMPUTE, hiz_storage),
+            entry(3, S::COMPUTE, hiz_storage),
+            entry(4, S::COMPUTE, hiz_storage),
+            entry(5, S::COMPUTE, hiz_storage),
+        ];
+        let hiz_depth_layout = layout("hiz depth", &hiz_entries(texture(D::D2, true)));
+        let hiz_mip_layout = layout("hiz mip", &hiz_entries(wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: D::D2,
+            multisampled: false,
+        }));
+        let hiz_base = include_str!("../shaders/hiz.wgsl");
+        let hiz_depth_src = hiz_base
+            .replace("SRC_TYPE", "texture_depth_2d")
+            .replace("SRC_LOAD", "let _d = textureLoad(src_tex, vec2<i32>(p), 0); return select(_d, 0.0, _d >= 0.92);");
+        let hiz_mip_src = hiz_base
+            .replace("SRC_TYPE", "texture_2d<f32>")
+            .replace("SRC_LOAD", "return textureLoad(src_tex, vec2<i32>(p), 0).r;");
+        let hiz_pipe = |label, bgl: &wgpu::BindGroupLayout, src: &str, entry: &str| {
+            let pl = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &[Some(bgl)], immediate_size: 0 });
+            let module = gpu.shader(label, &[src]);
+            dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let hiz_depth_pipe = hiz_pipe("hiz depth", &hiz_depth_layout, &hiz_depth_src, "main_depth");
+        let hiz_mip_pipe = hiz_pipe("hiz mip", &hiz_mip_layout, &hiz_mip_src, "main_mip");
+        let actors = ActorPass::new(&gpu, &common, actors::Layouts { frame: &frame_layout, lite: &lite_layout, cascade: &cascade_layout }, &albedo, &surface, &tex_smp);
         let (shadow_map, cascades) = make_shadows(&gpu, &cascade_layout, quality.shadow_size);
         let frame_bind = bind_frame(&gpu, &frame_layout, &frame_buf, &shadow_map, &shadow_smp, &noise_view, &noise_smp);
         let land_bind = bind_land(&gpu, &land_layout, &terrain, &materials, &albedo, &surface, [&tex_smp, &far_smp, &oblique_smp]);
-        let target_layouts = TargetLayouts { water: water_layout, contact: contact_layout, post: post_layout };
+        let hiz_read_layout = terrain.hiz_read_layout.clone();
+        let target_layouts = TargetLayouts {
+            water: water_layout, contact: contact_layout, post: post_layout,
+            hiz_depth: hiz_depth_layout, hiz_mip: hiz_mip_layout, hiz_read: hiz_read_layout,
+        };
         let targets = Targets::new(&gpu, width, height, quality, &target_layouts, &linear);
         let timing = gpu.timestamps.then(|| Timing {
             set: dev.create_query_set(&wgpu::QuerySetDescriptor { label: Some("stages"), ty: wgpu::QueryType::Timestamp, count: STAGES * 2 }),
@@ -619,6 +703,8 @@ impl Renderer {
             busy: Arc::new(Mutex::new(None)),
             period: gpu.queue.get_timestamp_period(),
             stages: [false; STAGES as usize],
+            shafts: false,
+            raw: false,
         });
 
         Renderer {
@@ -631,6 +717,7 @@ impl Renderer {
             frame_layout,
             frame_bind,
             frame_lite,
+            frame_cull,
             shadow_map,
             shadow_smp,
             noise_view,
@@ -655,6 +742,7 @@ impl Renderer {
             cutout,
             blend,
             contact,
+            reflect_opaque,
             reflect_land,
             window_land,
             reflect_sky,
@@ -667,12 +755,15 @@ impl Renderer {
             down,
             up,
             finish,
+            hiz_depth_pipe,
+            hiz_mip_pipe,
             targets,
             timing,
             frame: 0,
             measure: true,
             settled: 0,
             last: None,
+            last_jittered: None,
             last_grip: None,
             gpu,
             pending: [None, None],
@@ -683,6 +774,7 @@ impl Renderer {
         self.mirror.invalidate();
         self.targets = Targets::new(&self.gpu, width, height, self.quality, &self.target_layouts, &self.linear);
         self.settled = 0;
+        self.last_jittered = None;
         self.last_grip = None;
     }
 
@@ -715,6 +807,7 @@ impl Renderer {
     pub fn cut(&mut self) {
         self.mirror.invalidate();
         self.settled = 0;
+        self.last_jittered = None;
         self.last_grip = None;
         for c in &mut self.cascades {
             c.fresh = false;
@@ -768,6 +861,11 @@ impl Renderer {
         let reproject = last_vp * Mat4::from_translation((scene.eye - last_eye).as_vec3()) * inv_view_proj;
         let stationary = last_eye == scene.eye;
         self.last = Some((steady, scene.eye));
+        let hiz_valid = self.settled > 0 && self.last_jittered.is_some();
+        let prev_view_proj = self.last_jittered.map_or(view_proj, |(pvp, peye)| {
+            pvp * Mat4::from_translation((scene.eye - peye).as_vec3())
+        });
+        self.last_jittered = Some((view_proj, scene.eye));
 
         // Shadow maps are anchored to world space. A small change of view
         // does not change the shadow cast on a given block. Refresh when a
@@ -841,8 +939,8 @@ impl Renderer {
             light_color: v(sky.light, if count == 0 { scene.water_sky } else { 1.0 }),
             moon_a: v(sky.moon_a, 0.205),
             moon_b: v(sky.moon_b, 0.118),
-            zenith: v(sky.zenith, 0.0),
-            horizon: v(sky.horizon, 0.0),
+            zenith: v(sky.zenith, 1.0 / size),
+            horizon: v(sky.horizon, (-(scene.eye.y.max(0.0) as f32) * 0.0022).exp()),
             glow: v(sky.glow, 0.0),
             ambient_up: v(sky.up + Vec3::new(1.6, 1.7, 2.2) * scene.flash, 0.0),
             ambient_down: v(sky.down, 0.0),
@@ -862,6 +960,7 @@ impl Renderer {
             inv_reflection: Mat4::IDENTITY,
             mirror_eye: Vec4::ZERO,
             hand_reproject: Mat4::ZERO,
+            prev_view_proj,
         };
 
         // Hands live in view space with a fixed lens, so zooming never warps them.
@@ -901,6 +1000,7 @@ impl Renderer {
         if shafts { data.frame_index[3] |= 32; }
         let water_tracking = self.quality.taa && lists.has_water;
         if water_tracking { data.frame_index[3] |= 64; }
+        if hiz_valid { data.frame_index[3] |= 128; }
         let tracking = actor_tracking || water_tracking;
         self.gpu.queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&data));
         if self.land_generation != self.terrain.generation {
@@ -910,7 +1010,7 @@ impl Renderer {
 
         self.spent[1] = began.elapsed().as_secs_f32() * 1e3;
         let began = std::time::Instant::now();
-        let frame = self.encode(&lists, &redraw, residents, tracking, water_tracking, shafts, scene.submerged == 1, out);
+        let frame = self.encode(&lists, &redraw, residents, tracking, water_tracking, shafts, scene.submerged == 1, hiz_valid, out);
         self.redraws = redraw;
         self.spent[2] = began.elapsed().as_secs_f32() * 1e3;
         self.frame = self.frame.wrapping_add(1);
@@ -918,21 +1018,63 @@ impl Renderer {
         frame
     }
 
+    fn build_hiz(&self, enc: &mut wgpu::CommandEncoder, set: Option<&wgpu::QuerySet>, first: Option<u32>, last: Option<u32>) {
+        let n = self.targets.hiz_passes.len();
+        for (i, (from_depth, bg, dw, dh)) in self.targets.hiz_passes.iter().enumerate() {
+            let b = (i == 0).then_some(()).and(first);
+            let e = (i + 1 == n).then_some(()).and(last);
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(if *from_depth { "hiz base" } else { "hiz mip" }),
+                timestamp_writes: (b.is_some() || e.is_some()).then_some(()).and(set).map(|s| wgpu::ComputePassTimestampWrites {
+                    query_set: s, beginning_of_pass_write_index: b, end_of_pass_write_index: e,
+                }),
+            });
+            p.set_pipeline(if *from_depth { &self.hiz_depth_pipe } else { &self.hiz_mip_pipe });
+            p.set_bind_group(0, bg, &[]);
+            p.dispatch_workgroups(*dw, *dh, 1);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, water_tracking: bool, shafts: bool, below: bool, out: &wgpu::TextureView) -> Frame {
+    fn encode(&mut self, lists: &DrawLists, redraw: &[ShadowDraw], residents: u32, tracking: bool, water_tracking: bool, shafts: bool, below: bool, hiz_valid: bool, out: &wgpu::TextureView) -> Frame {
         let g = &self.gpu;
         let mut enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let set = self.timing.as_ref().filter(|t| self.measure && t.busy.lock().unwrap().is_none()).map(|t| &t.set);
         let rstamp = |first: Option<u32>, last: Option<u32>| {
             (first.is_some() || last.is_some()).then_some(()).and(set).map(|s| wgpu::RenderPassTimestampWrites { query_set: s, beginning_of_pass_write_index: first, end_of_pass_write_index: last })
         };
+        let cull = self.terrain.needs_cull();
         let expand = self.terrain.needs_expansion();
-        if expand {
+        if cull {
+            enc.clear_buffer(&self.terrain.cull_state, 0, Some(32));
+        }
+        if cull || expand {
             let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("expand"),
-                timestamp_writes: set.map(|s| wgpu::ComputePassTimestampWrites { query_set: s, beginning_of_pass_write_index: Some(0), end_of_pass_write_index: Some(1) }),
+                timestamp_writes: set.map(|s| wgpu::ComputePassTimestampWrites {
+                    query_set: s,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: (!cull).then_some(1),
+                }),
             });
-            self.terrain.expand(&mut p);
+            if cull {
+                self.terrain.cull_pass1_scan(&mut p, &self.frame_cull, &self.targets.hiz_read_bind);
+            }
+            if expand {
+                self.terrain.expand(&mut p);
+            }
+        }
+        if cull {
+            enc.copy_buffer_to_buffer(&self.terrain.cull_state, terrain::SCATTER_DISPATCH_OFFSET, &self.terrain.dispatch_args, 24, 12);
+            let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("scatter pass 1"),
+                timestamp_writes: set.map(|s| wgpu::ComputePassTimestampWrites {
+                    query_set: s,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(1),
+                }),
+            });
+            self.terrain.scatter_pass1(&mut p, &self.frame_cull, &self.targets.hiz_read_bind);
         }
         let t = &self.targets;
         let draw = |p: &mut wgpu::RenderPass, r: Run, side: u32| {
@@ -988,13 +1130,19 @@ impl Renderer {
                 draw(&mut p, list, side as u32);
             }
         }
-        if let Some(land) = lists.reflection {
+        if let Some((opaque_refl, clip_refl)) = lists.reflection {
             let stamp = rstamp(lists.window.is_none().then_some(10), (residents == 0).then_some(11));
             let mut p = self.capture_pass(&mut enc, "reflected landscape", &t.reflected, stamp);
             p.set_bind_group(1, &self.land_bind, &[]);
             p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
-            p.set_pipeline(&self.reflect_land);
-            quads(&mut p, land);
+            if opaque_refl.count > 0 {
+                p.set_pipeline(&self.reflect_opaque);
+                quads(&mut p, opaque_refl);
+            }
+            if clip_refl.count > 0 {
+                p.set_pipeline(&self.reflect_land);
+                quads(&mut p, clip_refl);
+            }
             p.set_pipeline(&self.reflect_sky);
             p.draw(0..3, 0..1);
         }
@@ -1005,42 +1153,132 @@ impl Renderer {
             let mut p = self.capture_pass(&mut enc, "reflected wildlife", &t.reflected_actors, stamp);
             self.actors.draw_reflection(&mut p, residents);
         }
-        {
-            let colors = [
-                color(&t.hdr_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK)),
-                Some(wgpu::RenderPassColorAttachment {
-                    view: &t.background, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: if lists.blend.count > 0 { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
-                    },
-                }),
-                color(&t.moving, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
-            ];
+        let two_pass = hiz_valid && cull;
+        let slots = self.terrain.opaque_indirect_slots();
+        if two_pass {
+            // Pass 1: shade previously-visible opaque + near cutouts once (no double vertex work).
+            // Then build a single 4x4-base Hi-Z pyramid used both by Pass 2 and next frame's Pass 1.
+            {
+                let colors = [
+                    color(&t.hdr_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK)),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &t.background, depth_slice: None, resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: if lists.has_water { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        },
+                    }),
+                ];
+                let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("opaque pass 1"),
+                    color_attachments: &colors,
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &t.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: rstamp(Some(4), Some(13)),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                p.set_bind_group(0, &self.frame_bind, &[]);
+                p.set_bind_group(1, &self.land_bind, &[]);
+                p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
+                p.set_pipeline(&self.opaque[0]);
+                for slot in 0..slots {
+                    p.draw_indexed_indirect(&self.terrain.cull_state, terrain::INDIRECT_OFFSET + slot as u64 * 20);
+                }
+                if lists.cutout.count > 0 {
+                    p.set_pipeline(&self.cutout[0]);
+                    quads(&mut p, lists.cutout);
+                }
+            }
+            self.build_hiz(&mut enc, set, Some(14), Some(15));
+            enc.copy_buffer_to_buffer(&self.terrain.cull_state, terrain::DISPATCH_OFFSET, &self.terrain.dispatch_args, 0, 24);
+            {
+                let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("cull pass 2"),
+                    timestamp_writes: set.map(|s| wgpu::ComputePassTimestampWrites { query_set: s, beginning_of_pass_write_index: Some(16), end_of_pass_write_index: Some(17) }),
+                });
+                self.terrain.cull_pass2(&mut p, &self.frame_cull, &t.hiz_read_bind);
+            }
+            {
+                let bg_load = if lists.has_water { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
+                let colors = [
+                    color(&t.hdr_view, wgpu::LoadOp::Load),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &t.background, depth_slice: None, resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: bg_load,
+                            store: if lists.has_water { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        },
+                    }),
+                    color(&t.moving, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+                ];
+                let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("opaque pass 2"),
+                    color_attachments: &colors[..2 + tracking as usize],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &t.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: rstamp(Some(18), Some(5)),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                p.set_bind_group(0, &self.frame_bind, &[]);
+                p.set_bind_group(1, &self.land_bind, &[]);
+                p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
+                p.set_pipeline(&self.opaque[tracking as usize]);
+                for slot in 0..slots {
+                    p.draw_indexed_indirect(&self.terrain.cull_state, terrain::INDIRECT_OFFSET + (terrain::INDIRECT_SLOTS + slot) as u64 * 20);
+                }
+                self.actors.draw(&mut p, tracking);
+                p.set_pipeline(&self.sky_pipe[tracking as usize]);
+                p.draw(0..3, 0..1);
+            }
+        } else {
+            {
+                let colors = [
+                    color(&t.hdr_view, wgpu::LoadOp::Clear(wgpu::Color::BLACK)),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &t.background, depth_slice: None, resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: if lists.has_water { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                        },
+                    }),
+                    color(&t.moving, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+                ];
 
-            let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("opaque"),
-                color_attachments: &colors[..2 + tracking as usize],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &t.depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: rstamp(Some(4), Some(5)),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            p.set_bind_group(0, &self.frame_bind, &[]);
-            p.set_bind_group(1, &self.land_bind, &[]);
-            p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
-            p.set_pipeline(&self.opaque[tracking as usize]);
-            debug_assert_eq!(lists.opaque.start + lists.opaque.count, lists.far.start);
-            quads(&mut p, Run { start: lists.opaque.start, count: lists.opaque.count + lists.far.count });
-            p.set_pipeline(&self.cutout[tracking as usize]);
-            quads(&mut p, lists.cutout);
-            self.actors.draw(&mut p, tracking);
-            p.set_pipeline(&self.sky_pipe[tracking as usize]);
-            p.draw(0..3, 0..1);
+                let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("opaque"),
+                    color_attachments: &colors[..2 + tracking as usize],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &t.depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: rstamp(Some(4), Some(5)),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                p.set_bind_group(0, &self.frame_bind, &[]);
+                p.set_bind_group(1, &self.land_bind, &[]);
+                p.set_index_buffer(self.terrain.index.slice(..), wgpu::IndexFormat::Uint32);
+                p.set_pipeline(&self.opaque[tracking as usize]);
+                debug_assert_eq!(lists.opaque.start + lists.opaque.count, lists.far.start);
+                for slot in 0..slots {
+                    p.draw_indexed_indirect(&self.terrain.cull_state, terrain::INDIRECT_OFFSET + slot as u64 * 20);
+                }
+                p.set_pipeline(&self.cutout[tracking as usize]);
+                quads(&mut p, lists.cutout);
+                self.actors.draw(&mut p, tracking);
+                p.set_pipeline(&self.sky_pipe[tracking as usize]);
+                p.draw(0..3, 0..1);
+            }
+            self.build_hiz(&mut enc, set, Some(14), Some(15));
         }
         let blend = lists.blend.count > 0 || self.actors.contact_count > 0;
         if blend {
@@ -1095,18 +1333,22 @@ impl Renderer {
             full(&mut enc, "submerged sunlight", &t.shafts, clear, &self.shafts, &t.taa_bind[0][cur], rstamp(Some(8), None));
         }
         if !raw {
-            full(&mut enc, "taa", &t.history[cur], clear, &self.taa, &t.taa_bind[tracking as usize][cur], rstamp((!shafts).then_some(8), None));
+            full(&mut enc, "taa", &t.history[cur], clear, &self.taa, &t.taa_bind[tracking as usize][cur], rstamp(Some(if shafts { 20 } else { 8 }), Some(21)));
         }
         let from = if raw { 2 } else { cur };
         if self.quality.bloom {
-            for i in 0..t.bloom.len() {
-                full(&mut enc, "bloom down", &t.bloom[i], clear, &self.down, &t.down_bind[from][i], None);
+            let n = t.bloom.len();
+            for i in 0..n {
+                let b = (i == 0).then_some(22);
+                let e = (n == 1).then_some(23);
+                full(&mut enc, "bloom down", &t.bloom[i], clear, &self.down, &t.down_bind[from][i], rstamp(b, e));
             }
-            for i in (0..t.bloom.len() - 1).rev() {
-                full(&mut enc, "bloom up", &t.bloom[i], wgpu::LoadOp::Load, &self.up, &t.up_bind[i], None);
+            for i in (0..n - 1).rev() {
+                let e = (i == 0).then_some(23);
+                full(&mut enc, "bloom up", &t.bloom[i], wgpu::LoadOp::Load, &self.up, &t.up_bind[i], rstamp(None, e));
             }
         }
-        full(&mut enc, "finish", out, clear, &self.finish, &t.final_bind[from], rstamp((raw && !shafts).then_some(8), Some(9)));
+        full(&mut enc, "finish", out, clear, &self.finish, &t.final_bind[from], rstamp(Some(if raw && !shafts { 8 } else { 24 }), Some(9)));
 
         // Read stage times back without ever waiting on them.
         let mut map = false;
@@ -1115,7 +1357,23 @@ impl Renderer {
             if b.is_none() {
                 enc.resolve_query_set(&tm.set, 0..STAGES * 2, &tm.resolve, 0);
                 enc.copy_buffer_to_buffer(&tm.resolve, 0, &tm.read, 0, (STAGES * 16) as u64);
-                tm.stages = [expand, !redraw.is_empty(), true, blend, true, lists.reflection.is_some() || residents != 0];
+                tm.stages = [
+                    cull || expand,
+                    !redraw.is_empty(),
+                    true,
+                    blend,
+                    true,
+                    lists.reflection.is_some() || residents != 0,
+                    two_pass,
+                    true,
+                    two_pass,
+                    two_pass,
+                    !raw,
+                    self.quality.bloom,
+                    true,
+                ];
+                tm.shafts = shafts;
+                tm.raw = raw;
                 *b = Some(false);
                 map = true;
             }
@@ -1154,12 +1412,24 @@ impl Renderer {
         }
         if let Ok(range) = tm.read.slice(..(STAGES * 16) as u64).get_mapped_range() {
             let stamp = |i: usize| u64::from_le_bytes(range[8 * i..8 * i + 8].try_into().unwrap());
-            let ms = |a: usize| if tm.stages[a / 2] {
-                stamp(a + 1).saturating_sub(stamp(a)) as f32 * tm.period * 1e-6
+            let pair = |a: usize, b: usize, ok_flag: bool| if ok_flag {
+                stamp(b).saturating_sub(stamp(a)) as f32 * tm.period * 1e-6
             } else { 0.0 };
+            let ms = |a: usize| pair(a, a + 1, tm.stages[a / 2]);
             // Skipped passes and invalid samples must not inflate GPU time.
             let ok = |x: f32| if x < 200.0 { x } else { 0.0 };
-            let n = GpuTimes { expand: ok(ms(0)), shadow: ok(ms(2)), opaque: ok(ms(4)), blend: ok(ms(6)), post: ok(ms(8)), mirror: ok(ms(10)), total: 0.0 };
+            let pass1 = ok(pair(4, 13, tm.stages[6]));
+            let hiz = ok(pair(14, 15, tm.stages[7]));
+            let cull2 = ok(pair(16, 17, tm.stages[8]));
+            let pass2 = ok(pair(18, 5, tm.stages[9]));
+            let taa = ok(pair(if tm.shafts { 20 } else { 8 }, 21, tm.stages[10]));
+            let bloom = ok(pair(22, 23, tm.stages[11]));
+            let finish = ok(pair(if tm.raw && !tm.shafts { 8 } else { 24 }, 9, tm.stages[12]));
+            let n = GpuTimes {
+                expand: ok(ms(0)), shadow: ok(ms(2)), opaque: ok(ms(4)), blend: ok(ms(6)),
+                post: ok(ms(8)), mirror: ok(ms(10)), total: 0.0,
+                pass1, hiz, cull2, pass2, taa, bloom, finish,
+            };
             let total = n.expand + n.shadow + n.opaque + n.blend + n.mirror + n.post;
             let e = |a: f32, b: f32| a + (b - a) * 0.1;
             let o = self.times;
@@ -1171,6 +1441,13 @@ impl Renderer {
                 mirror: e(o.mirror, n.mirror),
                 post: e(o.post, n.post),
                 total: e(o.total, total),
+                pass1: e(o.pass1, n.pass1),
+                hiz: e(o.hiz, n.hiz),
+                cull2: e(o.cull2, n.cull2),
+                pass2: e(o.pass2, n.pass2),
+                taa: e(o.taa, n.taa),
+                bloom: e(o.bloom, n.bloom),
+                finish: e(o.finish, n.finish),
             };
         }
         tm.read.unmap();
@@ -1330,7 +1607,7 @@ fn upload_noise(gpu: &Gpu, px: &[u8]) -> wgpu::TextureView {
 
 impl Targets {
     fn new(gpu: &Gpu, width: u32, height: u32, quality: Quality, layouts: &TargetLayouts, smp: &wgpu::Sampler) -> Targets {
-        let TargetLayouts { water, contact, post } = layouts;
+        let TargetLayouts { water, contact, post, hiz_depth, hiz_mip, hiz_read } = layouts;
         use wgpu::TextureUsages as U;
         let max_dim = gpu.device.limits().max_texture_dimension_2d as f32;
         let scale = quality.scale.min(max_dim / width.max(height).max(1) as f32);
@@ -1340,6 +1617,60 @@ impl Targets {
         let hdr_view = scene("hdr");
         let background = scene("refraction");
         let depth = view(&gpu.target("depth", w, h, DEPTH, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING));
+        let hiz_w = w.div_ceil(4).next_power_of_two().min(max_dim as u32);
+        let hiz_h = h.div_ceil(4).next_power_of_two().min(max_dim as u32);
+        let hiz_mips = hiz_w.max(hiz_h).trailing_zeros() + 1;
+        let hiz_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hiz"),
+            size: wgpu::Extent3d { width: hiz_w, height: hiz_h, depth_or_array_layers: 1 },
+            mip_level_count: hiz_mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Fmt::R32Float,
+            usage: U::TEXTURE_BINDING | U::STORAGE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let hiz_full = hiz_tex.create_view(&Default::default());
+        let hiz_read_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hiz read"),
+            layout: hiz_read,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&hiz_full) }],
+        });
+        let mip_views: Vec<wgpu::TextureView> = (0..hiz_mips).map(|m| hiz_tex.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: m, mip_level_count: Some(1), ..Default::default()
+        })).collect();
+        let dummies: [wgpu::TextureView; 3] = std::array::from_fn(|_| {
+            view(&gpu.target("hiz dummy", 1, 1, Fmt::R32Float, U::STORAGE_BINDING))
+        });
+        let mut hiz_passes = Vec::new();
+        let mut base = 0u32;
+        while base < hiz_mips {
+            let from_depth = base == 0;
+            let (sw, sh) = if from_depth { (w, h) } else { ((hiz_w >> (base - 1)).max(1), (hiz_h >> (base - 1)).max(1)) };
+            let count = (hiz_mips - base).min(4);
+            let params = [sw, sh, count, 0u32];
+            let pbuf = gpu.buffer("hiz params", 16, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+            gpu.queue.write_buffer(&pbuf, 0, bytemuck::bytes_of(&params));
+            let dst = |k: u32| if k < count { &mip_views[(base + k) as usize] } else { &dummies[(k - 1) as usize] };
+            let src = if from_depth { &depth } else { &mip_views[(base - 1) as usize] };
+            let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hiz stage"),
+                layout: if from_depth { hiz_depth } else { hiz_mip },
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: pbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(dst(0)) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(dst(1)) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(dst(2)) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(dst(3)) },
+                ],
+            });
+            let dw = (hiz_w >> base).max(1).div_ceil(8);
+            let dh = (hiz_h >> base).max(1).div_ceil(8);
+            hiz_passes.push((from_depth, bg, dw, dh));
+            base += 4;
+        }
         // Preserve the bind layout with tiny placeholders for disabled
         // effects. An ultrawide or portrait target must never reach 0 x n.
         let (tw, th) = if quality.taa { (w, h) } else { (1, 1) };
@@ -1405,7 +1736,7 @@ impl Targets {
         // target size, including device limits and fractional rounding.
         let sharpen = quality.taa || (w, h) != (width, height);
         let finish_flags = quality.bloom as u32 | ((sharpen as u32) << 1);
-        Targets { size: (w, h), finish_flags, background, depth, hdr_view, moving, history, bloom, water_bind, contact_bind, reflected, window, reflected_actors, reflected_depth, shafts, taa_bind, down_bind, up_bind, final_bind }
+        Targets { size: (w, h), finish_flags, background, depth, hdr_view, moving, history, bloom, hiz_read_bind, hiz_passes, water_bind, contact_bind, reflected, window, reflected_actors, reflected_depth, shafts, taa_bind, down_bind, up_bind, final_bind }
     }
 }
 

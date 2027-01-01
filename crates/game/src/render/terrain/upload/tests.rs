@@ -8,7 +8,13 @@ use std::sync::Arc;
 fn node(x: i32) -> Node { Node { level: 0, x, z: 0 } }
 
 fn mesh(n: usize, tag: u32) -> SectionMesh {
-    let mut m = SectionMesh { quads: vec![Quad { a: tag, b: 0, light: [0; 2] }; n], sunlit: true, ..Default::default() };
+    let mut m = SectionMesh {
+        quads: vec![Quad { a: tag, b: 0, light: [0; 2] }; n],
+        bounds_min: [0; 3],
+        bounds_max: [256; 3],
+        sunlit: true,
+        ..Default::default()
+    };
     m.start[1..].fill(n as u32);
     m
 }
@@ -211,8 +217,11 @@ fn four_children_in_two_holes_become_one_drawable_parent() {
     let mut enc = gpu.device.create_command_encoder(&Default::default());
     t.expand(&mut enc.begin_compute_pass(&Default::default()));
     gpu.queue.submit([enc.finish()]);
-    let visible = read_buffer::<[u32; 2]>(&gpu, &t.visible, 0, 4 * 8);
-    assert_eq!(visible, [0, 1, 2, 3].map(|i| [first + i, slot]));
+    let visible = read_buffer::<[u32; 2]>(&gpu, &t.visible, 8, 3 * 8);
+    assert_eq!(visible, [1, 2, 3].map(|i| [first + i, slot]));
+    assert_eq!(t.cull_batches.entries.len(), 1);
+    assert_eq!(t.cull_batches.entries[0].first, first);
+    assert_eq!(t.cull_batches.entries[0].packed, slot | (1 << 16));
 
     t.apply(&gpu, vec![SceneEvent::Drop(parent), SceneEvent::Drop(other)]);
     t.apply(&gpu, vec![]);
@@ -308,7 +317,7 @@ fn metadata_pages_coalesce_and_flush_the_committed_table() {
     pages.mark(1);
     assert!(pages.reserve(&gpu, &buf));
     assert_eq!(pages.writes.len(), 2);
-    let table = vec![SectionGpu { origin: [9, 8, 7], level: 2 }; 4 * PAGE];
+    let table = vec![SectionGpu { origin: [9, 8, 7], level: 2, bounds: [0; 4] }; 4 * PAGE];
     pages.flush(&table);
     let data = read_buffer::<SectionGpu>(&gpu, &buf, 0, size);
     for (i, section) in data.iter().enumerate() {
@@ -512,7 +521,7 @@ fn bridged_pages_survive_partial_failure_and_retry_exact_runs() {
     for i in [0, 1, 4, 18, 21, 24, 27] { pages.mark((i * PAGE) as u32); }
     assert!(pages.reserve(&gpu, &buf));
     assert_eq!(pages.writes.len(), 3, "the second reservation must not cross an open view");
-    let mut table = vec![SectionGpu { origin: [1, 2, 3], level: 2 }; 48 * PAGE];
+    let mut table = vec![SectionGpu { origin: [1, 2, 3], level: 2, bounds: [0; 4] }; 48 * PAGE];
     table[4 * PAGE].level = 7;
     pages.flush(&table);
     let actual = read_buffer::<SectionGpu>(&gpu, &buf, 0, 48 * bytes);

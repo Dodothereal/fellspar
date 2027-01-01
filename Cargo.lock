@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "fellspar"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytemuck",
  "cpal",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "fellspar_core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytemuck",
  "glam",

@@ -307,7 +307,9 @@ impl ActorPass {
                 wgpu::BindGroupEntry { binding: 4, resource: hand.as_entire_binding() },
             ],
         });
-        let module = gpu.shader("actors", &[common, include_str!("../shaders/actors.wgsl")]);
+        let (enable, half_ty) = if gpu.half { ("enable f16;\n", "f16") } else { ("", "f32") };
+        let actor_src = include_str!("../shaders/actors.wgsl").replace("HALF", half_ty);
+        let module = gpu.shader("actors", &[enable, common, &actor_src]);
         let caster = [Some(wgpu::VertexBufferLayout {
             array_stride: 4,
             step_mode: wgpu::VertexStepMode::Instance,

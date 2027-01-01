@@ -1,6 +1,7 @@
 //! Repeatable measurements of every part that has to be fast.
 
 mod edits;
+mod max;
 mod play;
 mod submit;
 
@@ -91,6 +92,15 @@ pub fn run(json: Option<&str>, quick: bool, only: &str) {
     }
     if only.is_empty() || only == "play" {
         play::measure(&mut r, quick);
+    }
+    if only == "max" {
+        max::run(&mut r, quick);
+    }
+    if only == "max-probe" {
+        max::probe();
+    }
+    if let Some(dir) = only.strip_prefix("max-shots:") {
+        max::capture_shots(dir);
     }
     if let Some(p) = json {
         let rows: Vec<_> = r.0.iter().map(|(n, v, u)| serde_json::json!({ "name": n, "value": v, "unit": u })).collect();

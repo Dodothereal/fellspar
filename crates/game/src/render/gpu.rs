@@ -82,7 +82,19 @@ impl Gpu {
     }
 
     pub fn shader(&self, label: &str, parts: &[&str]) -> wgpu::ShaderModule {
-        self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(parts.concat().into()) })
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let m = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(parts.concat().into()),
+        });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            let info = pollster::block_on(m.get_compilation_info());
+            for msg in &info.messages {
+                eprintln!("[shader {label}] {:?}: {}", msg.location, msg.message);
+            }
+            panic!("shader '{label}' failed: {err}");
+        }
+        m
     }
 
     pub fn buffer(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {

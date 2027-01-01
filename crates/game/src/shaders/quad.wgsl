@@ -1,12 +1,17 @@
 // Unpacks 16-byte quads. Vertices are pulled: vertex_index selects an entry in
 // the visible list, which names a quad and the section it belongs to.
 
-struct Section { origin: vec3<i32>, level: u32 };
+struct Section { origin: vec3<i32>, level: u32, bounds: vec4<u32> };
+
+struct Material {
+    hint: vec4<f32>,
+    avg: vec4<f32>,
+};
 
 @group(1) @binding(0) var<storage, read> quads: array<vec4<u32>>;
 @group(1) @binding(1) var<storage, read> sections: array<Section>;
 @group(1) @binding(2) var<storage, read> visible: array<vec2<u32>>;
-@group(1) @binding(3) var<storage, read> materials: array<vec4<f32>>;
+@group(1) @binding(3) var<storage, read> materials: array<Material>;
 
 const LAYER_WATER: u32 = WATER_LAYERu;
 const LAYER_EMBER: u32 = EMBER_LAYERu;
@@ -131,7 +136,7 @@ fn unpack_quad(vid: u32, with_uv: bool) -> Corner {
         let keep = 1.0 - smoothstep(96.0, 126.0, length(mid));
         let cut = size * (1.0 - keep);
         size -= cut;
-        o += vec3<f32>(cut.x * 0.5, select(0.0, cut.y * 0.5, materials[layer].y > 1.5), cut.x * 0.5);
+        o += vec3<f32>(cut.x * 0.5, select(0.0, cut.y * 0.5, materials[layer].hint.y > 1.5), cut.x * 0.5);
     }
     var p: vec3<f32>;
     if face < 6u {
@@ -152,7 +157,7 @@ fn unpack_quad(vid: u32, with_uv: bool) -> Corner {
     // Opaque terrain reconstructs UVs in the fragment stage. It never
     // contains crossed plants, so it needs no vertex material fetch.
     if !with_uv { return out; }
-    let mat = materials[layer];
+    let mat = materials[layer].hint;
     if face >= 6u {
         out.uv = vec2<f32>(cu, 1.0 - cv);
     } else {

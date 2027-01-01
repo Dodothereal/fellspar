@@ -6,33 +6,31 @@ fn blend_color(i: WOut, front: bool) -> vec4<f32> {
     let dx = dpdx(i.uv);
     let dy = dpdy(i.uv);
     if layer == LAYER_WATER {
-        return settle(water(i, front, rel, face, dx, dy), i.pos.xy);
+        return settle_half(water(i, front, rel, face, dx, dy), i.pos.xy);
     }
     // Frozen lakes have both a top and a bottom face. Blending the back
     // face as well changes the layer order where two sections touch.
     if layer == ICE_LAYERu && !front { discard; }
-    let col = textureSampleGrad(albedo_tex, tex_smp, i.uv, layer, dx, dy);
-    let sur = textureSampleGrad(surface_tex, tex_smp, i.uv, layer, dx, dy);
+    let col = vec4<HALF>(textureSampleGrad(albedo_tex, tex_smp, i.uv, layer, dx, dy));
+    let sur = vec4<HALF>(textureSampleGrad(surface_tex, tex_smp, i.uv, layer, dx, dy));
     var s: Surface;
     s.albedo = col.rgb;
     if layer == ICE_LAYERu {
-        // Cold water under a translucent shelf absorbs most of the red.
-        // Patches of old and new ice should read even beyond the last mip.
-        let age = textureSampleLevel(noise_tex, noise_smp, world_xz(rel) * 0.014, 0.0).r;
-        s.albedo *= vec3<f32>(0.36, 0.47, 0.59) * (0.50 + age * 0.85);
+        let age = HALF(textureSampleLevel(noise_tex, noise_smp, world_xz(rel) * 0.014, 0.0).r);
+        s.albedo *= vec3<HALF>(HALF(0.36), HALF(0.47), HALF(0.59)) * (HALF(0.50) + age * HALF(0.85));
     }
-    s.flat_normal = face_normal(face) * select(-1.0, 1.0, front);
-    let tangent = axis_u(face) * (sur.x - 0.5) + axis_v(face) * (sur.y - 0.5);
-    s.normal = normalize(s.flat_normal + tangent * 0.3);
+    s.flat_normal = vec3<HALF>(face_normal(face) * select(-1.0, 1.0, front));
+    let tangent = axis_u(face) * (f32(sur.x) - 0.5) + axis_v(face) * (f32(sur.y) - 0.5);
+    s.normal = vec3<HALF>(normalize(vec3<f32>(s.flat_normal) + tangent * 0.3));
     s.light = i.light;
-    s.ao = 1.0;
+    s.ao = HALF(1.0);
     s.gloss = sur.z;
-    s.glow = 0.0;
-    s.sheer = 0.35;
+    s.glow = HALF(0.0);
+    s.sheer = HALF(0.35);
     let c = fog(shade(s, rel, i.pos.xy), rel);
     let view = normalize(rel);
-    let a = clamp(col.a + sq(sq(1.0 - abs(dot(view, s.normal)))) * 0.35, 0.0, 1.0);
-    return vec4<f32>(c * a, a);
+    let a = HALF(clamp(f32(col.a) + sq(sq(1.0 - abs(dot(view, vec3<f32>(s.normal))))) * 0.35, 0.0, 1.0));
+    return vec4<f32>(vec3<f32>(c * a), f32(a));
 }
 
 @fragment

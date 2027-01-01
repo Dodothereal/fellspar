@@ -19,7 +19,7 @@
 
 ## Play
 
-**[Fellspar 0.6.0 · A World Repainted](https://github.com/Dodothereal/fellspar/releases/tag/v0.6.0)** gives the meadows, mines and towns a new palette. Follow the grain from a log to a floorboard, pick out a seam in the rock, or see your house reflected in the lake. The new artwork appears in existing worlds, with the same lighting, water and reflections.
+**[Fellspar 0.6.1](https://github.com/Dodothereal/fellspar/releases/tag/v0.6.1)** adds GPU-driven two-pass Hi-Z occlusion culling, native 16-bit fragment shading, early-Z planar water reflections and 2D quad-shared TAA on top of **[0.6.0 · A World Repainted](https://github.com/Dodothereal/fellspar/releases/tag/v0.6.0)**, raising frame rates on high settings with the same artwork, lighting, shadows, water and reflections.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
@@ -194,7 +194,7 @@ Press **Esc** and open **Settings**. The top-left FPS counter is on by default. 
 
 Worlds and settings live in `%APPDATA%\Fellspar` on Windows and `~/Library/Application Support/Fellspar` on macOS. Set `FELLSPAR_HOME` to use another folder. Under **Worlds**, archiving a world is reversible. Permanent deletion is a separate action in the archive.
 
-Version 0.6.0 reads the same saves as 0.5.0. Open your world as usual to see the new artwork. Buildings, explored land and inventories stay where you left them.
+Version 0.6.1 reads the same saves as 0.5.0 and 0.6.0. Open your world as usual. Buildings, explored land and inventories stay where you left them.
 
 Version 0.3.1 fills gaps under the water when generating seabeds, including unedited sections of existing worlds. Previously edited sections keep their saved blocks, including any old air pockets, so existing underwater rooms stay dry.
 

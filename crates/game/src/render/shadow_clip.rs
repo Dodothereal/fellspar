@@ -26,7 +26,6 @@ pub(super) struct Clip {
     x: Vec4,
     y: Vec4,
     z: Vec4,
-    radius: Vec4,
     along: Vec4,
     pad: f32,
     // At a cascade-3 redraw, the actual cascade-2 transform relative
@@ -75,7 +74,6 @@ impl Clip {
             x,
             y,
             z,
-            radius: x.abs() + y.abs() + z.abs(),
             along,
             pad,
             inner: inner.filter(|_| c == 3 && size >= 512).map(|m| (m, m.transform_vector3(-light))),
@@ -116,10 +114,17 @@ impl Clip {
     /// For every possible receiver P, a contributing caster C satisfies
     /// P = C - t*light + error for t >= 0. Only planes facing the light
     /// give upper bounds on t. Never truncate the length of a shadow.
+    #[cfg(test)]
     #[inline]
     pub(super) fn keeps(&self, p: Vec3, half: f32) -> bool {
+        self.keeps_box(p, Vec3::splat(half))
+    }
+
+    #[inline]
+    pub(super) fn keeps_box(&self, p: Vec3, half: Vec3) -> bool {
         // Four blocks cover first-person items in their separate lens.
-        let d = self.distances(p) + self.radius * half + (SHIFT + 4.0 + self.pad);
+        let r = self.x.abs() * half.x + self.y.abs() * half.y + self.z.abs() * half.z;
+        let d = self.distances(p) + r + (SHIFT + 4.0 + self.pad);
         let active = self.along.cmpgt(Vec4::splat(0.001));
         if (d.cmplt(Vec4::ZERO) & active).any() {
             return false;
@@ -128,7 +133,8 @@ impl Clip {
         let t = Vec4::select(active, d / self.along.max(Vec4::splat(0.001)), Vec4::splat(f32::INFINITY)).min_element();
         let a = m.transform_point3(p) - CENTRE;
         let b = a + t * dir;
-        let radius = (m.x_axis.abs() + m.y_axis.abs() + m.z_axis.abs()).truncate() * (half + self.pad);
+        let h = half + self.pad;
+        let radius = m.x_axis.truncate().abs() * h.x + m.y_axis.truncate().abs() * h.y + m.z_axis.truncate().abs() * h.z;
         // Only cascade 3 can skip overlaps. Both far_shadow (including
         // reflections) and sun_shadow must have used a smaller map first.
         !(a.abs().max(b.abs()) + radius).cmplt(CORE).all()

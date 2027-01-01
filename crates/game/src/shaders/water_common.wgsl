@@ -13,7 +13,7 @@
 
 struct WOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) light: vec4<f32>,
+    @location(0) light: vec4<HALF>,
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) id: u32,
 };
@@ -33,7 +33,7 @@ fn vs_blend(@builtin(vertex_index) vid: u32) -> WOut {
             o.uv = vec2<f32>(select(xz.x, xz.y, c.face < 2u), world_y(c.rel));
         }
     }
-    o.light = c.light;
+    o.light = vec4<HALF>(c.light);
     o.id = c.layer | c.face << 10u;
     return o;
 }
@@ -84,19 +84,17 @@ fn mirror(rel: vec3<f32>, dir: vec3<f32>, pos: vec4<f32>) -> vec4<f32> {
 // Project a reflection ray into the cached, wider view. The reflected eye
 // can move between captures. One depth-guided correction keeps the shore
 // attached to the waterline without dragging the sky along with it.
-fn landscape(dir: vec3<f32>) -> vec3<f32> {
+fn landscape(dir: vec3<f32>) -> vec3<HALF> {
     let clip = F.reflection * vec4<f32>(dir, 0.0);
     let scale = vec2<f32>(0.5, -0.5);
     let uv = clip.xy * scale / max(clip.w, 0.001) + 0.5;
     if clip.w <= 0.0 || any(abs(uv - 0.5) > vec2<f32>(0.5)) {
-        if F.weather.z > 0.5 { return water_fog(vec3<f32>(0.0), 240.0, F.r0.w); }
+        if F.weather.z > 0.5 { return water_fog(vec3<HALF>(HALF(0.0)), 240.0, F.r0.w); }
         return atmosphere(dir);
     }
     var hit = textureSampleLevel(reflected_scene, scene_smp, uv, 0.0);
     let shift = mirror_origin() - F.mirror_eye.xyz;
     if hit.a > 0.0 && dot(shift, shift) > 0.00001 {
-        // Depth is measured from the saved eye. Travel along today's
-        // ray only as far as that depth plane, including forward motion.
         let delta = F.reflection * vec4<f32>(shift, 0.0);
         let along = 1.0 - delta.w * hit.a;
         let corrected = (clip.xy * (along / clip.w) + delta.xy * hit.a) * scale + 0.5;
@@ -106,14 +104,12 @@ fn landscape(dir: vec3<f32>) -> vec3<f32> {
         }
     }
     if (F.frame_index.w & 4u) != 0u {
-        // A silhouette already uses the moving eye. Compare a single
-        // depth sample so thin wings do not bleed through the riverbank.
         let size = textureDimensions(reflected_actors);
         let pixel = min(vec2<u32>(uv * vec2<f32>(size)), size - 1u);
         let actor = textureLoad(reflected_actors, pixel, 0);
-        if actor.a > hit.a { return actor.rgb; }
+        if actor.a > hit.a { return vec3<HALF>(actor.rgb); }
     }
-    return hit.rgb;
+    return vec3<HALF>(hit.rgb);
 }
 
 fn in_air(uv: vec2<f32>, depth: f32) -> bool {
@@ -138,14 +134,13 @@ fn transmission(incident: f32, emerging: f32) -> f32 {
 // The sky pass already evaluates the bent ray. Bring visible land and
 // animals onto that same ray. Start it at the surface, since its far
 // direction can point past an entire bridge above a submerged camera.
-fn through_surface(uv: vec2<f32>, rel: vec3<f32>, air: vec3<f32>, original: vec3<f32>, original_depth: f32) -> vec3<f32> {
+fn through_surface(uv: vec2<f32>, rel: vec3<f32>, air: vec3<f32>, original: vec3<HALF>, original_depth: f32) -> vec3<HALF> {
     let ray = F.view_proj * vec4<f32>(air, 0.0);
     let scale = vec2<f32>(0.5, -0.5);
     if ray.w > 0.0 {
         let origin = F.view_proj * vec4<f32>(rel, 1.0);
         var depth = select(0.0, original_depth, in_air(uv, original_depth));
         if depth == 0.0 {
-            // Probe just above the waterline for short overhangs.
             let near = origin + ray / max(air.y, 0.12);
             let p = near.xy * scale / near.w + 0.5;
             if all(abs(p - 0.5) < vec2<f32>(0.5)) {
@@ -163,7 +158,7 @@ fn through_surface(uv: vec2<f32>, rel: vec3<f32>, air: vec3<f32>, original: vec3
             let sample_uv = hit.xy * scale / hit.w + 0.5;
             if along > 0.0 && all(abs(sample_uv - 0.5) < vec2<f32>(0.5)) {
                 if in_air(sample_uv, depth_at(sample_uv)) {
-                    return textureSampleLevel(scene_color, scene_smp, sample_uv, 0.0).rgb;
+                    return vec3<HALF>(textureSampleLevel(scene_color, scene_smp, sample_uv, 0.0).rgb);
                 }
             }
         }
@@ -171,9 +166,6 @@ fn through_surface(uv: vec2<f32>, rel: vec3<f32>, air: vec3<f32>, original: vec3
     var sky = original;
     if original_depth != 0.0 { sky = water_fog(sky_full(air, true, rel), length(rel), rel.y); }
     if (F.frame_index.w & 16u) != 0u {
-        // Match the four projections in vs_window. The whole hemisphere
-        // fits into the same allocation as one mirrored view. Clamp to
-        // pixel centres to avoid bleeding across the edge of a sector.
         let z = abs(air.z) > abs(air.x);
         let basis = select(air.xz, vec2<f32>(air.z, -air.x), z);
         let local = select(basis, -basis, basis.x < 0.0);
@@ -182,8 +174,8 @@ fn through_surface(uv: vec2<f32>, rel: vec3<f32>, air: vec3<f32>, original: vec3
         let extent = floor(size * 0.5);
         let xy = vec2<f32>(0.5, 0.0) + vec2<f32>(local.y * 0.5, local.x) / (local.x + air.y);
         let pos = tile * extent + clamp(xy * extent, vec2<f32>(0.5), extent - 0.5);
-        let land = textureSampleLevel(upper_land, scene_smp, pos / size, 0.0);
-        return land.rgb + sky * (1.0 - land.a);
+        let land = vec4<HALF>(textureSampleLevel(upper_land, scene_smp, pos / size, 0.0));
+        return land.rgb + sky * (HALF(1.0) - land.a);
     }
     return sky;
 }

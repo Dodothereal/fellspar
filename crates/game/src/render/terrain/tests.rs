@@ -5,7 +5,7 @@ use fellspar_core::tex::Tex;
 fn item(index: u32) -> Item {
     Item {
         origin: IVec3::ZERO, size: 32.0, first: 1_000 + index * 2_000, slot: MAX_SECTIONS - 1 - index,
-        trim: Default::default(),
+        bounds: Default::default(),
         start: [0, 0, 1, 64, 128, 193, 450, 963, 964, 965], sunlit: true, seen: true, near: true,
     }
 }
@@ -150,9 +150,9 @@ fn reusing_a_slot_preserves_two_sided_and_exceptional_geometry() {
         vis.cutouts.set(it.slot, &mesh);
         for (d, opaque, cutout) in [(0.0, 0, n + 1), (CLOSE, retained, 0)] {
             vis.candidates.clear();
-            vis.candidates.push(Candidate { index: 0, trim: Default::default(), faces: 1 << 4, distance2: d * d, centre: Vec3::ZERO, half: 17.0 });
+            vis.candidates.push(Candidate { index: 0, faces: 1 << 4, distance2: d * d, lo: Vec3::splat(-17.0), hi: Vec3::splat(17.0) });
             let mut data = Batches { entries: Vec::new(), limit: 5000, clipped: false };
-            let (lists, end) = vis.append_main(&[it], &Frustum::new(&Mat4::IDENTITY), &mut data, 0);
+            let (lists, end, _) = vis.append_main(&[it], &Frustum::new(&Mat4::IDENTITY), &mut data, 0);
             assert_eq!((lists.far.count, lists.cutout.count, lists.blend.count), (opaque, cutout, 1));
             assert_eq!(expand(&data.entries, 0, end).last(), Some(&(it.first + n + 1, it.slot)));
         }
@@ -180,15 +180,14 @@ fn another_frustum_can_append_without_overwriting_the_primary_view() {
     for (i, x) in [0.0, 100.0, 100.5].into_iter().enumerate() {
         vis.candidates.push(Candidate {
             index: i as u32, faces: 2, distance2: [0.0, FOLIAGE_REACH.powi(2), CLOSE.powi(2)][i],
-            trim: Default::default(),
-            centre: Vec3::new(x, 0.0, 0.0), half: 17.0,
+            lo: Vec3::new(x - 17.0, -17.0, -17.0), hi: Vec3::new(x + 17.0, 17.0, 17.0),
         });
     }
     let mut data = Batches { entries: Vec::new(), limit: 5000, clipped: false };
-    let (a, offset) = vis.append_main(&items, &Frustum::new(&Mat4::IDENTITY), &mut data, 0);
+    let (a, offset, _) = vis.append_main(&items, &Frustum::new(&Mat4::IDENTITY), &mut data, 0);
     let before = expand(&data.entries, 0, offset);
     let other = Frustum::new(&Mat4::from_translation(Vec3::new(-100.0, 0.0, 0.0)));
-    let (b, end) = vis.append_main(&items, &other, &mut data, offset);
+    let (b, end, _) = vis.append_main(&items, &other, &mut data, offset);
     let both = expand(&data.entries, 0, end);
     assert_eq!(&both[..offset as usize], before);
     assert_eq!((a.opaque.count, a.far.count, a.cutout.count, a.blend.count), (1, 0, 514, 1));
