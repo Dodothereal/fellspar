@@ -105,6 +105,9 @@ FELLSPAR_STILLS=shots cargo test --locked --profile fast -p fellspar \
 cargo run --locked --profile fast -p fellspar -- shot shots/check.png \
   --width 1440 --height 900 --detail 7 --horizon 3300 --seed 2026 \
   --tour 'OrchardInn::-18:17:0.42:29,RedCanyon:40:-19:12:0.47,Sunmead:10:-20:3:0.44,Sunmead:85:-18:2:0.27,Windmill::-13:11:0.41:26'
+cargo run --locked --profile fast -p fellspar -- playtest shots/play
 ```
 
-Each daylight board reports RGB, brightness spread and the share of pixels with any channel at 250 or above. A nearly white patch can still hide a beautiful drawing. Inspect the pale materials first, then compare the quiet turf with the seams and test the dyes side by side. Finally, walk past a continuous wall or hillside. Check the view while turning and look across the water. Keep the material recognizable in shade, at a distance and in motion.
+Each daylight board reports RGB, brightness spread and the share of pixels with any channel at 250 or above. A nearly white patch can still hide a beautiful drawing. Inspect the pale materials first, then compare the quiet turf with the seams and test the dyes side by side.
+
+Open `shots/play/14-landmark.png`. At 620 blocks the marble checks merge into a single colour. The tower should still stand out against the trees and hillside on both sides. At 1 × 1, keep marble at least 32 brightness units above Fellstone and the common meadow and woodland backgrounds in the review test. If it disappears, compare those colours in the book and adjust the balance of the two stones. Check the close view on the workshop board again so the veins survive direct sun. Finally, walk past a continuous wall or hillside. Check the view while turning and look across the water.

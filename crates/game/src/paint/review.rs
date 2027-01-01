@@ -161,6 +161,24 @@ fn field_colours_belong_together_and_worked_materials_keep_their_pigment() {
 }
 
 #[test]
+fn distant_marble_landmarks_stay_pale_against_rock_and_trees() {
+    // At the range of playtest's tower, individual checks merge. Compare
+    // the actual last mip so a dark inlay cannot swallow the whole face.
+    let distant = |t| {
+        let layer = bake(&paint(t));
+        luma(layer.color.last().unwrap().first_chunk().unwrap())
+    };
+    let marbles = [Marble, MarblePolished, MarbleTile].map(|t| (t, distant(t)));
+    for backdrop in [Fellstone, SunSward, DuskSward, EmberSward, LanternLeaf, DuskLeaf] {
+        let ground = distant(backdrop);
+        for (stone, brightness) in marbles {
+            let gap = brightness - ground;
+            assert!(gap >= 32.0, "{stone:?} fades into {backdrop:?} at 1px (gap {gap:.1})");
+        }
+    }
+}
+
+#[test]
 fn rings_boards_and_ore_have_different_greyscale_signatures() {
     for (ring, plank) in [
         (LanternRing, LanternPlank), (DuskRing, DuskPlank), (CinderRing, CinderPlank),

@@ -298,8 +298,13 @@ pub(super) fn marble(checker: bool) -> Art {
     ];
     detail(|x, y| {
         let dark = checker && x / 16 != y / 16;
+        // Cut the checker from the pale end of the slab. Pair it with a
+        // cool, lilac stone so the two still read as marble at a distance.
         let p: &[u32] = if dark {
-            &[0x514C52, 0x605D60, 0x6F6C70, 0x777577, 0x898781]
+            &[0x554966, 0x706185, 0x8377A1, 0x968CB7, 0xA39BC1]
+        } else if checker {
+            let m = pigments::MARBLE;
+            &[m[0], m[1], m[3], 0xB1B0B5, m[5]]
         } else {
             &pigments::MARBLE
         };
