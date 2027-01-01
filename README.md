@@ -19,7 +19,7 @@
 
 ## Play
 
-These links point to the latest published release. This guide describes the 0.3.2 source in this checkout. See the [build instructions](#build-from-source) to play changes that have yet to ship.
+These links point to the latest published release. This guide covers Fellspar 0.4.0.
 
 | Platform | Download | Installation |
 | --- | --- | --- |
