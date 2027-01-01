@@ -41,6 +41,7 @@ struct VOut {
 };
 
 @group(0) @binding(6) var stamps: texture_2d<u32>;
+@group(0) @binding(7) var portraits: texture_2d_array<f32>;
 
 @vertex
 fn vs_ui(@builtin(vertex_index) v: u32, q: Quad) -> VOut {
@@ -140,6 +141,10 @@ fn fs_ui(i: VOut) -> @location(0) vec4<f32> {
     let it = items[i.id];
     let p = i.pos.xy;
     if p.x < it.clip.x || p.y < it.clip.y || p.x >= it.clip.z || p.y >= it.clip.w { discard; }
+    if it.kind == 9u {
+        // Premultiplied in linear light, with coverage-aware mipmaps.
+        return textureSampleLevel(portraits, smp, i.uv, it.layer, it.stroke);
+    }
     if it.kind == 6u {
         return key_face(it, p - it.origin, fill);
     }

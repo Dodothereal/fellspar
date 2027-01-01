@@ -183,11 +183,27 @@ impl Chart {
                 pin = Some((name, q.0, q.2));
             }
         }
+        let mut parked_at_home = false;
+        for (i, v) in s.sim.fleet.vehicles().iter().enumerate() {
+            if s.sim.fleet.occupied(i) { continue; }
+            let pos = v.at.pos;
+            let c = at(pos.x, pos.z);
+            if !m.has(c) { continue; }
+            parked_at_home |= home.distance(c) < 52.0;
+            vehicle_marker(ui, c, v.kind.aircraft());
+            let dist = c.distance(ui.mouse.at);
+            if dist < nearest {
+                nearest = dist;
+                let b = pos.floor().as_ivec3();
+                pin = Some((format!("{}   Y {}", v.kind.name(), b.y), b.x, b.z));
+            }
+        }
         if m.has(home) {
-            if here.distance(home) > 14.0 { marker(ui, home, ink::AMBER); }
+            if here.distance(home) > 14.0 && !parked_at_home { marker(ui, home, ink::AMBER); }
             let w = ui.width(Face::Bold, 19.0, "Home");
             let x = (home.x + 14.0).clamp(m.x + 5.0, m.x + m.w - w - 5.0);
-            let y = (home.y - 12.0).clamp(m.y + 3.0, m.y + m.h - 26.0);
+            let offset = if !parked_at_home { -12.0 } else if home.y - m.y < 48.0 { 20.0 } else { -44.0 };
+            let y = (home.y + offset).clamp(m.y + 3.0, m.y + m.h - 26.0);
             ui.text_over(gpu, Face::Bold, 19.0, vec2(x, y), ink::AMBER, "Home");
         }
         if let Some(drop) = s.sim.lost_pack() {
@@ -268,6 +284,16 @@ impl Chart {
             ui.text_mid(gpu, Face::Body, 17.0, vec2(m.mid().x + 50.0, y + 32.0), ink::NOTE, "Right click to pin");
         }
         action
+    }
+}
+
+fn vehicle_marker(ui: &mut Ui, c: Vec2, aircraft: bool) {
+    let car = [(-8., -3., 16., 7.), (-5., -7., 10., 4.), (-7., 4., 4., 3.), (3., 4., 4., 3.)];
+    let plane = [(-2., -9., 4., 17.), (-9., -2., 18., 4.), (-5., 6., 10., 3.), (-6., -4., 12., 3.)];
+    for (edge, tint) in [(2.0, ink::NIGHT), (0.0, if aircraft { ink::TIDE } else { ink::AMBER })] {
+        for (x,y,w,h) in if aircraft { plane } else { car } {
+            ui.rect(Rect::new(c.x + x, c.y + y,w,h).inset(-edge), tint);
+        }
     }
 }
 

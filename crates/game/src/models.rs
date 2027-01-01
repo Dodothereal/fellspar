@@ -15,6 +15,7 @@ mod bramblehart;
 mod frostfox;
 mod sailwing;
 mod ribbonray;
+pub mod vehicles;
 use wildlife::{Gait, bend, ease, limb, pulse};
 
 fn sk(s: Skin) -> u32 {

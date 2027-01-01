@@ -4,6 +4,7 @@
 Run python3 tools/pack-foley.py from the checkout. Requires Python 3.10+ and
 FFmpeg (use FFMPEG to specify its path). No network access.
 Use FELLSPAR_FOLEY_RATE=24000 for a smaller bank. Default is 32000 Hz.
+Use FELLSPAR_FOLEY_PACK to select a named bank below assets/audio/.
 Reads .cache/sunshafts/audio/takes*.json and raw/{id}-{take}.audio.
 Use FELLSPAR_FOLEY_INPUT for a different source folder. With --from-index,
 only raw/ is needed. The checked-in index supplies all selections and trims.
@@ -27,6 +28,10 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 INPUT = Path(os.getenv("FELLSPAR_FOLEY_INPUT", ROOT / ".cache/sunshafts/audio"))
 OUTPUT = ROOT / "assets/audio"
+if pack_name := os.getenv("FELLSPAR_FOLEY_PACK"):
+    if not re.fullmatch(r"[a-z0-9_-]+", pack_name):
+        raise ValueError("invalid sound pack name")
+    OUTPUT /= pack_name
 FFMPEG = os.getenv("FFMPEG") or shutil.which("ffmpeg") or (
     ROOT / ".cache/rework/capture/tools/imageio_ffmpeg/binaries/ffmpeg-macos-aarch64-v9.0"
 )

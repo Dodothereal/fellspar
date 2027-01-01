@@ -56,6 +56,7 @@ pub enum Event {
     Quench { at: Pos },
     Thunder { at: DVec3 },
     Teleported,
+    Vehicle(crate::vehicle::Effect),
     /// A short line for the player.
     Say(&'static str),
 }
@@ -114,6 +115,7 @@ pub struct Sim {
     /// if the game closed during transit. This is not a new spawn.
     pub check_landing: bool,
     pub creatures: Vec<Creature>,
+    pub fleet: crate::vehicle::Fleet,
     pub machines: FxHashMap<Pos, Machine>,
     pub days: f64,
     pub tick: u64,
@@ -185,6 +187,7 @@ impl Sim {
             landing: false,
             check_landing: false,
             creatures: Vec::new(),
+            fleet: crate::vehicle::Fleet::default(),
             machines: FxHashMap::default(),
             days: 0.34,
             tick: 0,
@@ -240,6 +243,7 @@ impl Sim {
         self.run_later();
         self.grow();
         self.run_machines();
+        self.tick_fleet();
         self.live();
         // A tick-zero save may already have residents or uncollected loot.
         // Only give an empty world the extra arrival pass.
@@ -317,7 +321,9 @@ impl Sim {
                 }
             }
             if resonance_near(&self.world, p) {
-                resonance::update(&mut self.world, p, &mut fx);
+                resonance::update_around(&mut self.world, p, &mut fx, |q, state| {
+                    self.fleet.blocks(q, state) || obstructed(&self.player, &self.creatures, q, state)
+                });
             }
         }
         self.effects(fx);
@@ -396,10 +402,14 @@ impl Sim {
 
     /// Remove a block and scatter what it yields.
     fn shatter(&mut self, p: Pos, s: State, tool: &Stack, yields: bool) {
+        self.take_block(p, s, tool, yields);
+        self.events.push(Event::Broke { at: p, state: s });
+    }
+
+    fn take_block(&mut self, p: Pos, s: State, tool: &Stack, yields: bool) {
         // Water plants leave their water behind.
         let left = if crate::mesh::submerged(id_of(s)) { id::WATER } else { id::AIR };
         self.world.set(p.0, p.1, p.2, left);
-        self.events.push(Event::Broke { at: p, state: s });
         if yields {
             let mut h = mix(p.0, p.1, p.2, self.tick as u32);
             let list = item::drops(s, tool, || {
@@ -459,11 +469,19 @@ impl Sim {
                 continue;
             }
             if block::resonant(id_of(s)) && resonance::tick_around(&mut self.world, p, &mut fx, |q, state| {
-                obstructed(&self.player, &self.creatures, q, state)
+                self.fleet.blocks(q, state) || obstructed(&self.player, &self.creatures, q, state)
             }) {
                 continue;
             }
             let hot = id_of(s) == id::EMBERFLOW;
+            // Only wet emberflow can turn solid. Retry the cell on its normal
+            // clock so moving the hull or draining the water needs no edit.
+            if hot && self.fleet.blocks(p, if meta_of(s) == 0 { id::BASALT } else { id::CINDERROCK })
+                && FACE_DIR.iter().any(|d| crate::mesh::fluid_in(self.world.get(p.0 + d[0], p.1 + d[1], p.2 + d[2])) == Some(id::WATER))
+            {
+                self.schedule(p, fluid::pace(id::EMBERFLOW));
+                continue;
+            }
             if fluid::update(&mut self.world, p.0, p.1, p.2) {
                 let now = self.world.get(p.0, p.1, p.2);
                 if hot && reg().solid(now) {
@@ -684,6 +702,11 @@ impl Sim {
             };
             step_all(&mut self.creatures, &s)
         };
+        if !self.fleet.is_empty() {
+            for c in self.creatures.iter_mut().filter(|c| !c.dead && c.kind.is_living()) {
+                c.pos = self.fleet.guard_walk(&self.world, c.kind.traits().body, c.last, c.pos, &mut c.contact);
+            }
+        }
         for d in deeds {
             match d {
                 Deed::Strike { at, power } => {
@@ -725,7 +748,7 @@ impl Sim {
         self.reap();
     }
 
-    fn reap(&mut self) {
+    pub(crate) fn reap(&mut self) {
         let mut spoils = Vec::new();
         for c in &mut self.creatures {
             if c.dead && c.kind.is_living() && c.health <= 0.0 && c.hurt > 0.0 {
@@ -744,7 +767,7 @@ impl Sim {
     fn come_to_rest(&mut self, at: DVec3, state: State) {
         let p = (at.x.floor() as i32, (at.y + 0.1).floor() as i32, at.z.floor() as i32);
         let s = self.world.get(p.0, p.1, p.2);
-        if reg().def(s).replaceable {
+        if reg().def(s).replaceable && !self.fleet.blocks(p, state) {
             self.world.set(p.0, p.1, p.2, state);
             self.events.push(Event::Placed { at: p, state });
         } else {
@@ -761,7 +784,7 @@ impl Sim {
     }
 
     /// Returns whether this hit killed the target, without moving any indices.
-    fn apply_wound(&mut self, i: usize, power: f32, push: DVec3, from: DVec3) -> bool {
+    pub(crate) fn apply_wound(&mut self, i: usize, power: f32, push: DVec3, from: DVec3) -> bool {
         let Some(c) = self.creatures.get_mut(i) else { return false };
         if c.dead || !c.kind.is_living() || c.hurt > 0.25 {
             return false;
@@ -920,8 +943,7 @@ impl Sim {
         }
         if done >= 1.0 {
             self.mining = None;
-            self.break_block(p, s, true);
-            if reg().def(s).hardness > 0.0 {
+            if self.break_block(p, s, true) && reg().def(s).hardness > 0.0 {
                 self.use_up();
                 self.player.exhaust(0.01);
             }
@@ -939,40 +961,51 @@ impl Sim {
         }
     }
 
-    fn break_block(&mut self, p: Pos, s: State, yields: bool) {
-        let held = self.player.holding();
-        // Two-block things come apart together.
+    fn break_block(&mut self, p: Pos, s: State, yields: bool) -> bool {
+        if self.remove_pair(p, s, yields) == 0 {
+            return false;
+        }
+        self.events.push(Event::Broke { at: p, state: s });
+        true
+    }
+
+    /// Disassemble exactly as for mining, including paired blocks and the
+    /// contents of machines. A blast reports one impact for the whole area.
+    /// Return the number of blocks actually removed.
+    pub(crate) fn remove_pair(&mut self, p: Pos, s: State, yields: bool) -> u16 {
+        if id_of(s) == id::AIR || section_of(p.1).is_none() || !self.world.ready(p.0, p.2) || self.world.get(p.0, p.1, p.2) != s {
+            return 0;
+        }
+        let m = meta_of(s);
         let partner = match id_of(s) {
-            id::DOOR | id::DOOR_IRON => Some((p.0, if meta_of(s) & 8 != 0 { p.1 - 1 } else { p.1 + 1 }, p.2)),
-            id::WAYSTONE => Some((p.0, p.1 + 1, p.2)),
-            id::WAYSTONE_TOP => Some((p.0, p.1 - 1, p.2)),
-            id::PUSHER if meta_of(s) & 8 != 0 => {
-                let d = FACE_DIR[(meta_of(s) & 7) as usize % 6];
-                Some((p.0 + d[0], p.1 + d[1], p.2 + d[2]))
+            id::DOOR | id::DOOR_IRON => Some(((p.0, if m & 8 != 0 { p.1 - 1 } else { p.1 + 1 }, p.2), with_meta(id_of(s), m ^ 8))),
+            id::WAYSTONE => Some(((p.0, p.1 + 1, p.2), id::WAYSTONE_TOP)),
+            id::WAYSTONE_TOP => Some(((p.0, p.1 - 1, p.2), id::WAYSTONE)),
+            id::PUSHER if m & 8 != 0 => {
+                let d = FACE_DIR[(m & 7) as usize % 6];
+                Some(((p.0 + d[0], p.1 + d[1], p.2 + d[2]), with_meta(id::PUSHER_HEAD, m & 7)))
             }
             id::PUSHER_HEAD => {
-                let d = FACE_DIR[(meta_of(s) & 7) as usize % 6];
-                Some((p.0 - d[0], p.1 - d[1], p.2 - d[2]))
+                let d = FACE_DIR[(m & 7) as usize % 6];
+                Some(((p.0 - d[0], p.1 - d[1], p.2 - d[2]), with_meta(id::PUSHER, m & 7 | 8)))
             }
             _ => None,
         };
-        if let Some(q) = partner {
-            let t = self.world.get(q.0, q.1, q.2);
-            let pair = matches!((id_of(s), id_of(t)), (a, b) if a == b)
-                || matches!((id_of(s), id_of(t)), (id::WAYSTONE, id::WAYSTONE_TOP) | (id::WAYSTONE_TOP, id::WAYSTONE) | (id::PUSHER, id::PUSHER_HEAD) | (id::PUSHER_HEAD, id::PUSHER));
-            if pair {
-                self.world.set(q.0, q.1, q.2, id::AIR);
-                if id_of(t) == id::WAYSTONE {
-                    self.machines.remove(&q);
-                }
-                if yields {
-                    for d in item::drops(t, &held, || 0.5) {
-                        self.spill(d, DVec3::new(q.0 as f64 + 0.5, q.1 as f64 + 0.3, q.2 as f64 + 0.5));
-                    }
-                }
+        let held = self.player.holding();
+        let mut removed = 1;
+        if let Some((q, expected)) = partner {
+            // Unlit columns can be read but reject writes. Missing columns
+            // hide the partner entirely. Check both before edits or drops.
+            if !self.world.ready(q.0, q.2) {
+                return 0;
+            }
+            if self.world.get(q.0, q.1, q.2) == expected {
+                self.take_block(q, expected, &held, yields);
+                removed += 1;
             }
         }
-        self.shatter(p, s, &held, yields);
+        self.take_block(p, s, &held, yields);
+        removed
     }
 
     /// Stop mining.
@@ -1180,7 +1213,12 @@ impl Sim {
         match id_of(s) {
             id::DOOR => {
                 let base = if m & 8 != 0 { (p.0, p.1 - 1, p.2) } else { p };
-                for q in [base, (base.0, base.1 + 1, base.2)] {
+                let halves = [base, (base.0, base.1 + 1, base.2)];
+                if halves.iter().any(|&q| {
+                    let t = self.world.get(q.0, q.1, q.2);
+                    id_of(t) == id::DOOR && self.fleet.blocks(q, with_meta(id::DOOR, meta_of(t) ^ 4))
+                }) { return Some(None); }
+                for q in halves {
                     let t = self.world.get(q.0, q.1, q.2);
                     if id_of(t) == id::DOOR {
                         self.world.set(q.0, q.1, q.2, with_meta(id::DOOR, meta_of(t) ^ 4));
@@ -1190,7 +1228,9 @@ impl Sim {
                 Some(None)
             }
             id::HATCH => {
-                self.world.set(p.0, p.1, p.2, with_meta(id::HATCH, m ^ 4));
+                let state = with_meta(id::HATCH, m ^ 4);
+                if self.fleet.blocks(p, state) { return Some(None); }
+                self.world.set(p.0, p.1, p.2, state);
                 self.events.push(Event::Opened { at: p });
                 Some(None)
             }
@@ -1285,6 +1325,7 @@ impl Sim {
             let fills = top(same, &self.world).is_some_and(|m| (m == 0 && h.face == 2) || (m == 1 && h.face == 3));
             let q = if fills { Some(same) } else { top(p, &self.world).map(|_| p) };
             if let Some(q) = q {
+                if self.fleet.blocks(q, d.base) { return; }
                 self.finish_place(q, d.base);
                 return;
             }
@@ -1354,7 +1395,7 @@ impl Sim {
             }
         }
         let state = with_meta(b, meta);
-        if obstructed(&self.player, &self.creatures, p, state) {
+        if self.fleet.blocks(p, state) || obstructed(&self.player, &self.creatures, p, state) {
             return;
         }
         let crown = match b {
@@ -1362,7 +1403,8 @@ impl Sim {
             id::WAYSTONE => id::WAYSTONE_TOP,
             _ => id::AIR,
         };
-        if crown != id::AIR && obstructed(&self.player, &self.creatures, (p.0, p.1 + 1, p.2), crown) {
+        let above = (p.0, p.1 + 1, p.2);
+        if crown != id::AIR && (self.fleet.blocks(above, crown) || obstructed(&self.player, &self.creatures, above, crown)) {
             return;
         }
         self.finish_place(p, state);

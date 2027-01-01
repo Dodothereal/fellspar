@@ -37,6 +37,15 @@ impl Soundscape {
         self.under = p.eyes_in == Some(id::WATER);
     }
 
+    // A seat transition is a camera cut. The pilot has fluid contacts,
+    // but vehicle motion must never accumulate swimming strokes.
+    pub(super) fn seated(&mut self, p: &Player) {
+        self.last = None;
+        self.under = p.eyes_in == Some(id::WATER);
+        self.crossing = 0.0;
+        self.stroke = 0.0;
+    }
+
     pub(super) fn wade(&self) -> bool {
         !self.under && self.crossing == 0.0 && self.water_gap <= 0.0
     }
@@ -209,6 +218,24 @@ mod tests {
         world::Loaded,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn boarding_and_disembarking_reset_the_listening_medium_without_swimming() {
+        let mut p = Player::new(DVec3::ZERO, Mode::Shape);
+        let mut sounds = Soundscape::default();
+        p.eyes_in = Some(id::WATER);
+        assert!(sounds.travel(&p, 0.1).is_none());
+        assert!(sounds.under());
+        p.eyes_in = None;
+        sounds.seated(&p);
+        assert!(!sounds.under());
+        p.eyes_in = Some(id::WATER);
+        sounds.seated(&p);
+        assert!(sounds.under());
+        p.eyes_in = None;
+        assert!(sounds.travel(&p, 0.1).is_none());
+        assert!(!sounds.under());
+    }
 
     fn patch(block: u16, biome: Biome) -> World {
         let mut world = World::new(2026);

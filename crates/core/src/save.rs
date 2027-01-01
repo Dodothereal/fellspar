@@ -21,14 +21,15 @@ const MAGIC: &[u8; 4] = b"FSP1";
 /// Columns per region side.
 const REGION: i32 = 16;
 
-// 0.2 ignores unknown fields and replaces unknown blocks with air. Use a
-// tagged value in a field that its header AND recovery journal parse as u64.
-// In particular it must not replay a half-published dictionary upgrade.
+// An older writer would discard new realm state, creatures and inventory.
+// Change a tag parsed by both the header and the recovery journal so that
+// it also refuses to replay a half-published dictionary upgrade.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum Generation {
     V2(u64),
     V3 { v3: u64 },
+    V4 { v4: u64 },
 }
 
 impl Default for Generation {
@@ -50,8 +51,8 @@ pub struct Header {
     /// Item names by id at the time of saving.
     items: Vec<(u16, String)>,
     /// Seconds since 1970, for sorting the world list.
-    // Older world browsers require "played" but skip the checkpoint.
-    #[serde(rename = "played_at", alias = "played")]
+    // Older world browsers skip checkpoint, but require a known play time.
+    #[serde(rename = "last_played", alias = "played_at", alias = "played")]
     pub played: u64,
 }
 
@@ -325,7 +326,7 @@ impl Vault {
         realm.stacks().chain(sim.away.iter().flat_map(Realm::stacks)).for_each(&mut note);
         let played = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let h = Header {
-            checkpoint: Generation::V3 { v3: checkpoint::number() },
+            checkpoint: Generation::V4 { v4: checkpoint::number() },
             name: name.into(),
             seed,
             realm,
@@ -478,7 +479,7 @@ pub struct Summary {
     pub dimension: Dimension,
     pub days: f64,
     player: PlayerSummary,
-    #[serde(rename = "played_at", alias = "played")]
+    #[serde(rename = "last_played", alias = "played_at", alias = "played")]
     played: u64,
 }
 

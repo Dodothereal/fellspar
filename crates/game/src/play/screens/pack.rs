@@ -3,6 +3,7 @@
 mod book;
 mod crafting;
 mod drag;
+mod fleet;
 mod layout;
 mod machines;
 mod widgets;
@@ -21,6 +22,7 @@ use fellspar_core::player::{Mode, Player};
 use fellspar_core::recipe::{self, Group, RECIPES, Recipe, Station};
 use fellspar_core::resonance::Pos;
 use fellspar_core::sim::{KILN_FUEL, KILN_IN};
+use fellspar_core::vehicle::VehicleKind;
 use glam::{Vec2, vec2};
 use layout::PAD;
 use widgets::*;
@@ -48,6 +50,7 @@ pub struct Bag {
     recipes: crafting::RecipeList,
     catalogue: book::CatalogueList,
     shape_group: usize,
+    vehicle: Option<VehicleKind>,
     preview: Option<ItemId>,
     /// Only newly spawned catalogue stacks can be replaced freely.
     catalogue_stack: bool,
@@ -62,6 +65,7 @@ impl Bag {
         self.history.clear();
         self.search.clear();
         self.search_focused = false;
+        self.vehicle = None;
         self.scroll = 0.0;
     }
 
@@ -88,6 +92,7 @@ pub enum BagEvent {
     Tap,
     Crafted,
     Close,
+    Vehicle(VehicleKind),
 }
 
 fn backdrop(ui: &mut Ui) {
@@ -277,13 +282,21 @@ pub fn satchel(ui: &mut Ui, gpu: &Gpu, s: &mut Session, bag: &mut Bag) -> BagEve
         return BagEvent::Close;
     }
     book::controls(ui, gpu, l, bag, shape);
-    let (made, guide) = if shape {
+    let vehicles = shape && fleet::open(ui, gpu, l, bag);
+    let (made, guide) = if vehicles {
+        if let Some(kind) = fleet::catalogue(ui, gpu, l, bag, &s.sim.fleet) {
+            return BagEvent::Vehicle(kind);
+        }
+        (false, None)
+    } else if shape {
         book::catalogue(ui, gpu, l, s, bag);
         (false, None)
     } else {
         crafting::workshop(ui, gpu, l, s, bag)
     };
-    if shape {
+    if vehicles {
+        footer(ui, gpu, l.book, &[("Left", "Preview in world"), ("Esc", "Close")]);
+    } else if shape {
         footer(ui, gpu, l.book, &[("Left", "Stack"), ("Right", "One"), ("Shift + left", "Store")]);
     } else {
         footer(ui, gpu, l.book, &[("Right", "Make"), ("Shift + left", "Up to 5 batches")]);

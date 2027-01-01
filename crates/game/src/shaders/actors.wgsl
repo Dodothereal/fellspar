@@ -13,7 +13,8 @@ struct Actor {
     uv: vec4<f32>,
 };
 // Flags: 1 card (front and back only), 2 first person, 4 unlit, 8 full-face
-// texture, 16 extruded icon, bits 8..16 added glow, bits 16..24 hurt flash.
+// texture, 16 extruded icon, 32 framed panel, bits 8..16 added glow,
+// bits 16..24 hurt flash.
 
 @group(1) @binding(0) var<storage, read> actors: array<Actor>;
 @group(1) @binding(1) var art_tex: texture_2d_array<f32>;
@@ -28,6 +29,8 @@ struct VOut {
     @location(3) @interpolate(flat) id: u32,
     @location(4) @interpolate(flat) layer: u32,
     @location(5) @interpolate(flat) tangent: vec3<f32>,
+    // Extent of a framed panel in tiles, or zero for everything else.
+    @location(6) @interpolate(flat) span: vec2<f32>,
 };
 
 struct Corner { p: vec3<f32>, n: vec3<f32>, uv: vec2<f32>, face: u32 };
@@ -79,7 +82,12 @@ fn actor_vertex(v: u32, i: u32, reflected: bool) -> VOut {
     o.normal = normalize(x * c.n.x + y * c.n.y + z * c.n.z);
     let u = select(x, z, c.face < 2u);
     o.tangent = normalize(u + vec3<f32>(1e-6, 0.0, 0.0));
-    if (a.flags & 8u) == 0u {
+    o.span = vec2<f32>(0.0);
+    if (a.flags & 32u) != 0u {
+        let w = select(y, z, (c.face >> 1u) == 1u);
+        o.span = vec2<f32>(length(u), length(w)) * a.uv.zw;
+        o.uv = (c.uv + 0.5) * o.span;
+    } else if (a.flags & 8u) == 0u {
         // Texture density follows real size instead of stretching.
         let w = select(y, z, (c.face >> 1u) == 1u);
         o.uv = a.uv.xy + (c.uv * vec2<f32>(length(u), length(w))) * a.uv.zw;
@@ -122,9 +130,30 @@ fn vs_mirror_actor(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u3
 struct Hand { hand_proj: mat4x4<f32>, hand_to_world: mat4x4<f32> };
 @group(1) @binding(4) var<uniform> H: Hand;
 
+/// Keep the rim of a tile against the rim of the face and repeat only the
+/// middle, so bevels and bolts stay one size on a part of any shape. Parts
+/// too narrow for the bolts use just the three texels of the bevel. Slender
+/// trim loses the dark seam first, and then the bevel.
+fn framed(uv: vec2<f32>, span: vec2<f32>) -> vec2<f32> {
+    let n = span * 32.0;
+    let p = clamp(uv * 32.0, vec2<f32>(0.0), n);
+    let rim = select(8.0, 3.0, min(n.x, n.y) < 15.0);
+    let edge = select(min(vec2<f32>(rim), n * 0.5), vec2<f32>(0.0), n < vec2<f32>(3.5));
+    let seam = select(vec2<f32>(0.0), vec2<f32>(1.0), n < vec2<f32>(7.0));
+    let middle = 8.0 + (p - rim) - floor((p - rim) / 16.0) * 16.0;
+    let q = select(select(middle, 32.0 - seam - (n - p), n - p < edge), p + seam, p < edge);
+    return q / 32.0;
+}
+
 fn actor_color(i: VOut, front: bool, reflected: bool) -> vec4<f32> {
-    let col = textureSample(art_tex, art_smp, i.uv, i.layer);
-    let sur = textureSample(sur_tex, art_smp, i.uv, i.layer);
+    // The panel coordinates jump at the edge of the rim. Filter with the
+    // footprint of the face itself to avoid a seam there.
+    let dx = dpdx(i.uv);
+    let dy = dpdy(i.uv);
+    var at = i.uv;
+    if i.span.x > 0.0 { at = framed(i.uv, i.span); }
+    let col = textureSampleGrad(art_tex, art_smp, at, i.layer, dx, dy);
+    let sur = textureSampleGrad(sur_tex, art_smp, at, i.layer, dx, dy);
     let a = actors[i.id];
     let tint = unpack4x8unorm(a.tint);
     if col.a * tint.a < 0.42 { discard; }

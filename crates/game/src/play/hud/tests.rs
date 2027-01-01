@@ -21,7 +21,7 @@ fn rendered_belt_and_survival_feedback() {
         let mut render = |s: &Session, hud, t, name: &str| {
             ui.begin(vec2(w as f32, h as f32), 1.0, t);
             ui.rect(Rect::new(0.0, 0.0, ui.size.x, ui.size.y), Ink::rgb(0x989880));
-            draw(&mut ui, gpu, s, hud, t, s.sim.target());
+            draw(&mut ui, gpu, s, hud, t, s.sim.target(), &s.camera(t, &Settings::default()));
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             ui.finish(gpu, &mut enc, &view(&target));
             gpu.queue.submit([enc.finish()]);

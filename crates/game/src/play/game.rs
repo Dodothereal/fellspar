@@ -3,6 +3,7 @@
 mod locate;
 mod resolution;
 mod worlds;
+mod vehicles;
 use worlds::WorldIndex;
 
 use super::hud;
@@ -329,6 +330,13 @@ impl Game {
         self.input.end_frame();
         self.wheel_steps = 0.0;
         self.session.jump_queued = false;
+        self.session.ride.release();
+        // An occluded window can lose its redraws indefinitely. Publish the
+        // stop here so the mixer never holds the last throttle during pause.
+        if let Some(a) = &mut self.audio {
+            a.engine(None, false, 0.0);
+            a.levels(self.settings.volume, self.settings.music, true);
+        }
         self.counter = FpsCounter::default();
         if matches!(self.screen, Screen::Satchel | Screen::Machine(_)) {
             self.close_bag();
@@ -375,6 +383,7 @@ impl Game {
         if was_playing && self.screen != Screen::Play {
             self.session.release_zoom();
             self.session.jump_queued = false;
+            self.session.ride.release();
             self.session.sim.rest();
             self.session.sim.draw = 0.0;
             self.input.release_all();
@@ -432,15 +441,20 @@ impl Game {
         if let Some(a) = &self.audio {
             let hush = matches!(self.screen, Screen::Pause | Screen::ReadFailure | Screen::Guide(_) | Screen::Settings(true));
             a.dimension(self.session.sim.dimension());
+            a.setting(self.session.is_backdrop(), self.session.cold());
             a.mix_levels(self.settings.volume, self.settings.music, self.settings.effects, self.settings.ambience, hush);
         }
 
+        if let Some(a) = &mut self.audio {
+            let driving = (self.screen == Screen::Play).then_some(&self.session.sim);
+            a.engine(driving, self.session.ride.nose, self.session.ride.controls.throttle);
+        }
         let playing = !self.session.is_backdrop();
         self.renderer.measure = self.figures && self.hud && self.screen == Screen::Play;
         let events = std::mem::take(&mut self.session.stream.events);
         // A pick belongs to the post-update world and player pose. Rendering
         // does not mutate either; the outline and HUD can share this exact hit.
-        let pick = (self.hud && self.screen == Screen::Play).then(|| self.session.sim.target()).flatten();
+        let pick = (self.hud && self.screen == Screen::Play && !self.session.vehicle_focus()).then(|| self.session.sim.target()).flatten();
         let mut frame = if matches!(self.screen, Screen::Arriving | Screen::ReadFailure) {
             // Upload terrain while it streams in, without shading an entire
             // hidden frame behind the opaque arrival screen.
@@ -452,7 +466,7 @@ impl Game {
             self.renderer.render(&scene, &self.session.stream, events, &self.stage, out)
         };
 
-        self.interface(pick);
+        self.interface(pick, &scene);
         self.ui.finish(&self.renderer.gpu, &mut frame.encoder, out);
         self.prepared_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.renderer.submit(frame);
@@ -656,6 +670,10 @@ impl Game {
             _ => return Intent::default(),
         }
         if esc {
+            if self.session.ride.plan.take().is_some() {
+                self.input.release_all();
+                return Intent::default();
+            }
             self.screen = Screen::Pause;
             self.input.release_all();
             self.session.sim.rest();
@@ -673,11 +691,18 @@ impl Game {
         let look = self.input.look;
         let scale = s.zoom(self.input.down(K::KeyZ), dt, self.settings.magnification);
         let speed = 0.0021 * self.settings.sensitivity * scale * (1.0 - s.sim.draw * 0.4);
+        if s.sim.fleet.current().is_some() {
+            self.pilot(dt, speed);
+            return Intent::default();
+        }
         let p = &mut s.sim.player;
         p.yaw = (p.yaw + look.x * speed).rem_euclid(std::f32::consts::TAU);
         let dy = look.y * speed * if self.settings.invert { -1.0 } else { 1.0 };
         p.pitch = (p.pitch - dy).clamp(-1.553, 1.553);
         s.nudge(vec2(look.x * speed, dy));
+
+        if self.vehicle_action() { return self.walk_keys(); }
+        let s = &mut self.session;
 
         // Belt.
         let p = &mut s.sim.player;
@@ -753,6 +778,7 @@ impl Game {
 
         if self.input.take(K::KeyE) || self.input.take(K::Tab) {
             self.screen = Screen::Satchel;
+            if let Some(a) = &mut self.audio { a.play(Cue::Satchel, 0.8, 0.0, 1.0); }
             // The key that opened it must not land in the search box.
             self.input.release_all();
             return Intent::default();
@@ -769,6 +795,10 @@ impl Game {
             self.screen = Screen::Console;
             return Intent::default();
         }
+        self.walk_keys()
+    }
+
+    fn walk_keys(&self) -> Intent {
         Intent {
             forward: self.input.axis(K::KeyS, K::KeyW),
             strafe: self.input.axis(K::KeyA, K::KeyD),
@@ -834,6 +864,10 @@ impl Game {
 
     /// Run a console line and describe the result.
     pub fn command(&mut self, line: &str) -> String {
+        if self.session.sim.fleet.current().is_some() {
+            return "Press V to leave the vehicle first.".into();
+        }
+        self.session.ride.plan = None;
         let w: Vec<&str> = line.trim().trim_start_matches('/').split_whitespace().collect();
         let sim = &mut self.session.sim;
         let num = |i: usize| w.get(i).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite());
@@ -946,7 +980,7 @@ impl Game {
     }
 
     /// Draw whichever windows are open and act on them.
-    fn interface(&mut self, hit: Option<fellspar_core::physics::Hit>) {
+    fn interface(&mut self, hit: Option<fellspar_core::physics::Hit>, scene: &Scene) {
         let gpu = &self.renderer.gpu;
         let t = self.clock;
         let mut pick = Pick::None;
@@ -972,9 +1006,8 @@ impl Game {
                 let message = self.session.stream.read_error.as_deref().unwrap_or_default();
                 pick = screens::read_failure(&mut self.ui, gpu, message, self.session.played);
             }
-            Screen::Play => hud::draw(&mut self.ui, gpu, &self.session, self.hud, t, hit),
+            Screen::Play => hud::draw(&mut self.ui, gpu, &self.session, self.hud, t, hit, scene),
             Screen::Pause => {
-                hud::draw(&mut self.ui, gpu, &self.session, false, t, None);
                 pick = screens::pause(&mut self.ui, gpu, &self.session.name);
             }
             Screen::Guide(_) => pick = screens::guide(&mut self.ui, gpu, &mut self.guide_page),
@@ -1033,6 +1066,7 @@ impl Game {
                 }
             }
             BagEvent::Close => self.close_bag(),
+            BagEvent::Vehicle(kind) => self.choose_vehicle(kind),
         }
         if !matches!(pick, Pick::None) {
             self.tap();

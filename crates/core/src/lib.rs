@@ -16,5 +16,6 @@ pub mod save;
 pub mod sim;
 pub mod stream;
 pub mod tex;
+pub mod vehicle;
 pub mod world;
 pub mod worldgen;

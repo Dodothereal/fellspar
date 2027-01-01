@@ -22,7 +22,7 @@ pub(super) fn draw(ui: &mut Ui, gpu: &Gpu, sim: &Sim) -> f32 {
         let clock = format!("Day {}   {:02}:{:02}", sim.days.floor() as u64 + 1, minute / 60, minute % 60);
         let width = ui.width(Face::Bold, 18.0, &clock);
         caption(ui, gpu, vec2(ui.size.x - 20.0 - width * 0.5, 28.0), &clock, 18.0, IVORY);
-    } else if sim.pin.is_none() && lost.is_none() {
+    } else if sim.pin.is_none() && lost.is_none() && sim.fleet.current().is_none() {
         return 14.0;
     }
     let place = |angle: f32| {

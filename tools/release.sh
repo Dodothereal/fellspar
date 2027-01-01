@@ -39,8 +39,8 @@ Press M near home or use a waystone to travel to Cinderdeep or Skyreach.
 You can always return to the Surface through the atlas.
 
 Back up the whole world folder before upgrading an older save.
-Opening a 0.1.0 or 0.2.0 world also creates a playable backup inside it.
-Use $version for the upgraded world. Copy the backup to a separate world
+Opening a world from 0.1 through 0.4.0 also makes a playable backup inside it.
+Use this build for the upgraded world. Copy the backup to a separate world
 folder to play the original save in the older game.
 Keep the realms folder with the world and use the newer game to reopen it.
 EOF

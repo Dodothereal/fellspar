@@ -173,6 +173,15 @@ impl Scene {
         Frustum::new(&(perspective(self.fov_y, aspect, 0.06) * self.view(self.forward())))
     }
 
+    /// Project a world marker using the same zoom, pitch and bank as the scene.
+    pub fn screen_point(&self, point: DVec3, size: glam::Vec2) -> Option<glam::Vec2> {
+        let clip = perspective(self.fov_y, size.x / size.y, 0.06)
+            * self.view(self.forward()) * (point - self.eye).as_vec3().extend(1.0);
+        if clip.w <= 0.06 { return None; }
+        let ndc = clip.truncate().truncate() / clip.w;
+        Some((glam::vec2(ndc.x, -ndc.y) + 1.0) * size * 0.5)
+    }
+
     pub fn water_frustum(&self, aspect: f32) -> Frustum {
         let fov = 2.0 * reflection::guard((self.fov_y * 0.5).tan()).atan();
         Frustum::new(&(perspective(fov, aspect, 0.05) * self.view(self.forward())))

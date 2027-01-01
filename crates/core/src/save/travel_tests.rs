@@ -270,7 +270,7 @@ fn v02_header(dir: &Path) {
     let path = dir.join("world.json");
     let mut h = unmarked_header(dir);
     h["checkpoint"] = 42.into();
-    h["played"] = h.as_object_mut().unwrap().remove("played_at").unwrap();
+    h["played"] = h.as_object_mut().unwrap().remove("last_played").unwrap();
     fs::write(path, serde_json::to_vec(&h).unwrap()).unwrap();
 }
 

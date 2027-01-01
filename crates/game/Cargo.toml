@@ -17,5 +17,6 @@ wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "m
 winit = "0.30"
 pollster = "1.0"
 cpal = "0.18"
+nanomp3 = { version = "0.2", default-features = false, features = ["alloc"] }
 fontdue = "0.9"
 png = "0.18"

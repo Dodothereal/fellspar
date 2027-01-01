@@ -71,6 +71,11 @@ fn loaded_foley_is_audible_in_the_shared_bank() {
         (Cue::Equip, "equip"),
         (Cue::Swing, "blade"),
         (Cue::Shot, "bow"),
+        (Cue::Hurt, "hurt"),
+        (Cue::Warp, "warp"),
+        (Cue::Slash, "slash"),
+        (Cue::Satchel, "inventory"),
+        (Cue::Break(Sound::Stone), "rubble"),
     ] {
         let takes = audio.bank[&cue].get().unwrap();
         let count = foley::count(family);

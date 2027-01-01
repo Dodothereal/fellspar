@@ -53,6 +53,16 @@ impl BagLayout {
         Rect::new(r.x + r.w + 8.0, r.y, 154.0, r.h)
     }
 
+    pub fn vehicles(self) -> Rect {
+        Rect::new(self.book.x + self.book.w - PAD - 148.0, self.book.y + 14.0, 148.0, 40.0)
+    }
+
+    pub fn vehicle(self, index: usize) -> Rect {
+        let r = self.area();
+        let h = (r.h + 6.0) / 4.0;
+        Rect::new(r.x, r.y + index as f32 * h, self.book.w - PAD * 2.0, h - 6.0)
+    }
+
     pub(super) fn category(self, index: usize) -> Rect {
         let pitch = (self.book.w - 2.0 * PAD + GAP) / BOOK_COLS as f32;
         let x = (index as f32 * pitch).round();
