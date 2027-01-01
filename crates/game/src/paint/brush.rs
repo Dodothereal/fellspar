@@ -138,7 +138,7 @@ impl Art {
             // Compare against a wider ring as well as neighboring pixels.
             // Suppress isolated noise and leave emissive paint untouched.
             let step = (center * 0.60 + fine * 0.40 - wide) * scale;
-            let gain = (step * 0.54).clamp(-0.115, 0.055) * (1.0 - self.glow[i].min(1.0));
+            let gain = (step * 0.36).clamp(-0.075, 0.035) * (1.0 - self.glow[i].min(1.0));
             *c = tone(*c, 1.0 + gain);
         }
     }

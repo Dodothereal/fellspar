@@ -3,10 +3,10 @@
 use super::*;
 
 pub(super) const HOOF: u32 = 0x321D24;
-const RUSSET: u32 = 0xAA4827;
-const OCHRE: u32 = 0xF5A83C;
+const RUSSET: u32 = 0x9B4F32;
+const OCHRE: u32 = 0xDCA556;
 const BARK: u32 = 0x51272A;
-const MOSS: u32 = 0x52632D;
+const MOSS: u32 = 0x51663A;
 const BONE: u32 = 0xFFF0BE;
 pub(super) const SEED: u32 = 0xE2FF79;
 pub(super) const SNOUT: u32 = 0xD97650;

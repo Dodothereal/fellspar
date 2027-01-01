@@ -2,10 +2,10 @@
 //! and a four-blade main rotor. The mast is aft of the cabin centre.
 use super::*;
 
-const SEA: u32 = 0x158C89;
-const MINT: u32 = 0x36C6AB;
-const DEEP: u32 = 0x155269;
-const FOAM: u32 = 0xE6F3DF;
+const SEA: u32 = 0x327D7A;
+const MINT: u32 = 0x60AF97;
+const DEEP: u32 = 0x254D5E;
+const FOAM: u32 = 0xDFEADB;
 const ORANGE: u32 = 0xFF6732;
 const MAST: Vec3 = vec3(0.0, 3.17, -0.92);
 

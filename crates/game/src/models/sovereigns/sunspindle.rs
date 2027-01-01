@@ -3,10 +3,10 @@
 use super::*;
 
 const IRON: u32 = 0x342239;
-const COPPER: u32 = 0x954423;
-const BRONZE: u32 = 0xCD712B;
-const GOLD: u32 = 0xFFB63D;
-const GILT: u32 = 0xFFE589;
+const COPPER: u32 = 0x88472F;
+const BRONZE: u32 = 0xB67239;
+const GOLD: u32 = 0xE7A748;
+const GILT: u32 = 0xFADC96;
 const INDIGO: u32 = 0x393282;
 const GEM: u32 = 0x7263FF;
 const FIRE: u32 = 0xFF6822;

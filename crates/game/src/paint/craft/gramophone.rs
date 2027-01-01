@@ -1,8 +1,14 @@
-//! Lacquered walnut, spun brass and a turquoise shellac label.
+//! Walnut, spun brass and a turquoise shellac label.
 //! The model crops these 32px sheets at four pixels per eighth-block.
 
-use super::{BRASS, IRON, Px, Tex, finish, hex, metal, stud};
-use crate::paint::brush::{blend, tone};
+use super::{BRASS, IRON, Px, Tex, finish, metal, stud};
+
+const WALNUT: [u32; 6] = [0x382629, 0x50302B, 0x663B30, 0x794836, 0x89553C, 0xA56C48];
+const ENAMEL: [u32; 4] = [0x254244, 0x346767, 0x58A69A, 0x99D4B5];
+
+fn spun(i: usize) -> Px {
+    finish(BRASS[i], 0.49 + 0.014 * i as f32, 0.42)
+}
 
 pub(super) fn face(t: Tex, x: i32, y: i32) -> Px {
     use Tex::*;
@@ -11,79 +17,84 @@ pub(super) fn face(t: Tex, x: i32, y: i32) -> Px {
         GramophoneDeck => deck(x, y),
         GramophoneBrass => brass(x, y),
         GramophoneFlute => {
+            // The backs of the petals catch a broad light between two folds.
             let u = x.min(31 - x);
-            let sheen = [1, 2, 3, 3, 4, 5, 4, 3, 2, 3, 4, 3, 2, 3, 4, 5][u as usize];
-            let band = [0.88, 1.0, 1.07, 0.96, 0.88, 0.79, 0.92, 1.06][(y % 8) as usize];
-            Px::new(tone(hex(BRASS[sheen]), band), 0.51 + 0.02 * sheen as f32).gloss(0.69)
+            let i = match (u, y) {
+                (_, 0..=1) | (4..=5, 4..=15) => 4,
+                (_, 18..=19) | (7, 5..=15) => 1,
+                (8..=10, 4..=16) | (13.., 2..=6) => 3,
+                (11..=12, 4..=13) => 4,
+                _ => 2,
+            };
+            spun(i)
         }
         GramophoneMouth => bell(x, y),
-        GramophoneEdge => match y % 4 {
-            0 => finish(0x282435, 0.63, 0.74),
-            1 => finish(0x0F0B1C, 0.48, 0.43),
-            2 => metal(BRASS[if (x + 1) % 8 < 3 { 4 } else { 3 }]),
-            _ => finish(0x47202A, 0.36, 0.27),
+        GramophoneEdge => match y {
+            20 => finish(0x443C48, 0.51, 0.37),
+            22 => spun(if (8..=13).contains(&x) { 4 } else { 3 }),
+            _ => finish(0x251E29, 0.45, 0.27),
         },
         GramophoneDisc => disc(x, y),
         GramophoneDiscEast => disc(31 - y, x),
         GramophoneDiscNorth => disc(31 - x, 31 - y),
         GramophoneDiscWest => disc(y, 31 - x),
-        GramophoneArm => metal(IRON[[3, 5, 4, 1][(y % 4) as usize]]),
+        GramophoneArm => {
+            let i = match y {
+                16 => 4,
+                17..=18 => 3,
+                19 => 1,
+                _ => 2,
+            };
+            finish(IRON[i], 0.49, 0.38)
+        }
+        // Both the knob and the stylus are just one model unit wide. The
+        // four-pixel setting must land on the head in every orientation.
         GramophonePickup => match (x % 4, y % 4) {
-            (1 | 2, 1 | 2) => finish(if y % 4 == 1 { 0x78F7D9 } else { 0x158488 }, 0.63, 0.76),
-            (_, 0) => metal(BRASS[4]),
-            (_, 3) => metal(IRON[1]),
-            _ => metal(BRASS[2]),
+            (1 | 2, 1..=2) => finish(ENAMEL[(4 - y % 4) as usize], 0.54, 0.32),
+            (_, 0) => metal(BRASS[3]).gloss(0.38),
+            (_, 3) => finish(IRON[1], 0.39, 0.31),
+            _ => spun(1),
         },
-        GramophoneGrip => match y % 4 {
-            3 => metal(BRASS[3]),
-            _ => finish(
-                [0x201422, 0x916050, 0x512A29, 0x211323][(x % 4) as usize],
-                0.55,
-                0.55,
-            ),
-        },
+        GramophoneGrip if y == 19 => spun(3),
+        GramophoneGrip => finish([0x3B2828, 0x704739, 0x55352E, 0x312326][(x % 4) as usize], 0.48, 0.21),
         _ => unreachable!(),
     }
 }
 
 fn walnut(x: i32, y: i32) -> Px {
-    let wave = ((x + 3 * y) % 13 - 6).abs();
-    let grain = (y * 7 + wave / 3 + x / 11) % 9;
-    let c = blend(hex(0x68262B), hex(0xDA783E), grain as f32 * 0.11);
-    Px::new(c, 0.41 + 0.009 * grain as f32).gloss(0.39)
+    let i = match (x, y) {
+        (4..=12, 9..=10) | (10..=16, 8) | (20..=25, 16) | (14..=20, 17) | (4..=9, 27) | (17..=26, 28) => 4,
+        (8..=11, 12) | (12..=19, 11) | (2..=12, 18..=19) | (22..=29, 25..=26) | (9..=14, 29) => 2,
+        _ => 3,
+    };
+    finish(WALNUT[i], 0.43, 0.19)
 }
 
 fn cabinet(x: i32, y: i32, front: bool) -> Px {
+    // Only the bottom eight rows wrap the case. The inner pair of brass
+    // corners sits at the ends of the narrower, 24-pixel front.
     let u = x.min(31 - x);
-    let v = y % 8;
-    let glint = usize::from(matches!(u, 1 | 5 | 6 | 14));
-    match v {
-        0 => return finish(BRASS[3 + glint], 0.65, 0.58),
-        1 => return finish(0x59212A, 0.36, 0.27),
-        6 => return finish(0xC56437, 0.59, 0.42),
-        7 => return finish(0x391926, 0.41, 0.26),
+    match (u, y) {
+        (_, 24) => return finish(WALNUT[5], 0.52, 0.20),
+        (_, 30) => return finish(WALNUT[2], 0.47, 0.18),
+        (_, 31) => return finish(WALNUT[0], 0.36, 0.11),
+        (0..=1 | 4..=5, 25..=29) => return spun(if y < 27 { 3 } else { 2 }),
+        (_, 25) => return finish(WALNUT[1], 0.36, 0.13),
         _ => {}
     }
-    // Corner straps and a brass wing either side of the enamel lock.
-    if u < 2 || (4..=5).contains(&u) {
-        return if v == 2 || v == 5 {
-            metal(BRASS[2 + glint])
-        } else {
-            stud(&BRASS, u, v - 3)
-        };
-    }
     if front {
-        return match (u, v) {
-            (14.., 2 | 5) | (13, 3 | 4) => metal(BRASS[if v < 4 { 5 } else { 3 }]),
-            (14.., 3) => finish(if u == 14 { 0x94FFE0 } else { 0x2BBFB4 }, 0.59, 0.68),
-            (14.., 4) => finish(0x126074, 0.48, 0.58),
-            (7..=9, 2) | (10..=12, 3) | (11..=12, 4) => metal(BRASS[if v == 4 { 2 } else { 4 }]),
-            (8..=10, 4) | (10..=13, 5) => finish(0x59212A, 0.34, 0.23),
-            _ => walnut(x, y),
-        };
-    }
-    if u >= 10 && v < 5 && u % 2 == 0 {
-        return finish(0x361825, 0.26, 0.16);
+        // Swept wings meet a lozenge of the label's turquoise enamel.
+        match (u, y) {
+            (14.., 26) | (13, 27..=28) => return spun(4),
+            (14.., 27) => return finish(ENAMEL[3], 0.55, 0.36),
+            (14.., 28) => return finish(ENAMEL[2], 0.52, 0.32),
+            (14.., 29) => return spun(2),
+            (7..=10, 26) | (10..=12, 27) => return spun(3),
+            (11..=12, 28) => return spun(2),
+            _ => {}
+        }
+    } else if matches!(u, 10 | 11 | 14) && (26..=28).contains(&y) {
+        return finish(WALNUT[0], 0.31, 0.09);
     }
     walnut(x, y)
 }
@@ -92,92 +103,90 @@ fn deck(x: i32, y: i32) -> Px {
     let (a, b) = (x.min(31 - x), y.min(31 - y));
     let (edge, end) = (a.min(b), a.max(b));
     match (edge, end) {
-        (0, _) => metal(BRASS[3]),
-        (1, _) | (4, 4..) => finish(0x56202A, 0.37, 0.26),
-        (2..=3, 6..=7) | (6..=7, 6..=7) => stud(&BRASS, x, y),
-        (5, 5..) => metal(BRASS[2]),
+        (2..=5, 5..=6) => spun(3),
+        (0 | 4, _) => finish(WALNUT[1], 0.39, 0.14),
+        (1 | 5, 5..) => finish(WALNUT[5], 0.49, 0.21),
         _ => walnut(x, y),
     }
 }
 
-// Four pixels across each turn of the crook, with a bright edge, a
-// shaded return, and a patinated ferrule where it enters the case.
+// Four pixels across each turn of the crook. Follow the horizontal bend
+// with the highlight and sleeve the stem in verdigris at the pivot.
 fn brass(x: i32, y: i32) -> Px {
     let u = (x % 4) as usize;
     match y {
-        19 | 23 => metal(BRASS[2]),
-        20 => metal(BRASS[4]),
-        21..=22 => finish([0x15404B, 0x41C5AF, 0x207E7D, 0x123447][u], 0.49, 0.51),
-        8..=11 | 24..=27 => metal(BRASS[[3, 5, 4, 2][(y % 4) as usize]]),
-        _ => metal(BRASS[[3, 5, 4, 2][u]]),
+        19 | 23 => spun(1),
+        20 => spun(4),
+        21..=22 => finish(ENAMEL[[1, 2, 1, 0][u]], 0.46, 0.23),
+        8..=11 => spun([3, 4, 3, 2][(y - 8) as usize]),
+        _ => spun([3, 4, 3, 2][u]),
     }
 }
 
-// Mouth covers x=4..27, y=0..19, with each 4x4 corner cut out. Follow
-// those steps with a rolled edge, then taper twelve gores to the bore.
 fn bell(x: i32, y: i32) -> Px {
-    let (u, v) = (x.min(31 - x) - 4, y.min(19 - y));
-    let lip = u.min(v).min((u - 4).max(v - 4));
-    let (dx, dy) = ((x as f32 - 15.5) / 12.0, (y as f32 - 9.5) / 10.0);
-    let r = dx.hypot(dy);
-    let glint = (dx - 0.48 * dy).abs() < 0.36 || (dy + 0.34).abs() < 0.15;
-    match lip {
-        ..=0 => return finish(if glint { 0xFFFCE6 } else { 0xFFD96A }, 0.78, 0.75),
-        1 => return finish(if glint { 0xFFBF42 } else { 0x9E4920 }, 0.47, 0.47),
-        _ => {}
+    // Four projecting petals frame a recessed throat. The rolled lip
+    // follows the four 4x4 cutouts in the corners of the silhouette.
+    const FLARE: [&[u8; 24]; 20] = [
+        b"....7777776666666666....",
+        b"....6544433333444446....",
+        b"....6655433333445556....",
+        b"....6655443333445556....",
+        b"777766554433334455666666",
+        b"665545554322223445555446",
+        b"654444553321112344444456",
+        b"644433322110000112334446",
+        b"644433321000000012223336",
+        b"633332221000000012223336",
+        b"633332221000000012223336",
+        b"644443321100000012334446",
+        b"655554432211111123455566",
+        b"656655444332222345566666",
+        b"656655443445554435566666",
+        b"666665544455555444666666",
+        b"....6544445566644555....",
+        b"....6544455666664455....",
+        b"....5444444555544445....",
+        b"....6666666666665555....",
+    ];
+    const COPPER: [u32; 8] = [0x2C2022, 0x55332A, 0x76442B, 0x965A34, 0xB6733D, 0xCD914C, 0xE2B565, 0xF5D490];
+    if !(4..28).contains(&x) || y >= 20 {
+        return spun(2);
     }
-    if r < 0.29 {
-        return finish(if dy > 0.16 { 0x64261B } else { 0x190F1B }, 0.10, 0.09);
+    let code = FLARE[y as usize][(x - 4) as usize];
+    if code == b'.' {
+        return spun(2);
     }
-    if r < 0.35 {
-        return finish(if dy > 0.0 { 0xD17632 } else { 0x582222 }, 0.23, 0.44);
-    }
-    let turn = dy.atan2(dx) * (6.0 / std::f32::consts::PI) + 6.0;
-    let k = turn.floor() as usize % 12;
-    let light = [
-        0.39, 0.81, 0.53, 0.74, 0.34, 0.73, 0.48, 0.94, 0.75, 1.0, 0.56, 0.96,
-    ][k];
-    let fold = turn.fract();
-    let shine = if fold < 0.19 {
-        0.22
-    } else if fold > 0.79 {
-        -0.15
-    } else {
-        0.0
-    };
-    let t = (r - 0.22) * 1.8;
-    let c = blend(hex(0x70222A), hex(0xFFAB28), t * 1.48);
-    let c = blend(c, hex(0xFFF6AB), t * (light + shine) - 0.15);
-    let h = 0.15 + r * 0.5 + 0.23 * shine;
-    Px::new(tone(c, 0.53 + 0.62 * light + shine), h).gloss(0.65)
+    let i = (code - b'0') as usize;
+    let h = [0.19, 0.27, 0.35, 0.42, 0.46, 0.51, 0.56, 0.58][i];
+    finish(COPPER[i], h, if i < 2 { 0.13 } else { 0.41 })
 }
 
 fn disc(x: i32, y: i32) -> Px {
-    // All three platter tops meet at the same centre, half a pixel
-    // either side of the spindle. Two opposing glints cross the grooves.
+    // All three platter tops meet half a pixel either side of the spindle.
+    // Two soft wedges of window light cross just the outer grooves.
     let (a, b) = (x as f32 - 13.5, y as f32 - 21.5);
     let r = a.hypot(b);
     if r < 1.0 {
-        return stud(&BRASS, x - 13, y - 21);
+        return stud(&BRASS, x - 13, y - 21).gloss(0.38);
     }
     if r < 3.2 {
-        return finish(if b < 0.0 { 0x41DBC3 } else { 0x148898 }, 0.52, 0.28);
+        return finish(ENAMEL[if b < -0.5 { 3 } else { 2 }], 0.48, 0.12);
     }
-    if r < 3.9 {
-        return metal(BRASS[4]);
+    if r < 4.0 {
+        return spun(3);
     }
-    let groove = r as i32 % 2 == 0;
-    let glint = (a + b * 0.63).abs() / r;
-    let c = if glint < 0.12 {
-        0x637296
-    } else if glint < 0.34 {
-        0x363D5D
+    let slant = (a + b * 0.63).abs();
+    let groove = (5.5..6.4).contains(&r) || (8.5..9.3).contains(&r);
+    let c = if slant < 0.17 * r && r >= 5.0 {
+        0x63606D
+    } else if slant < 0.40 * r {
+        0x464451
     } else if groove {
-        0x211B31
+        0x332D39
     } else {
-        0x0D0B1A
+        0x211F29
     };
-    finish(c, if groove { 0.54 } else { 0.47 }, 0.78)
+    finish(c, if groove { 0.45 } else { 0.48 }, 0.42)
 }
 
 #[cfg(test)]

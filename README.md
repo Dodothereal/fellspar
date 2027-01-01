@@ -221,6 +221,8 @@ On macOS, run `tools/package-macos.sh` to build `dist/Fellspar.app`. See the [re
 
 ## Development
 
+The [texture guide](docs/TEXTURES.md) covers the visual hierarchy, shared palettes and daylight checks. Run `cargo run --locked --profile fast -p fellspar -- sheet textures.html` to browse the full atlas offline, including individual material channels and every mip level.
+
 ```sh
 cargo test --workspace --locked
 cargo run --release --locked -- playtest

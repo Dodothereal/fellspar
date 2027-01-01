@@ -2,9 +2,9 @@
 //! colours of Kilnheart's scorched ironwork, enamel and glowing crucible.
 use super::{Art, EMBER, Grid, ramp};
 
-pub(crate) const IRON: [u32; 6] = [0x191521, 0x30293A, 0x4F485C, 0x788099, 0xAECBD3, 0xEDFFF2];
-pub(crate) const JADE: [u32; 6] = [0x102935, 0x104A51, 0x08776D, 0x18C1A1, 0x5CDEBB, 0x90FFE2];
-pub(crate) const BRASS: [u32; 6] = [0x502832, 0x89402C, 0xC56C30, 0xE79742, 0xFFD383, 0xFFF0AE];
+pub(crate) const IRON: [u32; 6] = [0x221E2E, 0x343542, 0x535762, 0x858B8B, 0xA6B4AE, 0xDEDCCD];
+pub(crate) const JADE: [u32; 6] = [0x1B3035, 0x254648, 0x326A62, 0x4B9481, 0x7AC1A1, 0xB0D5BB];
+pub(crate) const BRASS: [u32; 6] = super::BRASS.colors;
 pub(crate) const HEAT: [u32; 6] = EMBER.colors;
 
 // One logical pixel per pair of texels. Keep the knuckle guard open on
@@ -12,26 +12,41 @@ pub(crate) const HEAT: [u32; 6] = EMBER.colors;
 #[rustfmt::skip]
 const BODY: [&str; 14] = [
     ".............5",
-    "...........541",
-    "..........5214",
-    ".....F...4321",
-    "....EDed21542",
-    "....C31bd4B1",
-    "...d1###1fDC",
-    "..E1#####1B",
-    ".EDC1###1cB",
-    ".DeeC1#dA.e",
-    "..DB1a....d",
-    "..d21....d",
+    "...........451",
+    "..........3214",
+    ".....e...4432",
+    "....EDee21342",
+    "...EDD#bd321",
+    "...Dd###1DCc",
+    "..Ec#####CB",
+    ".EDC1###1cb",
+    ".Dddc1#DB.d",
+    "..CC1a....d",
+    "..431....d",
     ".32b....d",
-    "ec.bcecc",
+    "dc.bcdcc",
+];
+
+// Two turns of the hot wire. The narrow yellow ridges sit inside the
+// orange bands, with a strip of cold crucible between them.
+const COIL: [&[u8; 10]; 10] = [
+    b"0000210000",
+    b"0000320000",
+    b"0045432100",
+    b"0024554300",
+    b"1111234553",
+    b"4321111232",
+    b"0054321100",
+    b"0034554300",
+    b"0000340000",
+    b"0000120000",
 ];
 
 pub(super) fn paint() -> Art {
-    let inks = [ramp(IRON).finish(0.69, 0.0), ramp(JADE).finish(0.63, 0.0), ramp(BRASS).finish(0.58, 0.0)];
+    let inks = [ramp(IRON).finish(0.33, 0.0), ramp(JADE).finish(0.23, 0.0), super::BRASS];
     let mut grid = Grid::new();
     grid.draw(1, 1, &BODY);
-    let mut art = grid.render(&inks, true);
+    let mut art = grid.render(&inks);
     // Ink the filament at full resolution inside the dark window. Use
     // the original stencil to keep the surrounding silhouette cold.
     art.each(|px, u, v| {
@@ -42,14 +57,7 @@ pub(super) fn paint() -> Art {
         if y == 0 || (x == 31 && y < 4) {
             px.alpha(0.0)
         } else if grid.0[y / 2][x / 2] == b'#' {
-            let shade = match (2 * y + 32 - x) % 9 {
-                0 | 1 => 5,
-                2 | 3 => 4,
-                4 => 3,
-                5 => 2,
-                _ => 0,
-            };
-            EMBER.pixel(shade)
+            EMBER.pixel(COIL[y - 12][x - 10] - b'0')
         } else {
             px
         }

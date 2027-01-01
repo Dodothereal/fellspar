@@ -1,135 +1,110 @@
-//! The wind rose. The two stone boxes share one engraving. They expose
-//! rows 6..16 above rows 0..12, with the crystal occupying the top six
-//! rows of a separate tile. Keep the centre line continuous at the joint.
+//! The wind rose. Above the plinth the model stacks rows 6..16 of the
+//! carving over rows 0..12, with the crystal in a separate setting.
 
 use super::*;
 
-const SLATE: [u32; 6] = [0x161933, 0x24294A, 0x343960, 0x4C557B, 0x747FA0, 0xA6B0C7];
-const SPAR: [u32; 6] = [0x183365, 0x185D96, 0x1A96BC, 0x36D4E1, 0x8FFFF6, 0xEEFFFF];
+const SLATE: [u32; 5] = [0x272934, 0x393947, 0x4C4D59, 0x626671, 0x82858A];
+const SPAR: [u32; 6] = [0x274358, 0x345E70, 0x468893, 0x65ADAD, 0x92CDC0, 0xCAE4CC];
 
 fn shard(i: usize) -> Px {
-    let height = [0.34, 0.38, 0.45, 0.53, 0.58, 0.62][i];
-    finish(SPAR[i], height, 0.82).glow([0.06, 0.26, 0.48, 0.65, 0.77, 0.92][i])
+    let h = [0.36, 0.39, 0.43, 0.46, 0.49, 0.51][i];
+    finish(SPAR[i], h, 0.31).glow([0.09, 0.22, 0.38, 0.58, 0.78, 0.88][i])
 }
 
 pub(super) fn base() -> Art {
-    detail(|u, v| {
-        let (x, y) = (u / 2, v / 2);
-        let (a, b) = (edge(x), edge(y));
-        let d = a.min(b);
-        // The last four rows also wrap the plinth. Brass shoes at the
-        // corners, two luminous notches on each of the cardinal axes.
-        match (d, a.max(b)) {
-            (0, _) => {
-                if x + y < 15 {
-                    ink(SLATE[4])
-                } else {
-                    recess(SLATE[0])
-                }
-            }
-            (1, 1) => stud(&BRASS, u, v),
-            (1, 2) => metal(BRASS[if x + y < 15 { 4 } else { 2 }]),
-            (1, 7) => shard(2),
-            (1, _) => ink(SLATE[2]),
-            (2, 2) => stud(&BRASS, u, v),
-            (2, 6..=7) => shard(if a.max(b) == 7 { 4 } else { 2 }),
-            (2, _) => recess(SLATE[0]),
-            (3, 5..=6) => metal(BRASS[3]),
-            (3, _) => finish(SLATE[if x + y < 15 { 4 } else { 3 }], 0.53, 0.29),
-            (4, _) => finish(SLATE[1], 0.32, 0.14),
-            (5, 5) => stud(&BRASS, u, v),
-            (6.., _) => shard(if x + y < 15 { 3 } else { 2 }),
-            _ => ink(SLATE[3]),
+    detail(|x, y| {
+        let (u, v) = (edge(x / 2), edge(y / 2));
+        let (d, a) = (u.min(v), u.max(v));
+        // At ground level only the last eight pixels wrap the block.
+        // Set the four points of the compass between bronze shoes.
+        match (d, a) {
+            (1, 7) | (2..=3, 6) => shard(2),
+            (2..=3, 7) => shard(if d == 2 { 4 } else { 3 }),
+            (1, 1..=3) | (2, 2) => finish(BRASS[if y < 16 { 3 } else { 2 }], 0.48, 0.29),
+            (0, _) => finish(SLATE[1], 0.38, 0.10),
+            (1, _) => finish(SLATE[3], 0.47, 0.13),
+            (3, _) => finish(SLATE[1], 0.39, 0.10),
+            (4, _) => finish(SLATE[0], 0.33, 0.11),
+            (5.., 7) => shard(2),
+            _ => finish(SLATE[2], 0.44, 0.12),
         }
     })
 }
 
 pub(super) fn rune() -> Art {
-    // Stepped compass needle with brass shoulders and a floating central
-    // spark. Incised channels have a blue edge even on the unlit faces.
-    const NEEDLE: [&[u8; 8]; 16] = [
-        b"|..==..|",
-        b"|:.=+.:|",
-        b"|+.==.+|",
-        b"|.++++.|",
-        b"|..++..|",
-        b"|..::..|",
-        b"b..==..b",
-        b"|.+=+:.|",
-        b"|+=..=+|",
-        b"|+.*#.+|",
-        b"|:+..+:|",
-        b"b.:++:.b",
-        b"|..=+..|",
-        b"|b.==.b|",
-        b"b..==..b",
-        b"|..==..|",
+    // Two open kites frame the shaft. Its bright spine crosses the join
+    // unbroken, with one pair of brass fins either side of the compass.
+    const NEEDLE: [&[u8; 16]; 16] = [
+        b"......2332......",
+        b"......2332......",
+        b"bb....2332....bb",
+        b"..bb..2442..bb..",
+        b"....bb2442bb....",
+        b"......2332......",
+        b"......2332......",
+        b"....233..332....",
+        b"..233..44..332..",
+        b"..23..4554..32..",
+        b"....23.44.32....",
+        b"......2332......",
+        b"......2332......",
+        b"....bb2442bb....",
+        b"..bb..2442..bb..",
+        b"......2332......",
     ];
     detail(|x, y| {
-        let (u, v) = (x / 2, y / 2);
-        let lit = (x + y) % 2 == 0;
-        if !(4..12).contains(&u) {
-            return match edge(u) {
-                0 => ink(SLATE[1]),
-                1 => ink(SLATE[3]),
-                2 if edge(v) == 2 => metal(BRASS[3]),
-                2 => ink(SLATE[2]),
-                _ => recess(SLATE[0]),
-            };
+        if (8..24).contains(&x) {
+            let code = NEEDLE[(y / 2) as usize][(x - 8) as usize];
+            match code {
+                b'b' => return finish(BRASS[3], 0.47, 0.29),
+                b'2'..=b'5' => return shard((code - b'0') as usize),
+                _ => {}
+            }
         }
-        match NEEDLE[v as usize][u as usize - 4] {
-            b'|' => finish(
-                SLATE[match x {
-                    8 => 4,
-                    9 => 3,
-                    22 => 2,
-                    _ => 1,
-                }],
-                if x == 9 || x == 22 { 0.54 } else { 0.41 },
-                0.28,
-            ),
-            b'b' => stud(&BRASS, x, y),
-            b':' => shard(1),
-            b'+' => shard(3),
-            b'=' => shard(if x == 15 || x == 16 { 4 } else { 2 }),
-            b'*' => shard(5),
-            b'#' => shard(if lit { 4 } else { 3 }),
-            _ => recess(SLATE[if (u == 5 || u == 10) && v % 5 < 3 { 2 } else { 1 }]),
-        }
+        let i = match (x, y) {
+            (8..=9, 12..=17) => 4,
+            (8..=9, _) | (10..=11, 0..=4 | 20..=25) => 3,
+            (22..=23, _) => 1,
+            (10..=21, _) => 0,
+            (5..=7 | 24..=26, _) => 1,
+            (2..=4, 6..=21) => 3,
+            _ => 2,
+        };
+        finish(SLATE[i], if i == 0 { 0.34 } else { 0.46 }, 0.12)
     })
 }
 
 pub(super) fn crown() -> Art {
-    // Side facets taper into the setting. The top cap samples x,y in 6..10.
+    // The thin profile needs a luminous plane and shaded return even
+    // where it narrows into the brass claws. The cap uses x,y in 12..20.
     const PRISM: [&[u8; 8]; 12] = [
-        b"35444321",
-        b"24543211",
-        b"24432110",
-        b"25432110",
-        b"25432101",
-        b"24432101",
-        b"23432112",
-        b"13432223",
-        b"12433332",
-        b"11244321",
-        b"b112211b",
+        b"34554421",
+        b"34554321",
+        b"34443211",
+        b"34443211",
+        b"24443211",
+        b"24432111",
+        b"24432112",
+        b"14432223",
+        b"13443332",
+        b"12344321",
+        b"b122221b",
         b"bb1111bb",
     ];
     detail(|x, y| {
         if (12..20).contains(&x) && y < 12 {
-            let code = PRISM[y as usize][x as usize - 12];
+            let code = PRISM[y as usize][(x - 12) as usize];
             if code == b'b' {
-                return metal(BRASS[if y == 10 { 4 } else { 2 }]);
+                return finish(BRASS[if y == 10 { 3 } else { 2 }], 0.50, 0.33);
             }
             return shard((code - b'0') as usize);
         }
         let (u, v) = (edge(x / 2), edge(y / 2));
         let i = match (u.min(v), u.max(v)) {
             (7, _) => 5,
-            (6, 7) => 4,
+            (6, 7) if x + y < 31 => 4,
             (6, _) => 3,
-            (_, 7) => 3,
-            _ if x + y < 26 => 2,
+            _ if x + y < 31 => 2,
             _ => 1,
         };
         shard(i)

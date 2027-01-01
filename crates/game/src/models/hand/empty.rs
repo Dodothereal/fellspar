@@ -1,5 +1,6 @@
 //! The unarmed model is only used when the selected slot is empty.
 use super::{PX, Skin, Stage, rgb, rx, rz, sk};
+use crate::paint::items::{BRASS, HIDE};
 use glam::{Quat, Vec3, vec3};
 
 const SKIN: u32 = 0xEFA27D;
@@ -20,12 +21,12 @@ fn sleeve(s: &mut Stage, wrist: Vec3, roll: f32) {
         // Rolled cloth, a dark leather binding and its brass clasp.
         let len = arm.length();
         s.cube(vec3(0.0, 0.0, (len + 7.0) * 0.5) * PX, vec3(11.0, 11.0, len - 7.0) * PX, sk(Skin::Pelt), rgb(0x39747B));
-        piece(s, vec3(0.0, 0.0, 7.8), vec3(11.6, 11.6, 5.4), 0x543039);
-        piece(s, vec3(0.0, 0.0, 7.5), vec3(11.8, 11.8, 3.0), 0x955337);
-        piece(s, vec3(0.0, 6.0, 7.5), vec3(2.6, 0.75, 2.6), 0xD18A45);
-        piece(s, vec3(0.0, 6.4, 7.5), vec3(1.4, 0.30, 1.4), 0xFFCF75);
-        piece(s, vec3(-6.0, 0.0, 7.5), vec3(0.6, 3.0, 3.0), 0xE7A54B);
-        piece(s, vec3(-6.4, 0.0, 7.5), vec3(0.3, 1.3, 1.3), 0xFFE599);
+        piece(s, vec3(0.0, 0.0, 7.8), vec3(11.6, 11.6, 5.4), HIDE.colors[1]);
+        piece(s, vec3(0.0, 0.0, 7.5), vec3(11.8, 11.8, 3.0), HIDE.colors[3]);
+        piece(s, vec3(0.0, 6.0, 7.5), vec3(2.6, 0.75, 2.6), BRASS.colors[3]);
+        piece(s, vec3(0.0, 6.4, 7.5), vec3(1.4, 0.30, 1.4), BRASS.colors[4]);
+        piece(s, vec3(-6.0, 0.0, 7.5), vec3(0.6, 3.0, 3.0), BRASS.colors[3]);
+        piece(s, vec3(-6.4, 0.0, 7.5), vec3(0.3, 1.3, 1.3), BRASS.colors[5]);
     });
 }
 

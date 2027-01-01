@@ -1,37 +1,38 @@
 //! Furniture drawn to the actual crops used by the block models.
 
-use super::super::brush::{blend, tone};
+use super::super::brush::blend;
 use super::*;
 
-// Warm grain running the length of the shorter planks used for furniture.
+// A curl of heartwood and two lengths of open grain on each short board.
 // The same strokes run vertically down a door and across a box lid.
 pub(super) fn sawn(x: i32, y: i32, shade: usize) -> Px {
-    let u = (x + [0, 7, 18, 12][(y / 8) as usize]) & 31;
-    match (u, y % 8) {
-        (4..=10, 3) | (11..=14, 2) | (25..=29, 5) => finish(OAK[shade - 1], 0.38, 0.12),
-        (5..=8, 4) | (11..=13, 3) | (21..=25, 6) => finish(OAK[shade + 1], 0.49, 0.24),
-        (16..=21, 1..=2) | (14..=17, 3) => Px::new(blend(hex(OAK[shade]), hex(OAK[shade + 1]), 0.48), 0.48).gloss(0.20),
-        _ => finish(OAK[shade], 0.45, 0.16),
-    }
+    let u = (x + [0, 9, 21, 14][(y / 8) as usize]) & 31;
+    let (to, amount, h) = match (u, y % 8) {
+        (3..=10, 4) | (10..=14, 3) | (14..=16, 2) | (22..=27, 5) => (shade - 1, 0.39, 0.417),
+        (6..=9, 3) | (10..=13, 2) | (17..=23, 1..=2) => (shade + 1, 0.34, 0.448),
+        _ => return finish(OAK[shade], 0.44, 0.10),
+    };
+    Px::new(blend(hex(OAK[shade]), hex(OAK[to]), amount), h).gloss(0.10)
 }
 
 pub(super) fn bench_top() -> Art {
-    // A forged mallet, red handle and steel try square on a scored worktop.
+    // Steel mallet with a lacquered handle, and an iron try square. A
+    // short cast shadow grounds both tools without tracing every edge.
     const TOOLS: [&[u8; 16]; 16] = [
         b"................",
         b"................",
-        b".....##.....###.",
-        b"....#WS#....#S#.",
-        b"....#SHS#...#H#.",
-        b".....#SHS#..#S#.",
-        b"......#SHW#.#H#.",
-        b".....#r#HS#.#S#.",
-        b"....#rrk##..#H#.",
-        b"...#rrk#....#S#.",
-        b"..#rrk#.....#H#.",
-        b"..#ok#..#####S#.",
-        b"...##...#WHSHS#.",
-        b"........#######.",
+        b".....HH.....HS..",
+        b"....HHhH....HS..",
+        b"....SshhH...HS..",
+        b".....SsshH..HS..",
+        b"......SshH..HS..",
+        b".....BrSs...HS..",
+        b"....Rrk.....HS..",
+        b"...Rrk......HS..",
+        b"..Rrk.......HS..",
+        b"..Bk....hhhhhh..",
+        b"........SSSSSS..",
+        b"................",
         b"................",
         b"................",
     ];
@@ -39,100 +40,108 @@ pub(super) fn bench_top() -> Art {
         let (u, v) = (x / 2, y / 2);
         let d = edge(u).min(edge(v));
         match TOOLS[v as usize][u as usize] {
-            b'#' => recess(IRON[0]),
-            b'W' => finish(IRON[5], 0.66, 0.75),
-            b'S' => finish(IRON[4], 0.61, 0.66),
-            b'H' => finish(IRON[3], 0.53, 0.58),
-            b'r' => finish(0xBE492C, 0.59, 0.19),
-            b'k' => finish(0x792D26, 0.49, 0.14),
-            b'o' => stud(&BRASS, x, y),
-            _ if edge(u) == 1 && edge(v) == 1 => stud(&IRON, x, y),
-            _ if d == 0 => ink(OAK[if x + y < 31 { 2 } else { 1 }]),
-            _ if y % 8 == 7 => recess(OAK[2]),
-            _ if y % 8 == 0 || (v == 14 && x % 4 == 2) => ink(OAK[5]),
-            _ => sawn(x, y, 4),
+            b'H' => finish(IRON[4], 0.54, 0.36),
+            b'h' => finish(IRON[3], 0.53, 0.35),
+            b'S' => finish(IRON[1], 0.47, 0.27),
+            b's' => finish(IRON[2], 0.51, 0.30),
+            b'R' => finish(0xA94E39, 0.51, 0.14),
+            b'r' => finish(0x7B372C, 0.50, 0.13),
+            b'k' => finish(0x552F2A, 0.48, 0.10),
+            b'B' => finish(BRASS[3], 0.51, 0.29),
+            _ if x > 0 && y > 0 && TOOLS[((y - 1) / 2) as usize][((x - 1) / 2) as usize] != b'.' => ink(OAK[1]),
+            _ if edge(u) == 1 && edge(v) == 1 => finish(IRON[2], 0.46, 0.26),
+            _ if d == 0 => finish(OAK[2], 0.40, 0.09),
+            _ if y % 8 == 7 => finish(OAK[2], 0.37, 0.08),
+            _ if matches!((x, y), (11..=14, 21) | (13..=16, 20) | (17..=20, 19)) => finish(OAK[4], 0.41, 0.10),
+            _ => sawn(x, y, 3),
         }
     })
 }
 
 pub(super) fn bench_side() -> Art {
     detail(|x, y| {
-        let u = edge(x / 2);
+        let u = x.min(31 - x);
         if y < 8 {
-            return match y {
-                0 => ink(OAK[5]),
-                7 => recess(OAK[0]),
-                1..=6 if u < 2 => metal(IRON[if y == 1 || x % 4 == 1 { 3 } else { 1 }]),
-                2 | 3 if u == 2 => stud(&BRASS, x, y),
-                1..=4 if x % 4 == 0 && u > 2 => ink(OAK[1]),
-                1..=2 if x % 2 == 0 && u > 2 => ink(OAK[2]),
-                1..=4 => ink(OAK[4]),
-                _ => ink(OAK[2]),
+            // A measuring rule cut into the apron, between two iron ends.
+            return match (u, y) {
+                (0..=3, 0..=5) => finish(IRON[if y < 2 { 3 } else { 1 }], 0.47, 0.29),
+                (4..=5, 2 | 3) => finish(BRASS[3], 0.48, 0.31),
+                (_, 0) => ink(OAK[4]),
+                (_, 6..=7) => finish(OAK[1], 0.36, 0.08),
+                (_, 1..=4) if x % 8 == 0 => ink(OAK[1]),
+                (_, 1..=2) if x % 4 == 0 => ink(OAK[2]),
+                _ => sawn(x, y, 3),
             };
         }
-        // Only the four corner squares survive below the worktop.
+        // Only the corner eight-pixel squares survive below the worktop.
         match (x % 8, y) {
-            (3..=4, 25..=26) => stud(&BRASS, x - 1, y - 1),
-            (_, 24) => finish(IRON[4], 0.56, 0.71),
-            (_, 25..=27) => finish(IRON[2], 0.58, 0.49),
-            (_, 28) => recess(IRON[0]),
-            (_, 8..=9 | 31) | (7, _) => recess(OAK[0]),
-            (0, _) => ink(OAK[4]),
-            (1..=2, 10..=18) | (4, 20..=23) => ink(OAK[3]),
-            (6, _) => ink(OAK[1]),
+            (3..=4, 25..=26) => finish(BRASS[3], 0.51, 0.29),
+            (_, 24) => finish(IRON[3], 0.49, 0.30),
+            (_, 25..=27) => finish(IRON[2], 0.48, 0.25),
+            (_, 28) => finish(IRON[1], 0.42, 0.18),
+            (_, 8..=9 | 31) | (6..=7, _) => finish(OAK[1], 0.39, 0.08),
+            (0..=1, 10..=20) => ink(OAK[3]),
             _ => sawn(y, x, 2),
         }
     })
 }
 
-// A firebrick dome with pale refractory voussoirs, a soot-dark arch and
-// deep-set grate. The lit version changes only the firebox and bounced light.
+// The refractory arch stands just proud of the shared firebricks.
+// Changing the fire lights the grate and sill without moving their relief.
 pub(super) fn kiln_front(lit: bool) -> Art {
     const ARCH: [&[u8; 16]; 16] = [
         b"................",
-        b"......kkkk......",
-        b"....kkSSSSkk....",
-        b"...kWWKwwKWWk...",
-        b"..kWKSksskSKWk..",
-        b"..kSkkaaaakkSk..",
-        b".kWKkaaaaaakKWk.",
-        b".kSkaaaaaaaakSk.",
-        b".kkkaaaaaaaakkk.",
-        b".kWkaaaaaaaakWk.",
-        b".kSkaaaaaaaakSk.",
-        b".kskggggggggksk.",
-        b".kWWWWWWWWWWWwk.",
-        b".kSSSSSSSSSSSsk.",
-        b"..kkkkkkkkkkkk..",
+        b"......MMMM......",
+        b"....MMkkKKMM....",
+        b"...MkkWKKWkkM...",
+        b"..MkKSmmmmSKkM..",
+        b"..kkmmaaaammkk..",
+        b"..KmaaaaaaaamK..",
+        b"..kmaaaaaaaamk..",
+        b"..smaaaaaaaams..",
+        b"..KmaaaaaaaamK..",
+        b"..kmaaaaaaaamk..",
+        b"..smggggggggms..",
+        b".MkkkkkkkkkkkkM.",
+        b"..SSSSSSSSSSSS..",
+        b"...MMMMMMMMMM...",
         b"................",
     ];
-    const FLAME: [&[u8; 8]; 6] = [b"....r...", b".r..o..r", b".o.ryr..", b"royoyyor", b"oyyyyoyo", b"ywyywwyy"];
+    const FLAME: [&[u8; 8]; 6] = [
+        b".....r..",
+        b"....or..",
+        b".r.roy..",
+        b".o.oyyor",
+        b"rooyywyo",
+        b"oyywwyyo",
+    ];
     detail(|x, y| {
         let (u, v) = (x as usize / 2, y as usize / 2);
         match ARCH[v][u] {
-            b'k' => recess(0x352031),
-            b'W' => finish(if lit && v == 12 { 0xFFD593 } else { 0xF5D29B }, 0.60, 0.21),
-            b'w' => finish(0xFFEBB8, 0.55, 0.24),
-            b'K' => finish(0x815042, 0.32, 0.12),
-            b'S' => finish(0xC8956C, 0.53, 0.17),
-            b's' => finish(0xA36855, 0.40, 0.13),
-            b'g' if x % 4 < 2 => metal(IRON[if y == 22 { 3 } else { 1 }]),
-            b'g' if lit => recess(0xFF812C).glow(0.82),
-            b'a' if lit => {
-                let (c, glow) = match FLAME[v - 5][u - 4] {
-                    b'r' => (0xDA391B, 0.57),
-                    b'o' => (0xFF791B, 0.87),
-                    b'y' => (0xFFCA35, 0.96),
-                    b'w' => (0xFFF9B2, 1.0),
-                    _ => (0x6C2022, 0.18),
+            b'M' => finish(0x714338, 0.35, 0.06),
+            b'm' => finish(if lit && v >= 8 { 0x8B4931 } else { 0x47312D }, 0.32, 0.06),
+            b'W' => finish(0xD6B38B, 0.51, 0.08),
+            b'K' => finish(0xC7A17A, 0.49, 0.07),
+            b'k' => finish(if lit && v == 12 { 0xD99B60 } else { 0xB48D6D }, 0.47, 0.07),
+            b'S' => finish(0x9B735B, 0.43, 0.06),
+            b's' => finish(0x875D49, 0.39, 0.05),
+            b'g' if x % 4 < 2 => finish(IRON[if y == 22 { 2 } else { 1 }], 0.38, 0.20),
+            b'g' => finish(if lit { 0xC16132 } else { 0x33272A }, 0.27, 0.06).glow(if lit { 0.60 } else { 0.0 }),
+            b'a' => {
+                let (c, glow) = if lit {
+                    match FLAME[v - 5][u - 4] {
+                        b'r' => (0xAC472B, 0.37),
+                        b'o' => (0xD97532, 0.63),
+                        b'y' => (0xECAB4C, 0.78),
+                        b'w' => (0xF5D888, 0.91),
+                        _ => (0x572B27, 0.12),
+                    }
+                } else {
+                    let ash = matches!((u, v), (4..=6, 10) | (6..=8, 9) | (8..=10, 10));
+                    (if ash { 0x514041 } else { 0x2A2226 }, 0.0)
                 };
-                recess(c).glow(glow)
+                finish(c, 0.27, 0.06).glow(glow)
             }
-            b'a' if v >= 9 => {
-                let ash = ((u + v) % 3 == 0) || (v == 10 && u % 3 == 0);
-                recess(if ash { 0x51404A } else { 0x2F2431 })
-            }
-            b'a' | b'g' => recess(0x170F1D),
             _ => stone::brick(Tex::KilnSide, x, y),
         }
     })
@@ -141,15 +150,13 @@ pub(super) fn kiln_front(lit: bool) -> Art {
 pub(super) fn kiln_top() -> Art {
     detail(|x, y| {
         let (u, v) = (edge(x / 2), edge(y / 2));
-        let lit = x + y < 31;
-        let ring = u.min(v).min((u + v) / 2 - 1);
-        match ring {
-            2 => recess(0x552432),
-            3 if u == v => recess(0x815042),
-            3 => finish(if lit { 0xF5D29B } else { 0xC8956C }, 0.54, 0.16),
-            4 => metal(IRON[if lit { 3 } else { 1 }]),
-            5 => recess(0x362133),
-            6.. => finish(0x170F1D, 0.10, 0.05),
+        let (d, r) = (u.min(v), u + v);
+        match (d, r) {
+            (5.., 11..) => finish(0x292326, 0.25, 0.04),
+            (4.., 9..) => finish(0x503B37, 0.33, 0.07),
+            (3.., 8..) if u == v => finish(0x825A48, 0.39, 0.06),
+            (3.., 7..) => finish(if x + y < 31 { 0xC39B76 } else { 0xA97E60 }, 0.48, 0.07),
+            (2.., 6..) => finish(0x744C3C, 0.37, 0.07),
             _ => stone::brick(Tex::KilnSide, x, y),
         }
     })
@@ -157,195 +164,216 @@ pub(super) fn kiln_top() -> Art {
 
 pub(super) fn anvil(top: bool) -> Art {
     detail(|x, y| {
-        let u = edge(x / 2);
         if top {
-            // Strike face spans the middle eight rows or columns.
-            let v = edge(y / 2);
+            // The strike face runs down the middle sixteen rows or columns.
+            // One hardy hole survives either crop. Only its lower lip and
+            // the few peened facets on the face catch a sharp reflection.
             return match (x, y) {
-                (4..=7, 14..=17) | (14..=17, 4..=7) => finish(IRON[0], 0.12, 0.13),
-                (4..=8, 18) | (8, 14..=17) | (18, 4..=8) | (14..=17, 8) => finish(IRON[4], 0.43, 0.68),
-                (11..=14, 17) | (15..=16, 16) | (19..=20, 13) => finish(IRON[5], 0.54, 0.84),
-                (10..=13, 16) | (14..=15, 15) | (18..=19, 12) | (23..=25, 19) => finish(IRON[2], 0.46, 0.43),
-                _ if u.min(v) == 0 => finish(IRON[2], 0.38, 0.47),
-                _ if x + y < 22 || (29..=31).contains(&(x + y)) => finish(IRON[4], 0.56, 0.76),
-                _ if x + y > 45 => finish(IRON[2], 0.50, 0.47),
-                _ => metal(IRON[3]),
+                (4..=7, 14..=17) | (14..=17, 4..=7) => finish(IRON[0], 0.30, 0.14),
+                (4..=8, 18) | (8, 14..=17) | (14..=17, 8) | (18, 4..=8) => finish(IRON[4], 0.46, 0.33),
+                (11..=14, 17) | (15..=17, 16) | (21..=23, 12) => finish(IRON[4], 0.45, 0.39),
+                (11..=14, 16) | (15..=17, 15) | (20..=22, 11) => finish(IRON[2], 0.42, 0.28),
+                (0..=1 | 30..=31, _) | (_, 0..=1 | 30..=31) => finish(IRON[2], 0.42, 0.26),
+                (2..=10, 9..=11) | (4..=11, 12..=13) | (9..=14, 10..=11) => finish(0x999F9E, 0.47, 0.36),
+                _ if x + y >= 45 => finish(0x72787B, 0.46, 0.30),
+                _ => finish(IRON[3], 0.46, 0.34),
             };
         }
         let i = match y {
-            0..=1 => 5,
-            2..=3 => 4,
-            4..=8 | 24..=25 => 3,
-            9..=10 | 26..=29 => 2,
-            14..=21 if u == 5 || u == 7 => 2,
-            11 | 12 | 31 => 0,
+            0..=1 if (9..=12).contains(&x) => 3,
+            0..=1 => 4,
+            2..=6 | 24..=25 => 3,
+            7..=9 | 26..=29 => 2,
+            11..=13 | 31 => 0,
+            15..=21 if (12..=15).contains(&x) => 2,
             _ => 1,
         };
-        let nick = matches!((x, y), (9..=11, 1..=2) | (21..=22, 6) | (17..=21, 25));
-        if nick {
-            return finish(IRON[i - 1], 0.41, 0.44);
-        }
-        finish(IRON[i], [0.23, 0.32, 0.41, 0.51, 0.57, 0.54][i], 0.37 + 0.07 * i as f32)
+        finish(IRON[i], [0.34, 0.38, 0.43, 0.46, 0.49][i], [0.12, 0.17, 0.22, 0.30, 0.37][i])
     })
 }
 
 pub(super) fn coffer(t: Tex) -> Art {
-    // The proud lid exposes rows 2..6 around all four edges. Its two iron
-    // bands align with those on the inset body (columns 2..14, rows 6..16).
-    const LOCK: [&[u8; 6]; 6] = [b"######", b"#WWWH#", b"#Y##Y#", b"#Y##Y#", b"#hYyh#", b".####."];
+    // The proud lid uses rows 4..12 around all four edges. Its straps
+    // continue down the inset body at x=6..10 and x=22..26.
+    const LOCK: [&[u8; 6]; 6] = [b"..yy..", b".HYYH.", b"hY##Yh", b"hY##Yh", b".y##y.", b".hhhh."];
     detail(|x, y| {
         let (u, v) = (x / 2, y / 2);
         let a = edge(u);
         let lid = t == Tex::CofferTop;
         if t == Tex::CofferFront && (5..11).contains(&u) && (6..12).contains(&v) {
             match LOCK[(v - 6) as usize][(u - 5) as usize] {
-                b'#' => return recess(IRON[0]),
-                b'W' => return metal(BRASS[5]),
-                b'H' => return metal(BRASS[4]),
-                b'Y' => return metal(BRASS[3]),
-                b'y' => return metal(BRASS[2]),
-                b'h' => return metal(BRASS[1]),
+                b'H' => return finish(BRASS[4], 0.53, 0.30),
+                b'Y' => return finish(BRASS[4], 0.52, 0.35),
+                b'y' => return finish(BRASS[3], 0.49, 0.29),
+                b'h' => return finish(BRASS[1], 0.47, 0.26),
+                b'#' => return finish(IRON[0], 0.32, 0.11),
                 _ => {}
             }
         }
-        if lid && (7..=8).contains(&u) && edge(v) == 5 {
-            return finish(BRASS[if y % 2 == 0 { 4 } else { 2 }], 0.64, 0.65);
+        if lid && (7..=8).contains(&u) && v == 5 {
+            return finish(BRASS[3], 0.50, 0.30);
         }
         if a == 3 || a == 4 {
             return match (x % 8, v) {
-                (0 | 7, 3 | 7 | 13) => stud(&BRASS, x + 1, y),
-                (_, 5 | 15) => finish(IRON[0], 0.33, 0.26),
-                (6, _) => finish(IRON[if y < 9 { 4 } else { 3 }], 0.50, 0.66),
-                (1, _) => finish(IRON[1], 0.40, 0.37),
-                (7, _) => metal(IRON[3]),
-                _ => metal(IRON[2]),
+                (0 | 7, 3 | 13) => finish(BRASS[3], 0.52, 0.31),
+                (_, 15) => finish(IRON[0], 0.39, 0.18),
+                (6, _) => finish(IRON[3], 0.49, 0.31),
+                (1, _) => finish(IRON[1], 0.45, 0.22),
+                _ => finish(IRON[2], 0.48, 0.28),
             };
         }
         if lid {
-            match v {
-                0 | 5 | 15 => recess(OAK[0]),
-                2 | 14 => ink(OAK[4]),
-                4 | 12 => ink(OAK[2]),
-                _ if a == 0 => ink(OAK[1]),
-                _ if y % 8 == 7 => recess(OAK[1]),
-                _ => sawn(x, y, if (u + v * 3) % 8 < 3 { 4 } else { 3 }),
+            match y {
+                0..=1 | 11 | 30..=31 => finish(OAK[1], 0.37, 0.08),
+                4..=5 => ink(OAK[4]),
+                10 | 21 => finish(OAK[2], 0.39, 0.08),
+                _ if a == 0 => ink(OAK[2]),
+                _ => sawn(x, y, 3),
             }
         } else {
-            match v {
-                6 | 15 => recess(OAK[0]),
-                14 => metal(IRON[1]),
+            match y {
+                12..=13 | 30..=31 => finish(OAK[0], 0.36, 0.07),
+                28..=29 => finish(IRON[1], 0.46, 0.23),
+                21 => finish(OAK[1], 0.39, 0.08),
                 _ if a <= 2 => ink(OAK[1]),
-                _ if y % 8 == 4 => recess(OAK[1]),
-                _ if y % 8 == 5 => ink(OAK[4]),
-                _ => sawn(x, y, if (u + v * 4) % 7 < 2 { 2 } else { 3 }),
+                _ => sawn(x, y, if y < 21 { 3 } else { 2 }),
             }
         }
     })
 }
 
 pub(super) fn bedroll(top: bool) -> Art {
-    detail(|u, v| {
-        let (x, y) = (u / 2, v / 2);
-        let a = edge(x);
-        let fold = (x + 2) % 6;
-        let zig = fold.min(5 - fold);
-        let hem = if top { a == 2 || y == 15 } else { y == 15 };
-        let shade = match (y, top) {
-            _ if hem => 0x632538,
-            (3 | 13, true) => 0xED9950,
-            (12..=14, false) if x % 4 == 2 => 0xF5C282,
-            _ if top && y == 8 + zig => 0xFFE2A4,
-            _ if top && (y == 7 + zig || y == 9 + zig) => 0x8B2C40,
-            _ if a == 3 || y == 12 || x % 5 == 0 => 0xDD554A,
-            _ => 0xB73542,
-        };
-        let embroidered = top && (y == 8 + zig || y == 3 || y == 13);
-        let (k, h) = if hem {
-            if u % 4 < 2 && y == 15 { (1.24, 0.39) } else { (0.90, 0.32) }
-        } else if embroidered {
-            if v % 2 == 0 { (1.07, 0.57) } else { (0.94, 0.52) }
-        } else {
-            match (x, y) {
-                (3..=4, 4..=8) | (9..=10, 10..=12) | (6, 12..=14) => (1.08, 0.53),
-                (5, 5..=7) | (11, 9..=12) | (12, 12..=14) => (0.84, 0.37),
-                _ => (1.0, 0.46),
+    // A single woven lozenge survives the pillow on any of the four ends.
+    // The side has just eight pixels of folded wool and stitched binding.
+    const WOOL: [u32; 5] = [0x62343C, 0x833D42, 0xA14B49, 0xB35C52, 0xBE6C5B];
+    detail(|x, y| {
+        let (u, v) = (edge(x / 2), edge(y / 2));
+        if top {
+            let r = 14 - u - v;
+            if r == 3 || (u == 7 && v == 7) {
+                return finish(if r == 3 { 0xCC935F } else { 0xE2B77B }, 0.46, 0.03);
             }
+            if (u == 7 && v == 3) || (v == 7 && u == 3) {
+                return finish(0xC87D5B, 0.45, 0.03);
+            }
+            let i = match (u, v) {
+                (2, _) | (_, 0) => 0,
+                (3, _) | (_, 1) => 1,
+                (_, 2) => 4,
+                _ if r <= 2 => 1,
+                _ if matches!((x, y), (8..=10, 6..=11) | (19..=23, 21..=25) | (12..=15, 23..=25)) => 3,
+                _ => 2,
+            };
+            return finish(WOOL[i], [0.37, 0.40, 0.44, 0.47, 0.45][i], 0.025);
+        }
+        let i = match (x, y) {
+            (_, 30..=31) => 0,
+            (5..=7 | 24..=26, 24..=29) => 1,
+            (_, 25..=26) => 3,
+            (_, 29) => 1,
+            _ => 2,
         };
-        Px::new(tone(hex(shade), k), h).gloss(0.03)
+        finish(WOOL[i], 0.38 + 0.025 * i as f32, 0.025)
     })
 }
 
 pub(super) fn loom() -> Art {
     detail(|x, y| {
-        let (u, v) = (x / 2, y / 2);
-        let a = edge(u);
-        let zig = (a - 2) % 4;
-        match (a, v) {
-            (1, 1 | 14) => stud(&BRASS, x, y),
-            (0, _) | (_, 0 | 15) => finish(OAK[1], 0.29, 0.13),
-            (1, _) => sawn(y, x, 4),
-            (_, 1 | 14) => sawn(x, y, 4),
-            (_, 2) if x % 3 != 1 => ink(0xB59468),
-            (_, 2..=6) => match x % 3 {
-                0 => ink(0xF8E8B3),
-                1 => ink(0xB99476),
-                _ => recess(0x462637),
-            },
-            (3..=4, 7) => finish(OAK[5], 0.62, 0.27),
-            (5.., 7) => finish(0xE98643, 0.60, 0.24),
-            (_, 7..=8) => ink(OAK[2]),
-            (_, 9 | 13) => ink(0xF2AA40),
-            _ if v == 10 + zig.min(4 - zig) => finish(0xFFE7AF, 0.48, 0.06),
-            _ if x % 2 == 1 => finish(0x22666B, 0.33, 0.04),
-            _ => finish(0x43A699, 0.38, 0.04),
+        let u = x.min(31 - x);
+        match (u, y) {
+            (2..=3, 2..=3 | 28..=29) => finish(BRASS[3], 0.50, 0.30),
+            (0..=1, _) | (_, 0..=1 | 30..=31) => finish(OAK[1], 0.40, 0.09),
+            (2..=3, _) => sawn(y, x, 3),
+            (_, 2..=3 | 28..=29) => sawn(x, y, 3),
+            // Six paired bundles of linen drawn over a dark walnut beam.
+            (_, 4..=13) => {
+                let p = match x % 4 {
+                    1..=2 if y == 4 || y >= 12 => 0xAD8963,
+                    1 => 0xD6BF94,
+                    2 => 0xC5AC83,
+                    _ => 0x644739,
+                };
+                finish(p, 0.39, 0.04)
+            }
+            // A shuttle wound with red yarn rests above the woven cloth.
+            (12.., 14..=16) => finish(0xAB5140, 0.51, 0.06),
+            (8.., 14..=15) => finish(OAK[4], 0.51, 0.13),
+            (_, 14..=17) => finish(OAK[2], 0.46, 0.12),
+            (_, 18..=19 | 26..=27) => finish(0x376663, 0.40, 0.03),
+            _ => {
+                let step = (u / 2 - 2) % 4;
+                let row = y / 2 - 10;
+                let c = if row == step.min(4 - step) { 0xD3AD70 } else { 0x508781 };
+                finish(c, 0.43, 0.03)
+            }
         }
     })
 }
 
 pub(super) fn wick() -> Art {
-    // Floor-mounted wicks sample rows 6..16. Wall mounts sample 2..12.
-    // The top face of a standing wick takes its flame from the central 4x4.
-    tile(|x, y| {
-        let centre = edge(x) == 7;
-        match y {
-            0..=7 => finish(if centre { 0xFFF9CA } else { 0xFFC040 }, 0.47, 0.32).glow(0.94),
-            8..=9 => finish(if centre { 0xFFAE2A } else { 0xFA681D }, 0.37, 0.23).glow(0.77),
-            10 => metal(BRASS[if x % 4 == 3 { 4 } else { 3 }]),
-            11 => finish(IRON[1], 0.41, 0.49),
-            12..=14 => finish(OAK[if x % 4 == 2 { 4 } else { 2 }], 0.47, 0.16),
+    // At either mounting height the flame crosses the middle of the
+    // stick. Wall brackets can also sample the outermost eight columns.
+    detail(|x, y| {
+        let u = if (12..20).contains(&x) { x - 12 } else { x % 8 };
+        let a = u.min(7 - u);
+        match (a, y) {
+            (3, 8..=16) | (2, 12..=15) => finish(0xF5D798, 0.46, 0.10).glow(0.90),
+            (1.., 6..=17) => finish(0xEEAF54, 0.44, 0.09).glow(0.76),
+            (_, 0..=19) => finish(0xD47635, 0.42, 0.08).glow(0.54),
+            (_, 20..=21) => finish(BRASS[if u < 3 { 4 } else { 3 }], 0.50, 0.30),
+            (_, 22..=23) => finish(IRON[1], 0.43, 0.20),
+            (_, 24..=29) => sawn(y, x, if u < 3 { 3 } else { 2 }),
             _ => ink(OAK[1]),
         }
     })
 }
 
 pub(super) fn lantern(shade: u32, light: u32, core: u32) -> Art {
-    detail(|u, v| {
-        let (x, y) = (u / 2, v / 2);
-        // The two mounting heights overlap in rows 6..12. Keep the hanging
-        // and standing versions equally bright without moving the glow.
-        let a = edge(x);
-        let (pigment, glow, gloss) = match (a, y) {
-            (4, _) | (_, 2 | 15) => {
-                let i = match (u, v) {
-                    (8 | 22, 8..=11 | 24..=26) | (_, 4) => 4,
-                    (8, _) | (_, 30) => 2,
-                    (22, _) => 1,
-                    _ => 0,
+    // Both mounts show the same central window. Choose the cut by the
+    // hue of the glass so the four lamps also read by shape in the dark.
+    let [r, g, b] = hex(light);
+    let pane = if g > r && g > b {
+        // Fen leaf
+        [b"001111", b"012332", b"123432", b"134321", b"132210", b"111000"]
+    } else if b > r {
+        // Tide crest
+        [b"001110", b"012321", b"123223", b"334433", b"223321", b"011110"]
+    } else if b > g {
+        // Rose petals
+        [b"011110", b"132231", b"233332", b"134431", b"013310", b"001100"]
+    } else {
+        // Amber flame
+        [b"001200", b"012310", b"013321", b"123432", b"124431", b"012210"]
+    };
+    let glass = [
+        hex(shade),
+        blend(hex(shade), hex(light), 0.45),
+        hex(light),
+        blend(hex(light), hex(core), 0.36),
+        hex(core),
+    ];
+    detail(|x, y| {
+        let u = x.min(31 - x);
+        let v = y.min(35 - y);
+        let i = match (u, v) {
+            (8..=9, _) | (_, 4..=5) => {
+                let f = match (x, y) {
+                    (8, 8..=15) | (_, 4 | 30) => 3,
+                    (8..=9, _) | (_, 5) => 2,
+                    _ => 1,
                 };
-                return finish(IRON[i], 0.53 + 0.02 * i as f32, 0.52);
+                return finish(IRON[f], 0.49, 0.31);
             }
-            (5, 6 | 11) | (7, 3 | 14) => return stud(&BRASS, u, v),
-            (7, 7..=10) | (6, 8..=9) => (core, 0.96, 0.72),
-            (5.., 7..=10) | (6.., 4..=13) => (light, 0.77, 0.68),
-            _ => (shade, 0.46, 0.60),
+            (10 | 11, 10..=11) | (14.., 6..=7) => return finish(BRASS[3], 0.52, 0.32),
+            // These rails meet the top of the standing body and the
+            // bottom of the hanging body, closing the glass on both.
+            (10.., 12) => return finish(IRON[1], 0.47, 0.27),
+            (10.., 13..) => (pane[((y - 12) / 2) as usize][((x - 10) / 2) as usize] - b'0') as usize,
+            (12.., 8..) => 1,
+            (14.., 0..=3) => 2, // The lantern on the crown of the Vigil Bell.
+            _ => 0,
         };
-        let (c, h) = match (u, v) {
-            (10 | 21, _) | (_, 6 | 29) => (blend(hex(pigment), hex(shade), 0.46), 0.31),
-            (12, 10..=13) | (13, 9..=10) | (18, 22..=23) => (blend(hex(pigment), hex(core), 0.55), 0.42),
-            (14..=17, 12..=23) => (hex(pigment), 0.52),
-            _ => (hex(pigment), 0.42),
-        };
-        Px::new(c, h).glow(glow).gloss(gloss)
+        Px::new(glass[i], [0.37, 0.39, 0.42, 0.44, 0.45][i]).gloss(0.26).glow([0.24, 0.38, 0.54, 0.70, 0.90][i])
     })
 }
 
@@ -353,11 +381,12 @@ pub(super) fn cap() -> Art {
     tile(|x, y| {
         let (u, v) = (edge(x), edge(y));
         match (u, v) {
-            (7, 7) => finish(BRASS[if x + y < 15 { 4 } else { 2 }], 0.67, 0.72),
-            (6.., 1 | 5) => finish(BRASS[if x < 8 { 3 } else { 2 }], 0.54, 0.56),
-            (6.., 0 | 4) => finish(IRON[3], 0.49, 0.62),
-            _ if u.min(v) == 5 => finish(IRON[if x + y < 15 { 4 } else { 2 }], 0.54, 0.58),
-            _ => finish(IRON[1], 0.35, 0.44),
+            (7, 7) => finish(BRASS[if y == 7 { 4 } else { 3 }], 0.53, 0.35),
+            (6.., 1 | 5) => finish(BRASS[if x < 8 { 3 } else { 2 }], 0.49, 0.30),
+            (6.., 0 | 4) => finish(IRON[2], 0.45, 0.27),
+            _ if u.min(v) == 5 && x + y < 15 => finish(IRON[3], 0.47, 0.30),
+            _ if u.min(v) > 4 => finish(IRON[2], 0.43, 0.24),
+            _ => finish(IRON[1], 0.38, 0.20),
         }
     })
 }
@@ -365,59 +394,66 @@ pub(super) fn cap() -> Art {
 pub(super) fn door(t: Tex) -> Art {
     let iron = t == Tex::DoorIron;
     let hatch = t == Tex::HatchWood;
-    let p = if iron { IRON } else { OAK };
     detail(|x, y| {
         let (u, v) = (x / 2, y / 2);
-        let d = edge(u).min(edge(v));
-        let grip = if hatch { (6..=9).contains(&u) && (11..=12).contains(&v) } else { (12..=13).contains(&u) && (8..=9).contains(&v) };
-        if grip {
-            let i = [5, 4, 3, 1][(y % 4) as usize];
-            return finish(BRASS[i], 0.67, 0.72);
+        let (a, b) = (edge(u), edge(v));
+        let d = a.min(b);
+        if hatch {
+            // A broad recessed pull below the two transverse braces.
+            match (x, y) {
+                (11..=20, 22..=23) => return finish(BRASS[4], 0.53, 0.33),
+                (11..=12 | 19..=20, 24..=25) => return finish(BRASS[2], 0.49, 0.26),
+                (10..=21, 21..=25) => return finish(IRON[1], 0.36, 0.18),
+                (5..=6 | 25..=26, 6..=7 | 17..=18) => return finish(BRASS[3], 0.50, 0.30),
+                (2..=29, 5..=8 | 16..=19) => return finish(OAK[1], 0.48, 0.12),
+                _ => {}
+            }
+        } else {
+            match (u, v) {
+                (12..=13, 8) => return finish(BRASS[4], 0.54, 0.35),
+                (12..=13, 9) => return finish(BRASS[3], 0.51, 0.31),
+                (12..=13, 10) | (11, 8..=9) => return finish(IRON[1], 0.46, 0.23),
+                (1, 2 | 12) => return finish(IRON[3], 0.52, 0.30),
+                (0..=4, 2 | 12) | (0..=2, 3 | 13) => return finish(IRON[1], 0.49, 0.24),
+                _ => {}
+            }
         }
         if iron && (3..=6).contains(&v) && (3..=12).contains(&u) {
             return match (u, v) {
-                (_, 3 | 6) => finish(IRON[1], 0.35, 0.45),
-                (5 | 7 | 8 | 10, _) => metal(IRON[if x % 2 == 0 { 4 } else { 2 }]),
-                _ => recess(IRON[0]).alpha(0.0),
+                (_, 3 | 6) => finish(IRON[1], 0.39, 0.22),
+                (5 | 7 | 8 | 10, _) => finish(IRON[3], 0.47, 0.32),
+                _ => finish(IRON[0], 0.34, 0.11).alpha(0.0),
             };
         }
-        if !iron && !hatch && v <= 7 && (u - 7).abs() + (v - 5).abs() <= 2 {
-            return match (u, v) {
-                (7, 5) => stud(&BRASS, x, y),
-                (7, _) | (_, 5) => metal(BRASS[2]),
-                _ => metal(IRON[1]),
-            };
-        }
-        if (v == 2 || v == 12) && u < 5 {
-            return if u == 1 || u == 3 { stud(&IRON, x, y) } else { metal(IRON[1]) };
-        }
-        let i = match d {
-            0 => 0,
-            1 => {
-                if x + y < 31 {
-                    3
-                } else {
-                    2
-                }
+        if t == Tex::DoorLantern {
+            let r = 7 - a + (v - 5).abs();
+            match r {
+                0 => return finish(BRASS[4], 0.53, 0.34),
+                1 => return finish(BRASS[2], 0.51, 0.27),
+                2 => return finish(OAK[0], 0.38, 0.13),
+                _ => {}
             }
-            _ if y == 15 || y == 19 || x == 4 || x == 27 => 1,
-            _ if y == 16 => 4,
-            _ if v == 8 || v == 9 => 2,
-            _ if x % 8 == 0 => 1,
-            _ if x % 8 == 1 => 4,
-            _ if !iron => return sawn(y, x, 3),
-            _ if (u + v / 4) % 7 == 1 || matches!((x, y), (13..=15, 23) | (16..=18, 22)) => 4,
-            _ => 3,
-        };
-        let h = match (d, i) {
-            (0, _) => 0.25,
-            (1, _) => 0.55,
-            (_, 1) => 0.29,
-            _ if v == 8 || v == 9 => 0.58,
-            _ if i == 4 => 0.40,
-            _ => 0.46,
-        };
-        finish(p[i], h, if iron { 0.55 } else { 0.18 })
+        }
+        if d == 0 {
+            return finish(if iron { IRON[1] } else { OAK[0] }, 0.36, 0.14);
+        }
+        let brace = !hatch && (16..=19).contains(&y);
+        if iron {
+            let i = match (x, y) {
+                _ if d == 1 || brace => 3,
+                (5..=6 | 25..=26, 20..=27) | (_, 15) => 1,
+                (8..=14, 21..=22) | (9..=11, 23..=24) => 3,
+                _ => 2,
+            };
+            return finish(IRON[i], if d == 1 || brace { 0.48 } else { 0.42 }, 0.25);
+        }
+        if d == 1 || brace {
+            return finish(OAK[2], 0.48, 0.12);
+        }
+        if x % 8 == 0 || !hatch && y == 15 {
+            return finish(OAK[1], 0.37, 0.08);
+        }
+        sawn(y, x, 3)
     })
 }
 
@@ -426,12 +462,34 @@ pub(super) fn ladder() -> Art {
         let rail = edge(x / 2);
         match (rail, y % 8) {
             (0, _) => ink(OAK[2]).alpha(0.0),
-            (2, 3..=4) => stud(&IRON, x, y - 1),
-            (_, 2) => finish(OAK[5], 0.54, 0.25),
-            (_, 3..=4) => finish(OAK[if (x + y / 8 * 4) % 16 < 5 { 3 } else { 4 }], 0.58, 0.19),
-            (_, 5) => finish(OAK[1], 0.36, 0.10),
-            (2..=3, _) => finish(OAK[[4, 3, 2, 1][(x % 4) as usize]], 0.43, 0.14),
+            (2, 3..=4) => finish(IRON[2], 0.50, 0.27),
+            (_, 2) => finish(OAK[4], 0.48, 0.13),
+            (_, 3..=4) => sawn(x, y, 3),
+            (_, 5) => finish(OAK[1], 0.39, 0.09),
+            (2..=3, _) => finish(OAK[[3, 2, 2, 1][(x % 4) as usize]], 0.43, 0.10),
             _ => ink(OAK[2]).alpha(0.0),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lanterns_keep_different_lit_shapes_in_both_mounts() {
+        use Tex::*;
+        let mut panes = std::collections::HashSet::new();
+        for t in [LanternWarm, LanternCyan, LanternRose, LanternGreen] {
+            let a = paint(t).unwrap();
+            let mut shape = Vec::new();
+            // Only rows 12..24 are present on both models.
+            for row in &a.glow.as_chunks::<32>().0[12..24] {
+                assert_eq!((row[8], row[23]), (0.0, 0.0));
+                shape.extend(row[10..22].iter().map(|&g| g > 0.65));
+            }
+            assert!(shape.iter().filter(|&&lit| lit).count() >= 16, "{t:?}");
+            assert!(panes.insert(shape), "{t:?} lost its cut glass");
+        }
+    }
 }

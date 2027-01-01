@@ -3,9 +3,9 @@
 use super::*;
 
 const NIGHT: u32 = 0x182444;
-const NAVY: u32 = 0x243E76;
-const STORM: u32 = 0x3764B4;
-const BLUE: u32 = 0x569FEC;
+const NAVY: u32 = 0x293F68;
+const STORM: u32 = 0x446998;
+const BLUE: u32 = 0x739FCD;
 const ICE: u32 = 0x7FE7FF;
 const SNOW: u32 = 0xECFAFF;
 const RIME: u32 = 0xB2D7FF;

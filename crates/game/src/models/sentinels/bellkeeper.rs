@@ -3,11 +3,11 @@
 use super::*;
 
 const IRON: u32 = 0x251A2B;
-const WINE: u32 = 0x571729;
-const RED: u32 = 0xA12330;
-const VERMILION: u32 = 0xDA4637;
-const BRONZE: u32 = 0x884323;
-const BRASS: u32 = 0xDB8A32;
+const WINE: u32 = 0x532432;
+const RED: u32 = 0x98323D;
+const VERMILION: u32 = 0xC65142;
+const BRONZE: u32 = 0x7F4930;
+const BRASS: u32 = 0xC48442;
 const GOLD: u32 = 0xFFD379;
 pub(super) const SOLE: u32 = 0x231C29;
 pub(super) const STRIKER: u32 = 0xFFE59B;

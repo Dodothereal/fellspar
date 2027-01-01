@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fellspar · Texture book</title>
+<style>
+  :root { color-scheme:light; --page:#f4f1e7; --paper:#fffcf3; --ink:#242f2c; --soft:#626457;
+    --line:#d6d2c2; --accent:#245e4b; --bright:#be713f; --selected:#dce7d7; --mat:#e1ddce; --grid:#d7d2c4 }
+  @media(prefers-color-scheme:dark) {
+    :root { color-scheme:dark; --page:#181d1d; --paper:#222928; --ink:#edeadf; --soft:#b6b9ad;
+      --line:#3a4541; --accent:#a9d8b8; --bright:#e3a469; --selected:#334b40; --mat:#35403d; --grid:#303834 }
+  }
+  * { box-sizing:border-box }
+  body { margin:0 auto; max-width:1420px; padding:24px; background:var(--page); color:var(--ink);
+    font:14px/1.45 system-ui,sans-serif }
+  h1,h2,p { margin:0 }
+  h1 { font:600 25px/1.2 Georgia,serif }
+  h2 { font-size:18px; line-height:1.25; overflow-wrap:anywhere }
+  small,dt,.index { font:600 11px/1.35 ui-monospace,monospace; text-transform:uppercase; letter-spacing:0.065em; color:var(--soft) }
+  header,.row,nav { display:flex; align-items:center; gap:9px }
+  header { gap:16px; padding-bottom:18px; border-bottom:1px solid var(--line); margin-bottom:18px }
+  header small { color:var(--accent); letter-spacing:.18em }
+  #count { margin-left:auto; text-align:right }
+  #mark { width:46px; height:46px }
+  main { display:grid; grid-template-columns:clamp(268px,29%,348px) minmax(0,1fr); gap:22px; align-items:start }
+  aside { position:sticky; top:14px; padding:16px; background:var(--paper); border:1px solid var(--line); border-radius:8px }
+  nav { justify-content:space-between; margin-bottom:12px }
+  nav div { flex:1 }
+  .index { color:var(--bright) }
+  canvas { image-rendering:pixelated; display:block }
+  .swatch { background:repeating-conic-gradient(var(--grid) 0% 25%,var(--mat) 0% 50%) 0 0/24px 24px }
+  #detail { width:100%; max-width:296px; margin:auto; aspect-ratio:1 }
+  button,input,select { color:inherit; border:1px solid var(--line); background:var(--paper); font:inherit;
+    border-radius:5px; padding:8px; min-width:0 }
+  button,select { cursor:pointer }
+  button:hover,select:hover { border-color:var(--accent) }
+  :focus-visible { outline:2px solid var(--bright); outline-offset:2px }
+  button[aria-pressed=true] { color:var(--accent); border-color:var(--accent); background:var(--selected) }
+  nav button { font:18px/1 system-ui; padding:7px 10px }
+  .wide { flex:1 }
+  .options { margin-top:12px; font-size:13px }
+  .options>* { flex:1 }
+  dl { display:grid; grid-template-columns:repeat(3,1fr); gap:4px; text-align:center; margin:15px 0 10px }
+  dt { font-size:10px }
+  dd { margin:3px 0 0; font:600 16px ui-monospace,monospace }
+  #note { color:var(--soft); border-top:1px solid var(--line); padding-top:11px; font-size:13px }
+  #grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(98px,1fr)); gap:8px;
+    max-height:620px; overflow:auto; position:relative; padding:4px; margin:-4px; scrollbar-gutter:stable }
+  #grid button { display:flex; flex-direction:column; align-items:center; padding:7px 5px 8px; gap:7px;
+    font:500 11px/1.25 system-ui,sans-serif; overflow-wrap:anywhere }
+  #grid canvas { width:100%; max-width:88px }
+  .filters { margin-bottom:14px }
+  #empty { color:var(--soft) }
+  #inks { display:flex; flex-wrap:wrap; gap:7px; padding:8px 0 }
+  #inks span { display:inline-flex; align-items:center; gap:4px; font:11px ui-monospace,monospace }
+  #inks i { display:block; width:15px; height:15px; border:1px solid var(--line); border-radius:2px }
+  #blocks { margin-top:5px }
+  details { margin-top:10px; font-size:12px; color:var(--soft) }
+  summary { cursor:pointer; font-weight:600 }
+  @media(max-width:760px) {
+    body { padding:12px } main { gap:12px; grid-template-columns:240px minmax(0,1fr) }
+    aside { padding:11px } .filters { flex-wrap:wrap } #query { flex-basis:100% }
+    #grid { grid-template-columns:repeat(auto-fill,minmax(82px,1fr)) }
+    h2 { font-size:15px } #count { font-size:11px }
+  }
+  @media(max-width:550px) {
+    main { grid-template-columns:minmax(0,1fr) } aside { position:static }
+    #detail { max-width:208px; float:left; width:48%; margin:0 12px 10px 0 }
+    .options { flex-wrap:wrap } .options>* { flex-basis:100%; padding:6px } dl { clear:both }
+    #grid { grid-template-columns:repeat(3,minmax(0,1fr)); max-height:325px } .filters { flex-wrap:nowrap }
+    #query { flex:1 } #count { max-width:93px } header { gap:8px; margin-bottom:12px; padding-bottom:12px }
+    h1 { font-size:22px }
+  }
+</style>
+<header>
+  <canvas id="mark" aria-hidden="true"></canvas>
+  <div><small>Fellspar</small><h1>Texture book</h1></div>
+  <span id="count" role="status">Reading atlas…</span>
+</header>
+<main>
+  <aside aria-label="Layer inspector">
+    <nav>
+      <div aria-live="polite"><div class="index" id="index"></div><h2 id="name"></h2></div>
+      <button id="prev" aria-label="Previous layer">‹</button><button id="next" aria-label="Next layer">›</button>
+    </nav>
+    <canvas id="detail" class="swatch" aria-label="Selected texture"></canvas>
+    <div class="row options">
+      <select id="plane" aria-label="Texture channel">
+        <option value="color">Colour</option><option value="grey">Grayscale</option>
+        <option value="normal">Normals</option><option value="gloss">Gloss</option>
+        <option value="glow">Glow</option><option value="alpha">Opacity</option>
+      </select>
+      <select id="mip" aria-label="Mip size"></select>
+    </div>
+    <div class="row options">
+      <button id="repeat" aria-pressed="false">Tile 3 × 3</button>
+      <button id="actual" aria-pressed="false">Actual size</button>
+    </div>
+    <dl>
+      <div><dt>Sat.</dt><dd id="sat"></dd></div>
+      <div><dt>Edge</dt><dd id="edge"></dd></div>
+      <div><dt>8px SD</dt><dd id="sd"></dd></div>
+    </dl>
+    <p id="note"></p>
+    <details><summary>Base colours and blocks</summary>
+      <div id="inks"></div>
+      <p>Most frequent visible colours at full size, after baking.</p>
+      <p id="blocks"></p>
+    </details>
+    <details><summary>How to read these numbers</summary>
+      <p>Sat. is mean HSV saturation. Edge measures average brightness changes between adjacent texels, including tile joins.
+      Both use the full painting. SD is the standard deviation of brightness at 8 × 8. Brightness runs from 0 to 255.
+      Samples below 42% coverage are excluded. A dash means there are too few samples.</p>
+    </details>
+  </aside>
+  <section aria-label="Atlas">
+    <div class="row filters">
+      <input id="query" class="wide" type="search" placeholder="Search by name or number" aria-label="Search by name or layer number">
+      <select id="group" aria-label="Material family"><option value="">All families</option></select>
+    </div>
+    <p id="empty" hidden>No matches. Try another name or family.</p>
+    <div id="grid"></div>
+  </section>
+</main>
+<script>
+  const {size, columns, layers} = %%META%%;
+  const png = '%%ATLAS%%';
+  const byId = id => document.getElementById(id);
+  const el = (tag, fields) => Object.assign(document.createElement(tag),fields);
+  const notes = {
+    Ground:'Group quiet midtones into broad shapes. Check the 8 px view for form, then look for stripes in the tiled view.',
+    Bank:'Keep the turf at the top and the soil continuous under the roots. Match the top face and the exposed bank.',
+    Canopy:'Build overlapping sprays around pockets of sky. The gaps should survive the 8 px view.',
+    Cover:'Match the ground at the roots. Use the silhouette for growth, direction and maturity.',
+    Timber:'Read the grain in grayscale. Look for rounded cuts, long seams and species-specific splits.',
+    Masonry:'Let joints and the shape of the stone carry the pattern. Match the pigment of the unworked rock.',
+    Fabric:'Keep dye even across a wall. Read the weave up close and the folds from a distance.',
+    Glass:'Inspect the opacity channel. Keep the centre clear and put the strongest marks near the rim.',
+    Metal:'Give each alloy one coherent finish. Keep hard highlights on rivets, edges and raised lips.',
+    Furniture:'Choose one construction detail that explains the object at a glance. Use shared wood and hardware.',
+    Accent:'Spend contrast locally. Use silhouette and a small cluster of high colour to pull focus.',
+    Seam:'Keep the host rock intact around the inclusions. The vein should remain visible in grayscale at 8 px.',
+    Signal:'Protect the gameplay cue. Inspect the glow mask and compare the shape with the inactive state where applicable.',
+    Device:'Align moving parts and keep the unpowered state quiet. Test every orientation in the game.',
+    Overlay:'Each strike should extend the previous fracture. Leave undamaged pixels transparent.',
+    Icon:'Check the 16 px silhouette against both light and dark surfaces. Match the pigments in the held model.',
+    Skin:'The model supplies the tint. Check seams, panel edges and cutouts on the animated model.',
+    Water:'Check the water in motion in the world. Preserve every level of this layer and its surface map.',
+    Diagnostic:'Reserved for missing art. The checkerboard should never appear on a playable block.'
+  };
+  const mip = byId('mip'), plane = byId('plane'), group = byId('group'), query = byId('query');
+  const grid = byId('grid'), preview = byId('detail');
+  const clean = s => s.toLowerCase().replace(/[^a-z0-9]/g,'');
+  const words = s => s.replace(/([a-z])([A-Z])/g,'$1 $2');
+  const id = i => String(i).padStart(3,'0');
+  // Keep the diagnostic tile searchable, away from the landscape palette.
+  const all = layers.map((_,i) => i).sort((a,b) =>
+    Number(layers[a][1]==='Diagnostic') - Number(layers[b][1]==='Diagnostic'));
+  const named = name => all.find(i => layers[i][0] === name) ?? all[0];
+  let atlas, results = all, selected = named('SunSward');
+  for (let n = size; n >= 1; n /= 2) mip.add(new Option(n+' × '+n,n));
+  for (const family of [...new Set(layers.map(l => l[1]))].sort()) group.add(new Option(family,family));
+
+  function read(i,n,k) {
+    const stride = size*2, x = i%columns*stride*3 + stride-2*n + k%n;
+    const y = Math.floor(i/columns)*size + Math.floor(k/n), at = (y*atlas.width+x)*4;
+    const a=atlas.data, b=at+stride*4, c=b+stride*4;
+    return [a[at],a[at+1],a[at+2],a[c],a[b],a[b+1],a[b+2],a[c+1]];
+  }
+  const luma = ([r,g,b]) => 0.21*r + 0.72*g + 0.07*b;
+  function paint(canvas,i,n,mode,times=1) {
+    const ctx = canvas.getContext('2d'), data = ctx.createImageData(n,n);
+    for(let k=0;k<n*n;k++) {
+      const px=read(i,n,k);
+      const [r,g,b,a,u,v,gloss,glow]=px;
+      const grey=luma(px), slope=Math.hypot(u/127.5-1,v/127.5-1);
+      const color = mode==='grey' ? [grey,grey,grey,a] :
+        mode==='normal' ? [u,v,127.5*(1+Math.sqrt(Math.max(0,1-slope*slope))),a] :
+        mode==='gloss' ? [gloss,gloss,gloss,a] : mode==='glow' ? [glow,glow,glow,255] :
+        mode==='alpha' ? [a,a,a,255] : [r,g,b,a];
+      data.data.set(color,k*4);
+    }
+    canvas.width=canvas.height=n*times;
+    for(let x=0;x<times;x++) for(let y=0;y<times;y++) ctx.putImageData(data,n*x,n*y);
+  }
+  function metrics(i) {
+    let count=0, sat=0, edge=0, pairs=0, coarse=[];
+    const inks=new Map();
+    for (let k=0;k<size*size;k++) {
+      const p=read(i,size,k);
+      if (p[3]<108) continue;
+      const hi=Math.max(p[0],p[1],p[2]);
+      const rgb=p[0]*65536+p[1]*256+p[2];
+      inks.set(rgb,(inks.get(rgb)??0)+1);
+      sat+=(hi-Math.min(p[0],p[1],p[2]))/Math.max(1,hi);
+      count++;
+      for(const j of [k%size===size-1 ? k+1-size : k+1,(k+size)%(size*size)]) {
+        const q=read(i,size,j);
+        if(q[3]>=108){edge+=Math.abs(luma(p)-luma(q));pairs++}
+      }
+    }
+    for (let k=0;k<64;k++) {
+      const p=read(i,8,k);
+      if (p[3]>=108) coarse.push(luma(p));
+    }
+    const mean=coarse.reduce((s,x)=>s+x,0)/coarse.length;
+    const sd=Math.sqrt(coarse.reduce((s,x)=>s+(x-mean)**2,0)/coarse.length);
+    byId('sat').textContent=count ? Math.round(100*sat/count)+'%' : '–';
+    byId('edge').textContent=pairs ? (edge/pairs).toFixed(1) : '–';
+    byId('sd').textContent=coarse.length ? sd.toFixed(1) : '–';
+    byId('inks').replaceChildren();
+    for (const [rgb] of [...inks].sort((a,b)=>b[1]-a[1]).slice(0,6)) {
+      const code='#'+rgb.toString(16).padStart(6,'0').toUpperCase();
+      const chip=el('span',{textContent:code}), swatch=el('i');
+      swatch.style.backgroundColor=code;
+      chip.prepend(swatch);
+      byId('inks').append(chip);
+    }
+    byId('blocks').textContent=layers[i][2].join(' · ');
+  }
+  function pressed(key) { return byId(key).getAttribute('aria-pressed')==='true' }
+  function select(i) {
+    selected=i;
+    const [label, family] = layers[i];
+    byId('index').textContent=id(i)+' / '+family;
+    byId('name').textContent=words(label);
+    byId('note').textContent=notes[family];
+    for(const child of grid.children) {
+      child.setAttribute('aria-pressed', Number(child.value)===i);
+      child.tabIndex=Number(child.value)===i ? 0 : -1;
+    }
+    paint(preview,i,Number(mip.value),plane.value,pressed('repeat') ? 3 : 1);
+    preview.style.objectFit=pressed('actual') ? 'none' : 'fill';
+    metrics(i);
+  }
+  function reveal() {
+    const tile=grid.querySelector('[aria-pressed="true"]');
+    if(!tile) return;
+    const top=tile.offsetTop-4, bottom=tile.offsetTop+tile.offsetHeight+4;
+    if(top<grid.scrollTop) grid.scrollTop=top;
+    else if(bottom>grid.scrollTop+grid.clientHeight) grid.scrollTop=bottom-grid.clientHeight;
+    if(grid.contains(document.activeElement)) tile.focus({preventScroll:true});
+  }
+  function browse() {
+    const term=clean(query.value);
+    results=all.filter(i => (!group.value || group.value===layers[i][1]) &&
+      (clean(layers[i][0]).includes(term) || id(i).includes(term) ||
+       layers[i][2].some(name => clean(name).includes(term))));
+    grid.replaceChildren();
+    byId('empty').hidden=!!results.length;
+    byId('count').textContent=results.length+' of '+layers.length+' layers';
+    byId('prev').disabled=byId('next').disabled=results.length<2;
+    for(const i of results) {
+      const [name,family]=layers[i];
+      const button=el('button',{value:String(i),title:id(i)+' / '+family+' / '+name});
+      const tile=el('canvas',{className:'swatch'});
+      paint(tile,i,Number(mip.value),plane.value);
+      button.append(tile,el('span',{textContent:words(name)}));
+      button.onclick=() => {
+        select(i);
+        if(matchMedia('(max-width:550px)').matches) preview.scrollIntoView({block:'nearest'});
+      };
+      grid.append(button);
+    }
+    select(!results.length || results.includes(selected) ? selected : results[0]);
+    reveal();
+  }
+  function move(delta) {
+    if(!results.length) return;
+    select(results[(results.indexOf(selected)+delta+results.length)%results.length]);
+    reveal();
+  }
+  async function start() {
+    const bytes=new Uint8Array(png.length/2);
+    for(let i=0;i<bytes.length;i++) bytes[i]=parseInt(png.slice(i*2,i*2+2),16);
+    const img=new Image();
+    img.src=URL.createObjectURL(new Blob([bytes],{type:'image/png'}));
+    try { await img.decode() } finally { URL.revokeObjectURL(img.src) }
+    const ctx=el('canvas',{width:img.width,height:img.height}).getContext('2d');
+    ctx.drawImage(img,0,0);
+    atlas=ctx.getImageData(0,0,img.width,img.height);
+    paint(byId('mark'),named('Fellspar Shard'),size,'color');
+    byId('prev').onclick=()=>move(-1);
+    byId('next').onclick=()=>move(1);
+    query.oninput=group.onchange=plane.onchange=mip.onchange=browse;
+    for(const key of ['repeat','actual']) byId(key).onclick=()=>{
+      byId(key).setAttribute('aria-pressed',!pressed(key));
+      select(selected);
+    };
+    document.addEventListener('keydown',e => {
+      if(e.target.matches('input,select') || e.altKey || e.ctrlKey || e.metaKey) return;
+      if(e.key==='ArrowRight' || e.key==='ArrowLeft') {
+        e.preventDefault();
+        move(e.key==='ArrowRight' ? 1 : -1);
+      } else if(grid.contains(e.target) && (e.key==='ArrowUp' || e.key==='ArrowDown')) {
+        e.preventDefault();
+        const cols=getComputedStyle(grid).gridTemplateColumns.split(' ').length;
+        const next=results.indexOf(selected)+(e.key==='ArrowUp' ? -cols : cols);
+        if(next>=0 && next<results.length) move(next-results.indexOf(selected));
+      }
+    });
+    browse();
+  }
+  start().catch(error => {byId('count').textContent='Could not read the texture book.';console.error(error)});
+</script>
+</html>

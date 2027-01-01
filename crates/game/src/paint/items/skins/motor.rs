@@ -1,264 +1,271 @@
-//! Coachwork and instrument tiles. The first eight surfaces are neutral
-//! inks, multiplied by the colour of the part in the actor pass. Relief
-//! follows the same pixel boundaries as the paint, including screw heads,
-//! chamfered lips, individual tyre lugs and the backs of the radiator slats.
+//! Coachwork and instruments. The model supplies the colours of the
+//! panels, trim, tyres, seats and lamps. Glass and decals carry their own.
 
-use super::{Art, Px, Skin, hex};
-
-fn metal(l: u32, h: f32, gloss: f32) -> Px {
-    let c = l as f32 / 255.0;
-    Px::new([c * 0.99, c, (c * 1.018).min(1.0)], h).gloss(gloss)
-}
-
-fn ink(c: u32, h: f32, gloss: f32) -> Px {
-    Px::new(hex(c), h).gloss(gloss)
-}
+use super::{Art, Px, Skin, inset, pigment};
 
 fn clear() -> Px {
     Px::new([0.0; 3], 0.0).alpha(0.0)
 }
 
-fn grain(x: i32, y: i32) -> u32 {
-    ((x * 269 + y * 383 + x * y * 113) as u32).wrapping_mul(0x9E37_79B9) >> 29
-}
+// On framed faces the first eight texels stay at the edge, with the
+// middle sixteen repeating. Thin pillars keep just the outer three.
 
-/// The cut edge of a framed panel: a dark shut line, a chamfer that catches
-/// the light from the upper left, and a soft return to the face.
-fn lip(x: i32, y: i32, gloss: f32) -> Option<Px> {
-    let (a, b) = (x.min(31 - x), y.min(31 - y));
-    let (near, far) = if b <= a { (y < 16, b) } else { (x < 16, a) };
-    match (far, near) {
-        (0, _) => Some(metal(118, 0.05, 0.16)),
-        (1, true) => Some(metal(255, 0.3, gloss)),
-        (1, false) => Some(metal(183, 0.2, gloss)),
-        (2, true) => Some(metal(246, 0.26, gloss)),
-        (2, false) => Some(metal(217, 0.22, gloss)),
-        _ => None,
-    }
-}
-
-// The framed skins keep eight texels of rim. Everything in the middle
-// repeats every sixteen, so a seam there would show up as a stray line.
-
-/// Clear coat. Two soft reflections cross each panel at a shallow angle,
-/// with no marks small enough to be taken for a chip or a missing pixel.
+/// A satin field for the racing stripes, catching light on one shoulder.
 fn enamel(x: i32, y: i32) -> Px {
-    if let Some(edge) = lip(x, y, 0.72) {
-        return edge;
+    match inset(x, y) {
+        0 => pigment(0x9E9AA0, 0.08, 0.06),
+        1 if y == 1 => pigment(0xECEAE3, 0.24, 0.27),
+        1 if x == 30 || y == 30 => pigment(0xBFBDBF, 0.16, 0.14),
+        2 if x == 29 || y == 29 => pigment(0xD4D2CF, 0.20, 0.18),
+        _ if y <= 3 && x < 26 || y <= 5 && x < 7 => pigment(0xE9E7E1, 0.23, 0.24),
+        _ => pigment(0xE1E0DB, 0.22, 0.19),
     }
-    let shine = match (x + 2 * y).rem_euclid(16) {
-        0..=2 => 7,
-        3 | 15 => 4,
-        8..=10 => 0,
-        _ => 2,
-    };
-    metal(238 + shine, 0.235, 0.66)
 }
 
-/// Stressed aircraft skin. Flush rivets follow every edge at one pitch and
-/// the field between them stays clear for the livery and the roundels.
+/// Folded sheets with pairs of flush rivets along the flange.
 fn airframe(x: i32, y: i32) -> Px {
-    if let Some(edge) = lip(x, y, 0.55) {
-        return edge;
+    let a = x.min(31 - x);
+    let b = y.min(31 - y);
+    match a.min(b) {
+        0 => pigment(0x99989D, 0.08, 0.05),
+        1 if x == 30 || y == 30 => pigment(0xC4C4C5, 0.17, 0.08),
+        1 => pigment(0xE9E8E2, 0.23, 0.19),
+        3..=4 if matches!(a.max(b), 4 | 5 | 12 | 13) => pigment(0xBDBDC0, 0.16, 0.14),
+        2..=4 => pigment(0xD9D9D8, 0.20, 0.13),
+        _ => pigment(0xE3E3E0, 0.21, 0.15),
     }
-    let (a, b) = (x.min(31 - x), y.min(31 - y));
-    let pitch = if b == 4 && a >= 4 { x } else if a == 4 { y } else { 1 };
-    if pitch.rem_euclid(4) == 0 {
-        return metal(206, 0.17, 0.6);
-    }
-    let sheet = if (x.div_euclid(2) + y.div_euclid(4)).rem_euclid(4) == 0 { 0 } else { 4 };
-    metal(236 + sheet, 0.235, 0.48)
 }
 
-/// Milled alloy: a cap screw in each corner and fine passes of the cutter.
+/// Slot heads and two broad passes of the cutter on the exposed alloy.
 fn machined(x: i32, y: i32) -> Px {
-    if let Some(edge) = lip(x, y, 0.8) {
-        return edge;
+    match inset(x, y) {
+        0 => return pigment(0x918E97, 0.07, 0.05),
+        1 if y == 1 || x == 1 => return pigment(0xE7E6E2, 0.26, 0.37),
+        1 => return pigment(0xB3B2B7, 0.17, 0.19),
+        _ => {}
     }
-    let corner = |v: i32| if v < 16 { v - 4 } else { v - 26 };
-    let (u, v) = (corner(x), corner(y));
-    if (0..2).contains(&u) && (0..2).contains(&v) {
-        return match (u, v) {
-            (0, 0) => metal(255, 0.38, 0.84),
-            (1, 1) => metal(132, 0.17, 0.3),
-            _ => metal(194, 0.3, 0.6),
-        };
+    let screw = |v: i32| if v < 16 { v - 4 } else { v - 25 };
+    match (screw(x), screw(y)) {
+        (0..=2, 0) => pigment(0xEFEDE4, 0.29, 0.42),
+        (0..=2, 1) => pigment(0x8B8A93, 0.15, 0.11),
+        (0..=2, 2) => pigment(0xBBBBC0, 0.24, 0.27),
+        _ => match y % 16 {
+            4..=6 => pigment(0xDEDEDB, 0.22, 0.29),
+            12..=13 => pigment(0xCECFD1, 0.20, 0.24),
+            _ => pigment(0xD6D7D6, 0.21, 0.27),
+        },
     }
-    let pass = [6, 2, 4, 0, 5, 3, 6, 1][y.rem_euclid(8) as usize];
-    metal(208 + 3 * pass, 0.225 + 0.002 * pass as f32, 0.73)
 }
+
+// Continuous diagonal bundles across the sidewalls and narrow struts.
+fn carbon(x: i32, y: i32) -> Px {
+    match (x / 4 + y / 4) % 4 {
+        0 if y % 4 < 2 => pigment(0xD7D6D4, 0.22, 0.12),
+        0 | 1 => pigment(0xCECECD, 0.21, 0.10),
+        2 if x % 4 < 2 => pigment(0xBABAC0, 0.16, 0.06),
+        _ => pigment(0xC3C4C7, 0.18, 0.08),
+    }
+}
+
+// Each rotating shoulder samples only the first quarter of the tyre.
+// Mirror one stepped lug, including the channel down its centre.
+#[rustfmt::skip]
+const LUG: [&[u8; 16]; 8] = [
+    b".------_..__....",
+    b".----__......++.",
+    b".--__......++--.",
+    b".__....+..+----.",
+    b".....++-..-----.",
+    b"...++---..-----.",
+    b".++-----..---__.",
+    b".-------..-__...",
+];
 
 fn tread(x: i32, y: i32) -> Px {
-    let u = x.min(31 - x);
-    let lug = (y + u / 2) % 8;
-    if matches!(u, 0 | 7 | 8 | 15) || lug >= 6 {
-        return metal(93, 0.035, 0.01);
+    match LUG[(y % 8) as usize][x.min(31 - x) as usize] {
+        b'.' => pigment(0x74747D, 0.07, 0.01),
+        b'_' => pigment(0x9D9DA3, 0.15, 0.02),
+        b'+' => pigment(0xD8D6D3, 0.28, 0.06),
+        _ => pigment(0xC1C1C3, 0.25, 0.04),
     }
-    if lug == 0 || u == 1 {
-        return metal(243, 0.37, 0.11);
-    }
-    if u == 6 || (lug == 3 && u > 9) {
-        return metal(138, 0.165, 0.05);
-    }
-    metal(197 + grain(x, y), 0.32, 0.075)
 }
 
+/// Four recessed vents with a cast centre rib. The whole face can be
+/// only a few screen pixels tall on a bonnet or engine cowling.
+fn radiator(x: i32, y: i32) -> Px {
+    match x {
+        0 | 31 => pigment(0x999BA0, 0.20, 0.12),
+        1 | 15 => pigment(0xDBDCDB, 0.29, 0.25),
+        16 | 30 => pigment(0xACADB0, 0.23, 0.16),
+        _ => match y % 8 {
+            0 | 1 => pigment(0xDBDBD8, 0.26, 0.26),
+            2 | 3 => pigment(0xB2B3B7, 0.22, 0.16),
+            4 => pigment(0x797B83, 0.14, 0.06),
+            _ => pigment(0x52545D, 0.05, 0.02),
+        },
+    }
+}
+
+/// A pressed diamond between two lengths of piping. Keep the centre
+/// unbroken on the thin side cushions and the crew's headrests.
 fn upholstery(x: i32, y: i32) -> Px {
-    let (a, b) = ((x + y) % 16, (x + 32 - y) % 16);
-    if a == 0 || b == 0 {
-        return metal(133, 0.04, 0.06);
+    let a = x.min(31 - x);
+    let b = y.min(31 - y);
+    match a {
+        0..=1 => pigment(0xA29FA1, 0.12, 0.03),
+        2..=3 => pigment(0xDAD6CE, 0.24, 0.08),
+        4 => pigment(0xB4B0AF, 0.16, 0.04),
+        _ => match a + b {
+            16..=17 => pigment(0xB5B1B0, 0.13, 0.04),
+            18..=19 if y < 16 => pigment(0xE3DFD7, 0.22, 0.08),
+            18.. => pigment(0xD7D3CE, 0.23, 0.07),
+            _ => pigment(0xCAC7C4, 0.20, 0.06),
+        },
     }
-    if (a == 2 || b == 2) && (x / 2) % 2 == 0 {
-        return metal(251, 0.24, 0.16);
-    }
-    let high = a.min(16 - a).min(b.min(16 - b));
-    metal(183 + 7 * high as u32 + grain(x, y), 0.12 + 0.026 * high as f32, 0.19)
 }
 
 fn canopy(x: i32, y: i32) -> Px {
-    let rim = x.min(31 - x).min(y.min(31 - y));
-    if rim == 0 {
-        return ink(0x475873, 0.27, 0.37);
-    }
-    if rim == 1 {
-        return ink(if y < 16 { 0x91CBE2 } else { 0x6393B5 }, 0.36, 0.86);
+    match inset(x, y) {
+        0 => return pigment(0x424B58, 0.19, 0.10),
+        1 if y == 1 || x == 1 => return pigment(0x89A5AD, 0.22, 0.25),
+        1 => return pigment(0x607C89, 0.20, 0.20),
+        _ => {}
     }
     if y <= 3 || y >= 28 {
-        return ink(if y <= 3 { 0x6098BA } else { 0x507D9D }, 0.2, 0.8);
+        return pigment(if y <= 3 { 0x658692 } else { 0x526B7A }, 0.16, 0.19);
     }
-    // Keep a two-texel gap between each reflection and its shorter echo
-    // so the stripes stay separate on low panes. Leave the visor clear.
+    // Preserve the clear sight line over the visor and the two-texel gap
+    // between each main reflection and its shorter echo on low panes.
     match x + y {
-        10..=12 if y <= 6 => ink(0x9FD9F3, 0.19, 0.9),
-        10..=11 if y <= 9 => ink(0x72B6D8, 0.19, 0.83),
-        15..=16 if (8..=11).contains(&y) => ink(0x5084A6, 0.19, 0.76),
-        40..=42 if y <= 15 => ink(0x84C3E5, 0.19, 0.86),
-        41..=42 if y <= 19 => ink(0x609FC5, 0.19, 0.8),
-        45..=46 if y <= 19 => ink(0x5084A6, 0.19, 0.76),
+        10..=12 if y <= 6 => pigment(0xB5C9C6, 0.16, 0.34),
+        10..=11 if y <= 9 => pigment(0x88A8AF, 0.16, 0.27),
+        15..=16 if (8..=11).contains(&y) => pigment(0x648693, 0.16, 0.21),
+        40..=42 if y <= 15 => pigment(0x98B7B9, 0.16, 0.30),
+        41..=42 if y <= 19 => pigment(0x7C9DA6, 0.16, 0.24),
+        45..=46 if y <= 19 => pigment(0x5E7C8B, 0.16, 0.18),
         _ => clear(),
     }
 }
 
+/// Wide flutes in a moulded lamp. The centre carries the model's light
+/// through the smallest brake lights and the seeker on a missile nose.
+fn lens(x: i32, y: i32) -> Px {
+    let a = x.min(31 - x);
+    let b = y.min(31 - y);
+    match a.min(b) {
+        0..=1 => pigment(0xA7A5AA, 0.09, 0.12),
+        2..=3 => pigment(0xC5C6C8, 0.14, 0.19),
+        _ if (6..=9).contains(&y) && x < 19 => pigment(0xFAF8EF, 0.24, 0.38),
+        _ if y >= 24 => pigment(0xCDCDCB, 0.16, 0.17),
+        _ => match x % 8 {
+            0 | 1 => pigment(0xD4D4D4, 0.18, 0.18),
+            2..=4 => pigment(0xEEEEE8, 0.24, 0.29),
+            _ => pigment(0xE2E2DE, 0.21, 0.24),
+        },
+    }
+}
+
 fn display(x: i32, y: i32) -> Px {
-    let rim = x.min(31 - x).min(y.min(31 - y));
-    if rim == 0 {
-        return ink(0x18202F, 0.13, 0.17);
+    match inset(x, y) {
+        0 => return pigment(0x24232D, 0.13, 0.06),
+        1 if x == 1 || y == 1 => return pigment(0x716C6C, 0.27, 0.17),
+        1..=2 => return pigment(0x434652, 0.22, 0.12),
+        _ => {}
     }
-    if rim == 1 {
-        return ink(0x617186, 0.36, 0.5);
+    // Three status lights below the sight, with amber at the centre.
+    let led = |c| pigment(c, 0.17, 0.14).glow(0.26);
+    if (24..=26).contains(&y) {
+        match x {
+            5..=10 => return led(0xDC7856),
+            12..=19 => return led(0xE9BE74),
+            21..=26 => return led(0x77BBAF),
+            _ => {}
+        }
     }
-    if rim == 2 {
-        return ink(0x243349, 0.25, 0.22);
-    }
-    let led = |c| ink(c, 0.17, 0.61).glow(0.45);
-    let dx = x - 15;
-    let dy = y - 13;
+    let dx = 15 - x.min(31 - x);
+    let dy = (y - 13).abs();
     let r = dx * dx + dy * dy;
-    if (24..=27).contains(&y) && x % 4 < 3 && (5..27).contains(&x) {
-        return led(match x {
-            5..=11 => 0xFF9256,
-            12..=20 => 0xFFE9A7,
-            _ => 0x61E5FF,
-        });
+    if dx + dy <= 3 || dx == 0 && dy <= 5 || dy == 0 && dx <= 5 {
+        return led(0xF5CE7D);
     }
-    if dy == -1 && dx.abs() < 5 || dx == 0 && (-3..=2).contains(&dy) {
-        return led(0xFFF793);
+    if (8..=11).contains(&dx) && dy <= 1 {
+        return led(0xB2D5BF);
     }
-    if (69..=85).contains(&r) || (28..=35).contains(&r) {
-        return led(0x67E5DB);
+    if (49..=80).contains(&r) {
+        return led(if y < 14 { 0x80C6B9 } else { 0x548F92 });
     }
-    if (x + 3 * y) % 8 == 3 && r < 66 {
-        return led(0x278FA5);
+    pigment(if r < 50 { 0x27404A } else { 0x1D2833 }, 0.16, 0.11)
+}
+
+fn chevron(x: i32, y: i32) -> Px {
+    match (x + y) % 16 {
+        0..=5 => pigment(0xE2AA50, 0.21, 0.14),
+        6..=7 => pigment(0xC88A40, 0.19, 0.10),
+        _ => pigment(0x38333A, 0.16, 0.08),
     }
-    if (x == 5 || x == 26) && y % 3 == 2 {
-        return led(0xABDFFF);
-    }
-    ink(if y % 2 == 0 { 0x153044 } else { 0x1B435C }, 0.16, 0.57)
 }
 
 fn roundel(x: i32, y: i32) -> Px {
-    // Folded wings around a four-point star. Keep the centre line bright
-    // and repeat the outline under each feather for a stamped badge.
-    let a = if x < 16 { 15 - x } else { x - 16 };
+    // A brass star on midnight enamel. The stepped wings are read as a
+    // single pale silhouette at distance, with three vanes up close.
+    let a = 15 - x.min(31 - x);
     let b = (y - 15).abs();
-    if a + b < 5 || (a <= 1 && b <= 7) || (b <= 1 && a <= 6) {
-        return ink(if a + b < 3 { 0xFFF1A9 } else { 0xFFFDF0 }, 0.32, 0.64);
+    if a + b <= 5 || a == 0 && b <= 7 || b == 0 && a <= 6 {
+        return pigment(if y <= 15 { 0xF8DB93 } else { 0xE7AC56 }, 0.28, 0.28);
     }
     if a * a + b * b <= 9 * 9 {
-        return ink(if a * a + b * b >= 7 * 7 { 0x91E6FF } else { 0x214881 }, 0.26, 0.55);
+        return if a * a + b * b >= 7 * 7 {
+            pigment(0xAEC7BD, 0.23, 0.19)
+        } else {
+            pigment(0x2F425D, 0.19, 0.15)
+        };
     }
     if (10..22).contains(&y) && a < 16 - ((y - 10) / 4) * 2 {
-        return ink(
-            match (y - 10) % 4 {
-                0 => 0xF9FFFF,
-                1..=2 => 0xBCE7FF,
-                _ => 0x1D3253,
-            },
-            0.26,
-            0.56,
-        );
+        return match (y - 10) % 4 {
+            3 => pigment(0x536477, 0.13, 0.09),
+            _ if y < 14 => pigment(0xEEE4C8, 0.24, 0.20),
+            _ => pigment(0xC7D3C7, 0.22, 0.16),
+        };
     }
     clear()
 }
 
 pub(super) fn paint(s: Skin) -> Art {
-    let relief = match s {
-        Skin::Tread | Skin::Radiator => 0.64,
-        Skin::Canopy | Skin::Enamel => 0.17,
-        _ => 0.32,
+    let (relief, face): (f32, fn(i32, i32) -> Px) = match s {
+        Skin::Enamel => (0.12, enamel),
+        Skin::Airframe => (0.14, airframe),
+        Skin::Machined => (0.20, machined),
+        Skin::Carbon => (0.11, carbon),
+        Skin::Tread => (0.31, tread),
+        Skin::Radiator => (0.27, radiator),
+        Skin::Upholstery => (0.15, upholstery),
+        Skin::Canopy => (0.04, canopy),
+        Skin::Lens => (0.11, lens),
+        Skin::Console => (0.08, display),
+        Skin::Chevron => (0.07, chevron),
+        Skin::Roundel => (0.09, roundel),
+        _ => unreachable!("only motor surfaces reach this painter"),
     };
-    Art::fill(relief, |u, v| {
-        let (x, y) = ((u * 32.0) as i32, (v * 32.0) as i32);
-        match s {
-            Skin::Enamel => enamel(x, y),
-            Skin::Airframe => airframe(x, y),
-            Skin::Machined => machined(x, y),
-            Skin::Carbon => {
-                let b = ((x / 2 + y / 2) % 4) < 2;
-                let strand = if b { y } else { x };
-                let k = if b { 206 } else { 182 };
-                metal(
-                    k + (strand % 2) as u32 * 18 + grain(x, y),
-                    if b { 0.20 } else { 0.15 },
-                    0.21,
-                )
-            }
-            Skin::Tread => tread(x, y),
-            Skin::Radiator => match (x % 16, y % 4) {
-                (0, _) => metal(162, 0.31, 0.34),
-                (1, _) | (_, 0) => metal(255, 0.39, 0.68),
-                (_, 1) => metal(184, 0.28, 0.48),
-                (_, 2) => metal(109, 0.12, 0.14),
-                _ => metal(54, 0.02, 0.04),
-            },
-            Skin::Upholstery => upholstery(x, y),
-            Skin::Canopy => canopy(x, y),
-            Skin::Lens => {
-                let k = [166, 203, 239, 255][(x % 4) as usize];
-                metal(
-                    if y % 4 == 0 { k * 3 / 4 } else { k },
-                    0.12 + (x % 4) as f32 * 0.05,
-                    0.87,
-                )
-            }
-            Skin::Console => display(x, y),
-            Skin::Chevron => {
-                if (x + y) % 16 < 8 {
-                    ink(0xFFC856, 0.21, 0.51)
-                } else {
-                    ink(0x252A38, 0.14, 0.34)
-                }
-            }
-            Skin::Roundel => roundel(x, y),
-            _ => unreachable!("only motor surfaces reach this painter"),
-        }
-    })
+    Art::fill(relief, |u, v| face((u * 32.0) as i32, (v * 32.0) as i32))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn rotating_shoulders_match_all_four_tread_sections() {
+        let art = paint(Skin::Tread);
+        for y in 8..32 {
+            for x in 0..32 {
+                let i = y * 32 + x;
+                let shoulder = (y % 8) * 32 + x;
+                assert_eq!(art.rgb[i], art.rgb[shoulder]);
+                assert_eq!(art.height[i], art.height[shoulder]);
+            }
+        }
+    }
 
     #[test]
     fn built_panels_are_distinct_and_masks_keep_their_centres_open() {

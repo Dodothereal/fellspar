@@ -154,6 +154,9 @@ fn main() {
         std::process::exit(2);
     }
     match args.get(1).map(String::as_str) {
+        Some("sheet") if args[2].to_ascii_lowercase().ends_with(".html") => {
+            paint::book::write(&args[2]).expect("write texture book");
+        }
         Some("sheet") => {
             let (w, h, px) = paint::contact_sheet(opt(&args, "--cols", 16), opt(&args, "--from", 0));
             save_png(&args[2], w, h, &px);
@@ -181,6 +184,7 @@ fellspar shot <file.png>      render a view with --dimension surface|cinderdeep|
 fellspar parade <file.png>    render all creatures or choose one with --only Bramblehart
                               set the pose with --age, --stride, --pace, --turn and --seed, and distance with --back
 fellspar sheet <file.png>     render every texture
+fellspar sheet <file.html>    inspect the atlas and all its mip levels offline
 fellspar icon <file.png>      paint the app icon or --wordmark at --size pixels wide
 fellspar sounds <folder>      write every sound effect and some music as WAV
 fellspar bench [--json f]     measure speed, or use --only play for all three dimensions

@@ -1,4 +1,4 @@
-use super::{PX, Stage, Vec3, it, relic_colors, rgb};
+use super::{PX, Stage, Vec3, it};
 use crate::models::{HandPose, hand};
 use crate::render::actors::{Actor, EXTRUDED, HAND};
 use glam::Vec2;
@@ -39,7 +39,6 @@ fn relics_keep_the_tool_grip_but_move_their_own_parts() {
 
 #[test]
 fn prism_arrows_fan_from_one_nock_and_release_together() {
-    let string = rgb(relic_colors(it::PRISM_BOW)[2][5]);
     let shafts = |s: &Stage| {
         s.list.iter().filter_map(|a| {
             let nock = point(a, Vec3::Z * 0.5);
@@ -64,7 +63,7 @@ fn prism_arrows_fan_from_one_nock_and_release_together() {
             let front = a.lerp(b, (a.z + 2.0 * PX) / (a.z - b.z));
             assert!(front.x < -2.5 * PX, "shaft {i} clips the grip at {draw}");
         }
-        let halves = s.list.iter().filter(|a| a.tint == string);
+        let halves = s.list.iter().filter(|a| crate::models::preview::bow_string(a));
         assert_eq!(halves.clone().count(), 2);
         for half in halves {
             let end = point(half, Vec3::Y * 0.5);
