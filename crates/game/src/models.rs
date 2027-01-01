@@ -4,12 +4,18 @@
 
 use crate::paint::{items::Skin, skin_layer};
 use crate::render::actors::{Stage, rgb};
+use cladding::Cladding;
 use fellspar_core::creature::{Creature, Kind, Mood};
 use fellspar_core::sim::DT;
 use fellspar_core::tex::Tex;
 use glam::{Quat, Vec2, Vec3, vec2, vec3};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+mod cladding;
+mod sentinels;
+mod sovereigns;
+mod moonwake;
+mod kilnheart;
 mod wildlife;
 mod bramblehart;
 mod frostfox;
@@ -56,6 +62,8 @@ pub struct Pose {
     pub lunge: f32,
     pub follow: f32,
     pub recoil: f32,
+    pub windup: f32,
+    pub fury: f32,
     pub seed: u32,
 }
 
@@ -102,7 +110,11 @@ impl Pose {
         // The thrower's cooldown is random. The event clock starts on the
         // throw itself, just as it does on a bite, swipe or slam.
         let (hit, hold, end) = match k {
-            Kind::Colossus => (0.13, 0.21, 0.67),
+            Kind::Colossus | Kind::Bellkeeper | Kind::Sunspindle => (0.13, 0.21, 0.67),
+            Kind::Elderbloom | Kind::Stormcrown => (0.15, 0.28, 0.78),
+            Kind::Moonwake => (0.24, 0.43, 1.15),
+            Kind::Kilnheart => (0.16, 0.36, 0.85),
+            Kind::Thornback | Kind::Glasswing => (0.06, 0.16, 0.48),
             Kind::Thornling => (0.08, 0.12, 0.42),
             _ => (0.055, 0.09, 0.32),
         };
@@ -131,6 +143,8 @@ impl Pose {
             lunge: pulse(t, hit, hold, end),
             follow: pulse(t - hit * 0.45, hit * 1.18, hold, end),
             recoil,
+            windup: c.vigil.as_deref().map_or(0.0, |d| d.windup(alpha)),
+            fury: c.vigil.as_deref().map_or(0.0, |d| d.fury()),
             seed,
         }
     }
@@ -156,6 +170,10 @@ pub fn draw(s: &mut Stage, k: Kind, p: &Pose) {
         Kind::Frostfox => frostfox::draw(s, p),
         Kind::Sailwing => sailwing::draw(s, p),
         Kind::Ribbonray => ribbonray::draw(s, p),
+        Kind::Thornback | Kind::Glasswing | Kind::Bellkeeper => sentinels::draw(s, k, p),
+        Kind::Elderbloom | Kind::Sunspindle | Kind::Stormcrown => sovereigns::draw(s, k, p),
+        Kind::Moonwake => moonwake::draw(s, p),
+        Kind::Kilnheart => kilnheart::draw(s, p),
         Kind::Arrow | Kind::Barb => missile(s, k, p),
         Kind::Drop | Kind::Falling => {}
     }

@@ -78,14 +78,24 @@ fn terrain_version_survives_checkpoints_and_first_and_return_crossings() {
     cinder.landing = false;
     v.other(Cinder).unwrap().save("Terrain", 67, &mut cinder).unwrap();
     let path = dir.join("world.json");
+    let mut surface: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    surface.as_object_mut().unwrap().remove("vigils");
+    surface["player"].as_object_mut().unwrap().remove("journal");
+    for realm in surface["away"].as_array_mut().unwrap() {
+        realm.as_object_mut().unwrap().remove("vigils");
+    }
     let old = unmarked_header(dir);
-    for expanded in [true, false] {
-        // Pre-expansion 0.3 saves already used the current checkpoint format.
-        if !expanded { fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap(); }
+    for (expanded, vigils) in [(true,true), (true,false), (false,false)] {
+        // 0.4 has the additional biomes but none of the bell courts.
+        if !vigils {
+            fs::write(&path, serde_json::to_vec(if expanded { &surface } else { &old }).unwrap()).unwrap();
+        }
         let header = Vault::header(dir).unwrap();
         assert_eq!(header.backup_version(), None);
         let mut sim = Vault::restore(header);
         assert_eq!(sim.world.generator.expanded, expanded);
+        assert_eq!(sim.world.generator.has_vigils(), vigils);
+        assert_eq!(sim.player.journal.cache_count(), 0);
         for dimension in [Surface, Aether, Cinder] {
             sim = sim.crossing(67, dimension).unwrap();
             assert_eq!(sim.world.generator.expanded, expanded);
@@ -93,9 +103,12 @@ fn terrain_version_survives_checkpoints_and_first_and_return_crossings() {
             v.other(dimension).unwrap().save("Terrain", 67, &mut sim).unwrap();
             let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(json["expanded"], expanded);
+            assert_eq!(json["vigils"], vigils);
+            assert!(json["away"].as_array().unwrap().iter().all(|r| r["vigils"] == vigils));
             assert!(json["away"].as_array().unwrap().iter().all(|r| r["expanded"] == expanded));
             sim = Vault::restore(Vault::header(dir).unwrap());
             assert_eq!(sim.world.generator.expanded, expanded);
+            assert_eq!(sim.world.generator.has_vigils(), vigils);
         }
     }
 }
@@ -182,7 +195,7 @@ fn older_block_dictionary_is_append_only_even_after_repeated_edits() {
         let mark = with_meta(id::CHALK, meta);
         let section = Arc::make_mut(&mut col.blocks[6]);
         section.set(114, mark);
-        for (i, id) in (id::HEATHER_SWARD..=id::ROSE_BRICK).enumerate() {
+        for (i, id) in (id::HEATHER_SWARD..=id::STAR_LIT).enumerate() {
             section.set(i, with_meta(id, meta));
         }
         v.store(&col, 1 << 6);
@@ -191,7 +204,7 @@ fn older_block_dictionary_is_append_only_even_after_repeated_edits() {
             let mut fresh = generate(&sim.world.generator, pos);
             assert_eq!(vault.apply(&mut fresh), 1 << 6);
             assert_eq!(fresh.blocks[6].get(114), mark);
-            for (i, id) in (id::HEATHER_SWARD..=id::ROSE_BRICK).enumerate() {
+            for (i, id) in (id::HEATHER_SWARD..=id::STAR_LIT).enumerate() {
                 assert_eq!(fresh.blocks[6].get(i), with_meta(id, meta));
             }
         }

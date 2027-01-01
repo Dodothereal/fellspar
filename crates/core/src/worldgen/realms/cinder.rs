@@ -2,11 +2,12 @@
 //! fluted vents break the skyline and expose a second, mineral-rich landscape
 //! of chambers in their sides.
 
-use super::{Biome, Bridge, Landmark, Profile, Site, noise};
+use super::{Biome, Bridge, Generator, Landmark, Profile, Site, noise};
 use crate::block::{id, reg};
 use crate::chunk::Y_MIN;
 use crate::noise::{mix, smooth};
-use crate::worldgen::flora::Tree;
+use crate::worldgen::flora::{self, Tree};
+use crate::worldgen::ruins::{self, Ruin};
 
 pub(super) const CELL: i32 = 240;
 pub(super) const OFFSET: i32 = -72;
@@ -14,6 +15,19 @@ pub(super) const OFFSET: i32 = -72;
 pub(in crate::worldgen) const STRATA_BASE: i32 = -25;
 const LANDING: i32 = 18;
 pub(super) const MINE: Site = Site { x: 34, y: LANDING, z: 8, hash: 31, kind: Landmark::Mine };
+const WORKS_X: i32 = -84;
+const ROAD_Z: i32 = MINE.z;
+const WEST: i32 = -58;
+const EAST: i32 = -10;
+const RAIL: i32 = 3;
+
+pub(super) fn ironworks(seed: u32) -> ruins::Site {
+    ruins::Site { x: WORKS_X, y: LANDING, z: ROAD_Z, hash: mix(WORKS_X, 83, ROAD_Z, seed), kind: Ruin::Ironworks }
+}
+
+fn foundation(x: i32, z: i32) -> bool {
+    (x - WORKS_X).abs().max((z - ROAD_Z).abs()) <= Ruin::Ironworks.radius()
+}
 
 pub(super) fn site(seed: u32, i: i32, j: i32) -> Option<Site> {
     let hash = mix(i, 41, j, seed);
@@ -75,7 +89,7 @@ fn volcano(m: u32, dx: i32, dz: i32, ribs: f32, rough: f32) -> (f32, bool) {
     }
 }
 
-pub(super) fn sample(seed: u32, x: i32, z: i32, step: i32) -> Profile {
+pub(super) fn sample(seed: u32, x: i32, z: i32, step: i32, vigils: bool) -> Profile {
     let broad = noise(seed, x, z, 102);
     let folds = noise(seed, x, z, 37);
     let rough = noise(seed, x, z, 11);
@@ -173,15 +187,151 @@ pub(super) fn sample(seed: u32, x: i32, z: i32, step: i32) -> Profile {
         };
         (stone, Biome::Stairlands)
     };
-    Profile { top, bottom: Y_MIN, biome, cap, strata: (folds * 3.0 + rough * 1.8) as i32, bridge }
+    let mut p = Profile { top, bottom: Y_MIN, biome, cap, strata: (folds * 3.0 + rough * 1.8) as i32, bridge };
+    if vigils && (WORKS_X - 44..=2).contains(&x) && (z - ROAD_Z).abs() <= 44 {
+        grade(&mut p, x, z, step, rough, ribs);
+    }
+    p
 }
 
-pub(super) fn tree(seed: u32, x: i32, z: i32, p: Profile, hash: u32) -> Option<Tree> {
+/// A broad pedestal of ash and fluted rock with a channel to the east.
+/// Carve the fault independently from the bridge so the map shows a road
+/// and the view from below shows four open arches over the ember sea.
+fn grade(p: &mut Profile, x: i32, z: i32, step: i32, rough: f32, ribs: f32) {
+    if foundation(x, z) {
+        p.top = LANDING;
+        p.cap = id::BASALT_BRICK;
+        p.biome = Biome::Stairlands;
+        return;
+    }
+
+    let side = z - ROAD_Z;
+    let (a, b) = ((x - WORKS_X).abs(), side.abs());
+    // Clip only the outer corners. Keep a shoulder beyond every wall.
+    let edge = a.max(b) as f32 + 0.25 * (a.min(b) - 14).max(0) as f32;
+    let cut = edge + (rough * 2.7 + ribs) * smooth(24.0, 31.0, edge);
+    let apron = smooth(40.0, 33.0, cut);
+    let coast = smooth(25.0, 31.0, cut);
+    let channel = smooth(-62.0, -53.0, x as f32) * smooth(-6.0, -17.0, x as f32)
+        * smooth(22.0, 12.0, b as f32 + 3.0 * rough + 1.5 * ribs);
+    if apron > 0.0 || channel > 0.0 {
+        let bed = -6.0 + rough * 2.0;
+        let cliff = LANDING as f32 + coast * (bed - LANDING as f32);
+        let bank = p.top as f32 + apron * (cliff - p.top as f32);
+        let top = (bank + channel * (bed - bank)).round() as i32;
+        p.top = if top == 0 { -1 } else { top };
+        (p.cap, p.biome) = if p.top < 0 {
+            (id::BASALT, Biome::River)
+        } else {
+            let cap = if ribs > 0.5 {
+                id::CINDERROCK
+            } else if rough < -0.15 {
+                id::SHALE
+            } else {
+                id::ASH_SWARD
+            };
+            (cap, Biome::Stairlands)
+        };
+    }
+
+    // L3 samples fall four blocks to either side of the centre line.
+    // Retain one strip, including both abutments. Ordinary terrain rounds
+    // down to y=16 here, leaving a gap against the y=17 deck and paving.
+    let side = if step == 8 && side == 4 { 0 } else { side };
+    if side.abs() > RAIL || x <= WORKS_X || step > 8 {
+        return;
+    }
+    p.biome = Biome::Stairlands;
+    if (WEST..=EAST).contains(&x) || step == 8 && x < 0 {
+        p.top = p.top.min(LANDING - 2);
+        p.cap = id::BASALT;
+        let along = EAST - x.clamp(WEST, EAST);
+        p.bridge = Some(Bridge { from: LANDING, to: LANDING, side, along, length: EAST - WEST, sag: 0 });
+    } else {
+        // The elbow at the arrival compass and the last three blocks up
+        // to the ironworks are solid ground, flush with the bridge deck.
+        p.top = LANDING;
+        p.cap = paving(EAST - x, side.abs());
+    }
+}
+
+// A copper chevron points west in each bay and on the turn off the
+// arrival compass. Five full blocks of paving fit between the rails.
+fn paving(along: i32, side: i32) -> u16 {
+    let phase = along.rem_euclid(12);
+    match (side, phase) {
+        (RAIL, 0) => id::IRON_PLATE,
+        (RAIL, _) => id::VERDIGRIS,
+        (_, 0) => id::BASALT_PILLAR,
+        (0, 8) => id::WICKLIGHT,
+        _ if phase + side == 8 => id::COPPER_PLATE,
+        (2, _) => id::COPPER_PATINA,
+        (0, 5..=7) => id::CINDER_BRICK,
+        _ => id::BASALT_BRICK,
+    }
+}
+
+fn causeway(b: Bridge, bed: i32, step: i32, mut put: impl FnMut(i32, u16)) {
+    let side = b.side.abs();
+    let mut pier = ((b.along + 6) % 12 - 6).abs();
+    // At L3 keep the middle pier. Both of its neighbours miss that grid.
+    if step == 8 && (b.along - b.length / 2).abs() <= 4 {
+        pier = 0;
+    }
+    let spring = match pier {
+        0 | 1 => bed,
+        2 => LANDING - 11,
+        3 => LANDING - 7,
+        4 => LANDING - 5,
+        5 => LANDING - 4,
+        _ => LANDING - 3,
+    };
+    for y in spring.max(bed)..LANDING - 1 {
+        let block = if side < RAIL {
+            id::DARK_BRICK
+        } else if pier <= 1 {
+            match y {
+                1 | 12 | 16 => id::IRON_PLATE,
+                2 | 11 => id::COPPER_PLATE,
+                5..=8 if pier == 0 => id::CINDERROCK,
+                _ => id::BASALT_PILLAR,
+            }
+        } else if y == spring {
+            if pier == 6 { id::WICKLIGHT } else { id::IRON_PLATE }
+        } else {
+            id::CINDER_BRICK
+        };
+        put(y, block);
+    }
+    put(LANDING - 1, paving(b.along, side));
+    if side != RAIL || step > 1 {
+        return;
+    }
+
+    // The amber crowns mark both ends and the midpoint. Shorter teal
+    // beacons sit between them, all on the same line as the guard rail.
+    let finial: &[u16] = match pier {
+        0 if b.along % 24 == 0 => &[
+            id::BASALT_PILLAR, id::COPPER_PLATE, id::GLASS_TEAL, id::CRYSTAL_CYAN, id::IRON_PLATE, id::LANTERN_WARM,
+        ],
+        0 => &[id::BASALT_PILLAR, id::WICKLIGHT, id::VERDIGRIS, id::LANTERN_CYAN],
+        1 => &[id::DARK_BRICK, id::COPPER_PATINA],
+        _ => &[reg().fence_of(id::DARK_BRICK).unwrap()],
+    };
+    for (dy, &block) in finial.iter().enumerate() {
+        put(LANDING + dy as i32, block);
+    }
+}
+
+pub(super) fn tree(g: &Generator, x: i32, z: i32, p: Profile, hash: u32) -> Option<Tree> {
+    if g.has_vigils() && (WORKS_X..=0).contains(&x) && (z - ROAD_Z).abs() <= RAIL + flora::REACH {
+        return None;
+    }
     if (x.abs() <= 13 && z.abs() < 84) || ((-5..=44).contains(&x) && (z - 8).abs() < 8) {
         return None;
     }
     let (i, j) = ((x + CELL / 2).div_euclid(CELL), (z - OFFSET + CELL / 2).div_euclid(CELL));
-    if site(seed, i, j).is_some_and(|s| (x - s.x).abs().max((z - s.z).abs()) < 15) {
+    if site(g.seed, i, j).is_some_and(|s| (x - s.x).abs().max((z - s.z).abs()) < 15) {
         return None;
     }
     match p.cap {
@@ -193,7 +343,8 @@ pub(super) fn tree(seed: u32, x: i32, z: i32, p: Profile, hash: u32) -> Option<T
 
 /// A pocket with connected floors and clusters of larger crystals growing
 /// both up and down. An irregular ceiling opens out of the side of the crag.
-fn grotto(seed: u32, x: i32, z: i32, top: i32, mut put: impl FnMut(i32, u16)) {
+fn grotto(g: &Generator, x: i32, z: i32, top: i32, mut put: impl FnMut(i32, u16)) {
+    let seed = g.seed;
     let h = mix(x, 127, z, seed);
     let chamber = noise(seed ^ 91, x, z, 22);
     let detail = noise(seed, x, z, 6);
@@ -231,6 +382,9 @@ fn grotto(seed: u32, x: i32, z: i32, top: i32, mut put: impl FnMut(i32, u16)) {
     };
     let floor = -53 + (noise(seed, x, z, 57) * 8.0) as i32;
     carve(floor, floor + (8.0 + chamber * 19.0 + detail * 3.0) as i32, false);
+    if g.has_vigils() && foundation(x, z) {
+        return;
+    }
     if geode {
         let d = ((x - 34) as f32 / 15.0).powi(2) + ((z - 8) as f32 / 10.0).powi(2);
         let lane = x <= 34 && (z - 8).abs() <= 3;
@@ -248,7 +402,8 @@ fn grotto(seed: u32, x: i32, z: i32, top: i32, mut put: impl FnMut(i32, u16)) {
 }
 
 #[inline]
-pub(super) fn paint(p: Profile, seed: u32, x: i32, z: i32, step: i32, mut put: impl FnMut(i32, u16)) {
+pub(super) fn paint(p: Profile, g: &Generator, x: i32, z: i32, step: i32, mut put: impl FnMut(i32, u16)) {
+    let seed = g.seed;
     let h = mix(x, 61, z, seed);
     let base = if step == 1 { STRATA_BASE } else { -16 };
     debug_assert!(p.top > STRATA_BASE);
@@ -275,7 +430,7 @@ pub(super) fn paint(p: Profile, seed: u32, x: i32, z: i32, step: i32, mut put: i
     }
     if step == 1 {
         if p.cap != id::EMBERFLOW {
-            grotto(seed, x, z, p.top, &mut put);
+            grotto(g, x, z, p.top, &mut put);
         }
         if p.cap == id::EMBER_SWARD && (x.abs() > 5 || z.abs() > 5) && h & 3 == 0 {
             put(
@@ -289,6 +444,11 @@ pub(super) fn paint(p: Profile, seed: u32, x: i32, z: i32, step: i32, mut put: i
         }
     }
     let Some(b) = p.bridge else { return };
+    // The foundry viaduct runs north of the landing, the mine road south.
+    if z > 0 {
+        causeway(b, p.top, step, put);
+        return;
+    }
     let edge = b.side.abs() == 2;
     let pier = (b.along + 7).rem_euclid(14) - 7;
     let depth = match pier.abs() {
@@ -320,3 +480,6 @@ pub(super) fn paint(p: Profile, seed: u32, x: i32, z: i32, step: i32, mut put: i
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

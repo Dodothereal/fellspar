@@ -5,8 +5,7 @@ use crate::noise::{mix, smooth};
 use crate::worldgen::surface::Biome;
 
 pub(super) const CELL: i32 = 152;
-const COURT: i32 = 12;
-const BLEND: i32 = 21;
+pub(super) const BLEND: i32 = 21;
 
 /// Common landmarks share a climate with rarer neighbours.
 fn choose(b: Biome, roll: u32) -> Ruin {
@@ -38,7 +37,7 @@ fn choose(b: Biome, roll: u32) -> Ruin {
     }]
 }
 
-fn center(g: &Generator, cx: i32, cz: i32) -> (i32, i32, u32) {
+pub(super) fn center(g: &Generator, cx: i32, cz: i32) -> (i32, i32, u32) {
     let h = mix(cx, 629, cz, g.seed);
     let at = |v, r: u32| v * CELL + BLEND + 3 + (r % (CELL - 2 * BLEND - 6) as u32) as i32;
     (
@@ -152,6 +151,7 @@ impl Site {
     /// Keeping this ahead of caves, soil, water and trees avoids buried
     /// doorways, exposed square foundations and severed treetops.
     pub(super) fn grade(self, s: &mut Surface) {
+        let blend = if self.kind.court() { super::courts::BLEND } else { BLEND };
         let target = if self.kind == Ruin::Lighthouse {
             -7
         } else {
@@ -159,17 +159,17 @@ impl Site {
         };
         for iz in 0..s.n {
             let z = (s.z0 + iz as f64 * s.step).floor() as i32;
-            if (z - self.z).abs() > BLEND {
+            if (z - self.z).abs() > blend {
                 continue;
             }
             for ix in 0..s.n {
                 let x = (s.x0 + ix as f64 * s.step).floor() as i32;
                 let d = (x - self.x).abs().max((z - self.z).abs());
-                if d > BLEND {
+                if d > blend {
                     continue;
                 }
                 let i = s.at(ix, iz);
-                let a = smooth(BLEND as f32, COURT as f32, d as f32);
+                let a = smooth(blend as f32, self.kind.radius() as f32, d as f32);
                 // Bias into the middle of the voxel so rounding across
                 // neighbouring columns cannot punch a hole in the yard.
                 s.h[i] += (target as f32 + 0.45 - s.h[i]) * a;
@@ -181,11 +181,20 @@ impl Site {
     }
 
     pub(super) fn reserves(self, x: i32, z: i32) -> bool {
-        (x - self.x).abs().max((z - self.z).abs()) <= COURT + 4
+        let (dx, dz) = ((x - self.x).abs(), (z - self.z).abs());
+        let radius = self.kind.radius();
+        if self.kind == Ruin::MirrorCloister {
+            // Frame both faces of the great window with the aisle trees.
+            // Taper the ends of the glade inside the existing survey bounds.
+            let (across, along) = if self.turn() & 1 == 0 { (dx, dz) } else { (dz, dx) };
+            let end = super::courts::BLEND;
+            return across <= radius + 4 && along <= end && across + along <= end + radius;
+        }
+        dx.max(dz) <= radius + 4
     }
 
     /// Quarter-turn the plan, approach and loot together.
-    pub(super) fn project(self, (dx, dy, dz): (i32, i32, i32)) -> (i32, i32, i32) {
+    pub fn project(self, (dx, dy, dz): (i32, i32, i32)) -> (i32, i32, i32) {
         let (u, v) = match self.turn() {
             0 => (dx, dz),
             1 => (-dz, dx),

@@ -79,6 +79,8 @@ fn read(bank: &[u8], clip: &Clip, source_rate: usize, rate: f32) -> Option<Vec<f
     Some(pcm)
 }
 
+sound_pack!(adventures, "adventures");
+
 // Mono IMA WAV blocks store one full sample and step index, followed by
 // two differences per byte, low nibble first. Discard final block padding.
 fn decode(block: &[u8], frames: usize, out: &mut Vec<f32>) {

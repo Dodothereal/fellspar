@@ -5,19 +5,21 @@ mod engine;
 pub use engine::VehicleSound;
 mod foley;
 pub mod music;
+mod keepers;
+pub mod records;
 mod patches;
 pub mod synth;
 
 use ambience::Ambience;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
-use fellspar_core::worldgen::Dimension;
+use fellspar_core::{creature::Kind, worldgen::Dimension};
 use music::{Composer, MixerRoom, Mood, Room};
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock};
-pub use synth::Cue;
+pub use synth::{Adventure, Cue};
 
 type Bank = FxHashMap<Cue, OnceLock<Vec<Arc<[f32]>>>>;
 const VOICES: usize = 56;
@@ -52,7 +54,18 @@ impl Shuffle {
     }
 }
 
+// The adventure pack is mastered at 32 kHz. Keep those clips at that rate
+// on larger devices and let the existing pitched voice do the interpolation.
+fn adventure_rate(c: Cue, sr: f32) -> Option<f32> {
+    match c {
+        Cue::Adventure(_) => Some(sr.min(32_000.0)),
+        Cue::Voice(k) | Cue::Slain(k) if k.keeper() => Some(sr.min(32_000.0)),
+        _ => None,
+    }
+}
+
 fn load_takes(c: Cue, sr: f32) -> Vec<Arc<[f32]>> {
+    let sr = adventure_rate(c, sr).unwrap_or(sr);
     (0..synth::takes(c)).map(|k| synth::render(c, k, sr).into()).collect()
 }
 
@@ -123,6 +136,9 @@ pub struct Dials {
     /// Insects on warm nights.
     crickets: AtomicU32,
     mood: AtomicU32,
+    /// One-based slot in the encounter repertoire. Zero leaves the score alone.
+    encounter: AtomicU32,
+    record: AtomicU32,
     dimension: AtomicU32,
     /// Everything pauses with the game.
     hush: AtomicU32,
@@ -169,6 +185,7 @@ pub struct Audio {
     rate: f32,
     sample_rate: f32,
     last_call: Option<u32>,
+    last_drill: Option<u32>,
 }
 
 impl Audio {
@@ -233,6 +250,7 @@ impl Audio {
             rate: bank_sr / sr,
             sample_rate: sr,
             last_call: None,
+            last_drill: None,
         })
     }
 
@@ -242,6 +260,17 @@ impl Audio {
             return;
         }
         let Some(takes) = self.bank.get(&c).and_then(OnceLock::get) else { return };
+        // A quick face cut can begin, chip and break in a single callback.
+        // Gate only the motor, leaving other tool and combat sounds alone.
+        let drill = if c == Cue::Adventure(Adventure::Drill) {
+            let now = self.dials.frames.load(Ordering::Relaxed);
+            if self.last_drill.is_some_and(|last| now.wrapping_sub(last) < (0.36 * self.sample_rate) as u32) {
+                return;
+            }
+            Some(now)
+        } else {
+            None
+        };
         // Share one gap across peaceful species before they can fill the
         // queue. Distant calls leave more space for nearby ones. Enemy
         // warnings and the feedback from a strike always pass through.
@@ -275,16 +304,18 @@ impl Audio {
         };
         let pan = pan.clamp(-1.0, 1.0) * 0.8;
         let gain = gain.min(2.0);
+        let rate = adventure_rate(c, self.sample_rate).map_or(self.rate, |sr| sr / self.sample_rate);
         let voice = Voice {
             data: takes[index].clone(),
             at: 0.0,
-            rate: self.rate * pitch.clamp(0.25, 4.0),
+            rate: rate * pitch.clamp(0.25, 4.0),
             left: gain * (0.5 - pan * 0.5).sqrt(),
             right: gain * (0.5 + pan * 0.5).sqrt(),
             fade: None,
         };
-        if self.send.try_send(voice).is_ok() && call.is_some() {
-            self.last_call = call;
+        if self.send.try_send(voice).is_ok() {
+            if call.is_some() { self.last_call = call; }
+            if drill.is_some() { self.last_drill = drill; }
         }
     }
 
@@ -311,6 +342,13 @@ impl Audio {
         if dial.load(Ordering::Relaxed) != dimension as u32 {
             dial.store(dimension as u32, Ordering::Relaxed);
         }
+    }
+
+    /// Follow the active keeper through all phases of its battle. Safe to send
+    /// each frame. None or an ordinary creature restores the mood from air().
+    pub fn encounter(&mut self, keeper: Option<Kind>) {
+        let slot = keeper.and_then(|k| synth::ENCOUNTERS.iter().position(|&v| v == k));
+        self.dials.encounter.store(slot.map_or(0, |i| i as u32 + 1), Ordering::Relaxed);
     }
 
     pub fn air(&self, a: Air, mood: Mood) {
@@ -439,6 +477,9 @@ impl Mixer {
         self.composer.journey = engine::score::theme(self.dials.motor.load(Ordering::Relaxed));
         let d = &self.dials;
         let mood = [Mood::Day, Mood::Night, Mood::Deep, Mood::Danger][d.mood.load(Ordering::Relaxed) as usize & 3];
+        let keeper = d.encounter.load(Ordering::Relaxed).checked_sub(1).map(|i| synth::ENCOUNTERS[i as usize]);
+        self.composer.encounter = keeper.and_then(keepers::theme);
+        self.composer.record = records::signal(d.record.load(Ordering::Relaxed));
         let dimension = match d.dimension.load(Ordering::Relaxed) {
             v if v == Dimension::Cinder as u32 => Dimension::Cinder,
             v if v == Dimension::Aether as u32 => Dimension::Aether,

@@ -4,7 +4,9 @@
 
 mod aether;
 mod cinder;
+mod ironworks;
 mod monuments;
+mod starfall;
 
 pub(super) use cinder::STRATA_BASE;
 
@@ -57,7 +59,7 @@ impl Profile {
     #[inline]
     pub fn paint(self, g: &Generator, x: i32, z: i32, step: i32, put: impl FnMut(i32, u16)) {
         if g.dimension == Dimension::Cinder {
-            cinder::paint(self, g.seed, x, z, step, put);
+            cinder::paint(self, g, x, z, step, put);
         } else {
             aether::paint(self, g.seed, x, z, step, put);
         }
@@ -70,8 +72,8 @@ pub(super) fn sample(g: &Generator, x: i32, z: i32) -> Profile {
 
 pub(super) fn coarse(g: &Generator, x: i32, z: i32, step: i32) -> Profile {
     match g.dimension {
-        Dimension::Aether => aether::sample(g.seed, x, z, step),
-        Dimension::Cinder => cinder::sample(g.seed, x, z, step),
+        Dimension::Aether => aether::sample(g.seed, x, z, step, g.has_vigils()),
+        Dimension::Cinder => cinder::sample(g.seed, x, z, step, g.has_vigils()),
         Dimension::Surface => unreachable!(),
     }
 }
@@ -189,6 +191,9 @@ fn sites(g: &Generator, x: i32, z: i32, extent: i32, mut visit: impl FnMut(Site)
     };
     for j in (z - offset - w / 2).div_euclid(w)..=(z + extent - offset + w / 2).div_euclid(w) {
         for i in (x - w / 2).div_euclid(w)..=(x + extent + w / 2).div_euclid(w) {
+            if g.dimension == Dimension::Aether && g.has_vigils() && (i, j) == (-1, 0) {
+                continue;
+            }
             if let Some(s) = site(g.seed, i, j)
                 && overlaps(s)
             {
@@ -199,12 +204,34 @@ fn sites(g: &Generator, x: i32, z: i32, extent: i32, mut visit: impl FnMut(Site)
 }
 
 impl Generator {
+    /// The western crossing runs on every seed, straight from the landing.
+    pub fn starfall(&self) -> Option<super::ruins::Site> {
+        (self.dimension == Dimension::Aether && self.has_vigils()).then(|| aether::palace(self.seed))
+    }
+
+    /// The other end of the crystal mine road, west of the Cinderdeep landing.
+    pub fn ironworks(&self) -> Option<super::ruins::Site> {
+        (self.dimension == Dimension::Cinder && self.has_vigils()).then(|| cinder::ironworks(self.seed))
+    }
+
+    fn realm_court(&self) -> Option<super::ruins::Site> {
+        self.starfall().or_else(|| self.ironworks())
+    }
+
+    fn court_near(&self, x: i32, z: i32, extent: i32) -> Option<super::ruins::Site> {
+        self.realm_court().filter(|s| {
+            let r = s.kind.radius();
+            (x - r..=x + extent + r).contains(&s.x) && (z - r..=z + extent + r).contains(&s.z)
+        })
+    }
+
     /// Survey the same sites the terrain builder uses, without loading columns.
     /// Callers handle map visibility and any fog of exploration.
     pub fn landmarks(&self, x: i32, z: i32, extent: i32, mut visit: impl FnMut(i32, i32, &'static str)) {
         if self.dimension == Dimension::Surface {
             super::ruins::near(self, x, z, x + extent, z + extent, |s| visit(s.x, s.z, s.kind.name()));
         } else {
+            if let Some(s) = self.court_near(x, z, extent) { visit(s.x, s.z, s.kind.name()); }
             sites(self, x, z, extent, |s| {
                 visit(s.x, s.z, match s.kind {
                     Landmark::Observatory => "Observatory",
@@ -219,6 +246,18 @@ impl Generator {
 }
 
 pub(super) fn loot(g: &Generator, x: i32, y: i32, z: i32) -> Option<Vec<Stack>> {
+    if let Some(s) = g.ironworks() && s.project((16, 0, 5)) == (x, y, z) {
+        return Some(vec![
+            Stack::new(it::TONIC, 2), Stack::new(it::ROAST_HAUNCH, 8), Stack::new(it::ARROW, 8),
+            Stack::new(it::IRON_BLADE, 1), Stack::new(it::COPPER_BAR, 2),
+        ]);
+    }
+    if let Some(s) = g.starfall() && s.project((14, 0, 4)) == (x, y, z) {
+        return Some(vec![
+            Stack::new(it::DOWN, 6), Stack::new(it::TONIC, 4),
+            Stack::new(it::ARROW, 36), Stack::new(it::BARLEY_LOAF, 4),
+        ]);
+    }
     let mut found = None;
     sites(g, x, z, 0, |s| {
         if s.coffer() != (x, y, z) {
@@ -248,6 +287,7 @@ pub(super) fn loot(g: &Generator, x: i32, y: i32, z: i32) -> Option<Vec<Stack>> 
 /// Decorate from world-space origins, including neighbours reaching into this
 /// square. At a distance stamps are clipped by the existing coarse canvas.
 pub(super) fn stamp(g: &Generator, x: i32, z: i32, width: i32, level: u32, c: &mut impl Canvas) {
+    let court = g.realm_court();
     if level <= 2 {
         const SPACING: i32 = 7;
         let cells = |v: i32| (v - flora::REACH).div_euclid(SPACING)..=(v + width + flora::REACH).div_euclid(SPACING);
@@ -258,11 +298,14 @@ pub(super) fn stamp(g: &Generator, x: i32, z: i32, width: i32, level: u32, c: &m
                     continue;
                 }
                 let (u, v) = (i * SPACING + (h >> 8) as i32 % SPACING, j * SPACING + (h >> 16) as i32 % SPACING);
+                if court.is_some_and(|s| (u - s.x).abs().max((v - s.z).abs()) <= s.kind.radius() + flora::REACH) {
+                    continue;
+                }
                 let p = sample(g, u, v);
                 if p.bridge.is_some() || p.top <= 1 {
                     continue;
                 }
-                let t = if g.dimension == Dimension::Aether { aether::tree(g.seed, u, v, p, h) } else { cinder::tree(g.seed, u, v, p, h) };
+                let t = if g.dimension == Dimension::Aether { aether::tree(g.seed, u, v, p, h) } else { cinder::tree(g, u, v, p, h) };
                 if let Some(t) = t {
                     flora::grow(c, t, u, p.top, v, h);
                 }
@@ -274,6 +317,14 @@ pub(super) fn stamp(g: &Generator, x: i32, z: i32, width: i32, level: u32, c: &m
             monuments::landing(c, g.dimension == Dimension::Aether, sample(g, 0, 0).height());
         }
         sites(g, x, z, width, |s| monuments::build(c, s));
+        if let Some(s) = g.court_near(x, z, width) {
+            let mut place = |u, v, w, block| c.put(s.x + u, s.y + v, s.z + w, block, false);
+            if g.dimension == Dimension::Cinder {
+                ironworks::build(s.hash, &mut place);
+            } else {
+                starfall::build(s.hash, &mut place);
+            }
+        }
     }
 }
 

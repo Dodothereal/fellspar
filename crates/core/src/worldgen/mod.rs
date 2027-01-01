@@ -55,6 +55,8 @@ pub struct Generator {
     pub seed: u32,
     /// Existing saves regenerate their original unedited sections, even after travel.
     pub expanded: bool,
+    /// The independent bell court survey also changes the grade under each site.
+    pub vigils: bool,
     /// Coloured rock layers of the Stairlands, indexed by height.
     pub bands: [u16; 64],
 }
@@ -88,7 +90,11 @@ impl Generator {
             }
             y += run;
         }
-        Generator { dimension, seed, bands, expanded: true }
+        Generator { dimension, seed, bands, expanded: true, vigils: true }
+    }
+
+    pub fn has_vigils(&self) -> bool {
+        self.expanded && self.vigils
     }
 
     /// Atlas samples. Negative heights denote water, emberflow or open void.

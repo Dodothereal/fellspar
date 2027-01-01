@@ -1,6 +1,7 @@
 //! Gameplay overlays. Keep the centre for actions and the bottom for survival.
 
 mod belt;
+mod courts;
 mod navigation;
 mod pips;
 mod vehicles;
@@ -9,7 +10,7 @@ mod tests;
 
 use super::session::Session;
 use crate::render::gpu::Gpu;
-use crate::render::ui::{Face, Ink, Rect, Ui, ink::{AMBER, LINE}};
+use crate::render::ui::{Face, Ink, Rect, Ui, ink::{self, AMBER, LINE}};
 use fellspar_core::block::{State, id, id_of, meta_of};
 use fellspar_core::creature::Kind;
 use fellspar_core::inventory::BELT;
@@ -86,6 +87,11 @@ fn sight(ui: &mut Ui, gpu: &Gpu, sim: &Sim, mid: Vec2, hit: Option<Hit>) {
     let p = &sim.player;
     let held = p.holding();
     let info = mid + vec2(0.0, 46.0);
+    if p.gliding() {
+        let speed = p.vel.with_y(0.0).length();
+        let text = format!("Gliding   {:.0} m/s", speed);
+        caption(ui, gpu, mid - vec2(0.0, 33.0), &text, 18.0, ink::TIDE);
+    }
     let draw = Rect::new(x - 27.0, y + 18.0, 54.0, 7.0);
     if let Some(m) = sim.mining {
         let ok = item::harvests(m.state, &held);
@@ -107,7 +113,7 @@ fn sight(ui: &mut Ui, gpu: &Gpu, sim: &Sim, mid: Vec2, hit: Option<Hit>) {
     }
     if !sim.creatures.is_empty() && let Some(i) = sim.creature_at(hit.as_ref()) {
         let c = &sim.creatures[i];
-        if c.kind != Kind::Colossus && !c.dead {
+        if c.kind != Kind::Colossus && !c.dead && !c.vigil.as_ref().is_some_and(|d| d.bound) {
             let t = c.kind.traits();
             let flash = ((c.hurt - 0.2) * 4.0).clamp(0.0, 1.0);
             caption(ui, gpu, info, t.name, 19.0, IVORY.mix(AMBER, flash));
@@ -118,9 +124,12 @@ fn sight(ui: &mut Ui, gpu: &Gpu, sim: &Sim, mid: Vec2, hit: Option<Hit>) {
         }
     } else if !p.sneaking && !matches!(held.def().does, Use::Bow) && let Some(h) = hit {
         let [bx, by, bz] = h.block;
-        let Some(action) = interaction(sim.world.get(bx, by, bz), sim.night()) else { return };
+        let state = sim.world.get(bx, by, bz);
+        if id_of(state) == id::VIGIL_BELL && sim.siege.is_some() { return; }
+        let Some(action) = interaction(state, sim.night()) else { return };
         let hint = format!("RMB   {action}");
-        caption(ui, gpu, info, &hint, 18.0, IVORY);
+        // A tray of its own keeps the prompt legible over a bright key.
+        label(ui, gpu, info, &hint, 18.0, IVORY, 1.0);
     }
 }
 
@@ -128,6 +137,13 @@ fn sight(ui: &mut Ui, gpu: &Gpu, sim: &Sim, mid: Vec2, hit: Option<Hit>) {
 /// holding a bow reserves the secondary button for drawing it.
 fn interaction(state: State, night: bool) -> Option<&'static str> {
     Some(match id_of(state) {
+        id::VIGIL_BELL => "Ring bell",
+        id::RELIQUARY => "Take hidden seal",
+        id::NOTE_AMBER => "Play one bar",
+        id::NOTE_CYAN => "Play two bars",
+        id::NOTE_ROSE => "Play three bars",
+        id::NOTE_GREEN => "Play four bars",
+        id::STAR_DARK | id::STAR_LIT => "Turn star",
         id::COFFER => "Open coffer",
         id::WAYSTONE | id::WAYSTONE_TOP => "Travel",
         id::WORKBENCH | id::ANVIL | id::LOOM => "Craft",
@@ -144,6 +160,7 @@ fn interaction(state: State, night: bool) -> Option<&'static str> {
 }
 
 fn boss(ui: &mut Ui, gpu: &Gpu, sim: &Sim, top: f32) -> f32 {
+    if let Some(clear) = courts::status(ui, gpu, sim, top) { return clear; }
     let distance = |pos: glam::DVec3| pos.distance_squared(sim.player.pos);
     let Some(c) = sim.creatures.iter()
         .filter(|c| c.kind == Kind::Colossus && !c.dead && distance(c.pos) < 70.0 * 70.0)
@@ -162,7 +179,7 @@ fn boss(ui: &mut Ui, gpu: &Gpu, sim: &Sim, top: f32) -> f32 {
 
 fn notices(ui: &mut Ui, gpu: &Gpu, s: &Session, above: f32, clear: f32) {
     let mid = ui.size.x * 0.5;
-    if let Some((b, left)) = s.place {
+    if let Some((b, left)) = s.place && s.sim.trial.is_none() && s.sim.siege.is_none() && s.sim.keeper().is_none() {
         let a = (left.min(5.0 - left) * 1.4).clamp(0.0, 1.0);
         let y = (ui.size.y * 0.17).max(clear);
         let name = s.sim.dimension().biome_name(b);
@@ -180,7 +197,10 @@ fn notices(ui: &mut Ui, gpu: &Gpu, s: &Session, above: f32, clear: f32) {
         bottom -= 28.0;
     } else if hands && s.named > 0.0 && !held.is_empty() && s.sim.mining.is_none() && s.sim.draw == 0.0 {
         let a = (s.named * 1.6).min(1.0);
-        caption(ui, gpu, vec2(mid, bottom - 19.0), &held.def().name, 22.0, IVORY.a(a));
+        let name = if held.id == it::EMBER_DRILL && p.mode == Mode::Wander {
+            "Ember Drill   /   3x3 in natural ground   /   Crouch for one block"
+        } else { &held.def().name };
+        caption(ui, gpu, vec2(mid, bottom - 19.0), name, 22.0, IVORY.a(a));
         bottom -= 30.0;
     }
     if let Some((text, left)) = &s.note {

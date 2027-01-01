@@ -9,7 +9,8 @@ use crate::worldgen::surface::Biome;
 use glam::DVec3;
 use rayon::prelude::*;
 
-mod combat;
+pub(crate) mod combat;
+pub mod vigil;
 mod crowd;
 mod flow;
 mod habitat;
@@ -59,6 +60,16 @@ pub enum Kind {
     Sailwing,
     /// Flat swimmer that glides in long arcs over the seabed.
     Ribbonray,
+    /// The six keepers of the bell courts. Never drawn from the wildlife pool.
+    Thornback,
+    Glasswing,
+    Bellkeeper,
+    Elderbloom,
+    Sunspindle,
+    Stormcrown,
+    /// A migratory sky whale, called on the western island in Skyreach.
+    Moonwake,
+    Kilnheart,
 }
 
 pub struct Traits {
@@ -76,7 +87,7 @@ pub struct Traits {
 }
 
 impl Kind {
-    pub const LIVING: [Kind; 14] = [
+    pub const LIVING: [Kind; 22] = [
         Kind::Mossback,
         Kind::Tuftling,
         Kind::Stiltstrider,
@@ -91,6 +102,14 @@ impl Kind {
         Kind::Frostfox,
         Kind::Sailwing,
         Kind::Ribbonray,
+        Kind::Thornback,
+        Kind::Glasswing,
+        Kind::Bellkeeper,
+        Kind::Elderbloom,
+        Kind::Sunspindle,
+        Kind::Stormcrown,
+        Kind::Moonwake,
+        Kind::Kilnheart,
     ];
 
     pub fn traits(self) -> &'static Traits {
@@ -102,7 +121,7 @@ impl Kind {
             t.voice = 9.0;
             t
         }
-        static T: [Traits; 18] = [
+        static T: [Traits; 26] = [
             t("Mossback", 0.72, 1.35, 16.0, 1.5, 0.0),
             t("Tuftling", 0.27, 0.55, 4.0, 2.6, 0.0),
             t("Stiltstrider", 0.38, 2.5, 14.0, 2.3, 0.0),
@@ -121,6 +140,14 @@ impl Kind {
             Traits { voice: 24.0, ..t("Frostfox", 0.35, 0.82, 7.0, 3.3, 0.0) },
             Traits { flies: true, voice: 19.0, ..t("Sailwing", 0.32, 0.58, 5.0, 5.2, 0.0) },
             Traits { swims: true, voice: 32.0, ..t("Ribbonray", 0.55, 0.38, 6.0, 2.1, 0.0) },
+            foe(t("Thornback", 0.95, 2.0, 108.0, 3.2, 4.0)),
+            foe(t("Glasswing", 0.73, 2.55, 114.0, 4.4, 3.5)),
+            foe(t("Bellkeeper", 0.83, 3.05, 136.0, 2.7, 5.0)),
+            foe(t("Elderbloom", 1.6, 5.3, 280.0, 1.3, 5.0)),
+            foe(t("Sunspindle", 1.8, 3.6, 308.0, 3.0, 6.0)),
+            Traits { flies: true, ..foe(t("Stormcrown", 1.5, 4.7, 340.0, 4.5, 6.0)) },
+            Traits { flies: true, ..foe(t("Moonwake", 2.3, 4.5, 460.0, 4.8, 6.5)) },
+            foe(t("Kilnheart", 1.99, 5.2, 308.0, 3.2, 6.5)),
         ];
         &T[self as usize]
     }
@@ -183,6 +210,12 @@ pub struct Creature {
     pub dead: bool,
     /// Who threw this: missiles never hit their owner.
     pub friendly: bool,
+    /// A named projectile shares arrow physics but carries its own art.
+    pub volley: Option<Kind>,
+    /// A living combatant in the current Ironworks wave.
+    pub raider: bool,
+    /// Keep encounter state off the hot path for ordinary wildlife and drops.
+    pub vigil: Option<Box<vigil::Duel>>,
 }
 
 /// Things a creature did that the rest of the game should hear about.
@@ -190,7 +223,10 @@ pub struct Creature {
 pub enum Deed {
     Strike { at: DVec3, power: f32 },
     Throw { from: DVec3, vel: DVec3 },
+    Volley { kind: Kind, from: DVec3, vel: DVec3 },
     Voice { kind: Kind, at: DVec3 },
+    /// Keep the sound tied to the move even if another tick runs before presentation.
+    VigilStrike { attack: vigil::Attack, at: DVec3 },
     Fade { at: DVec3 },
     /// A missile landed on another creature.
     Pierce { target: usize, power: f32, push: DVec3 },
@@ -244,6 +280,9 @@ impl Creature {
             seed: seed | 1,
             dead: false,
             friendly: false,
+            volley: None,
+            raider: false,
+            vigil: vigil::Duel::new(kind, pos).map(Box::new),
         }
     }
 
@@ -263,9 +302,10 @@ impl Creature {
         if self.dead || self.hurt > 0.25 {
             return;
         }
-        self.health -= power;
+        let multiplier = self.vigil.as_ref().map_or(1.0, |d| d.damage_multiplier());
+        self.health -= power * multiplier;
         self.hurt = 0.45;
-        let weight = if self.kind == Kind::Colossus { 0.08 } else { 1.0 };
+        let weight = if self.kind == Kind::Colossus || self.vigil.is_some() { 0.08 } else { 1.0 };
         self.vel += push * weight;
         if self.health <= 0.0 {
             self.dead = true;
@@ -325,6 +365,23 @@ impl Creature {
                 give(self, it::COAL, 0, 2);
                 give(self, it::EMBER_HEART, 0, 1);
             }
+            k if k.keeper() && self.vigil.as_ref().is_some_and(|d| d.bound) => {
+                let crest = k.crest().unwrap();
+                // One trophy and one forging blank. Encores pay double.
+                out.push(Stack::new(crest, if self.vigil.as_ref().unwrap().encore { 4 } else { 2 }));
+                let (material, n) = match k {
+                    Kind::Thornback => (it::CORD, 3),
+                    Kind::Glasswing => (it::ARROW, 24),
+                    Kind::Bellkeeper => (it::COPPER_BAR, 5),
+                    Kind::Elderbloom => (it::FELLSPAR, 5),
+                    Kind::Sunspindle => (it::SUNMETAL_BAR, 4),
+                    Kind::Stormcrown => (it::DOWN, 8),
+                    Kind::Moonwake => (it::STARSTEEL_BAR, 5),
+                    Kind::Kilnheart => (it::EMBER_HEART, 4),
+                    _ => unreachable!(),
+                };
+                out.push(Stack::new(material, n));
+            }
             Kind::Colossus => {
                 give(self, it::OLD_CORE, 1, 1);
                 give(self, it::STARSTEEL_BAR, 4, 8);
@@ -365,6 +422,10 @@ impl Creature {
             Kind::Drop => self.drift(s, buf),
             Kind::Arrow | Kind::Barb => self.fly(s, crowd, deeds),
             Kind::Falling => self.tumble(s, buf, deeds),
+            _ if self.vigil.is_some() => self.duel(s, buf, deeds),
+            // Siege guards defend their posts even in Shape or under the
+            // open sky at a portable bell. Player harm still respects mode.
+            _ if self.raider => self.live(me, &Scene { prey: true, night: true, ..*s }, crowd, buf, deeds),
             _ => self.live(me, s, crowd, buf, deeds),
         }
         if self.pos.y < crate::chunk::Y_MIN as f64 - 20.0 {

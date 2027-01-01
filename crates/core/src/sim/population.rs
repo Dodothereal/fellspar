@@ -39,7 +39,7 @@ impl Sim {
         let look = self.player.look();
         let eye = self.player.eye();
         self.creatures.retain(|c| {
-            if !c.kind.is_living() || c.kind == Kind::Colossus { return true; }
+            if !c.kind.is_living() || c.kind == Kind::Colossus || c.vigil.is_some() || c.raider { return true; }
             let d2 = c.pos.distance_squared(me);
             if d2 >= 136.0 * 136.0 { return false; }
             if c.summoned { return true; }

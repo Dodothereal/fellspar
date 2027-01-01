@@ -1,6 +1,9 @@
 //! Plays the real game through simulated input and checks what happens.
 //! Every step runs the same code a person at the keyboard would reach.
 
+#[cfg(test)]
+mod adventures;
+
 use crate::play::game::{Game, Screen};
 use crate::play::screens::{BagLayout, TravelLayout};
 use fellspar_core::worldgen::Dimension;
@@ -390,7 +393,13 @@ pub fn run(out: Option<PathBuf>) -> usize {
     t.check("time stops while paused", t.game.session.sim.days == days);
     t.shot("10-pause");
     let mid = t.game.ui.size * 0.5;
-    t.click(mid.x, mid.y - 156.0);
+    t.click(mid.x + 123.0, mid.y - 156.0);
+    t.check("the pause menu opens Adventures", t.game.screen == Screen::Journal(true));
+    t.press(K::Digit5);
+    t.shot("10-adventures");
+    t.press(K::KeyJ);
+    t.check("the journal preserves pause and time", t.game.screen == Screen::Pause && t.game.session.sim.days == days);
+    t.click(mid.x - 123.0, mid.y - 156.0);
     t.check("the pause menu opens the guide", t.game.screen == Screen::Guide(true));
     t.press(K::KeyH);
     t.check("a guide opened from pause returns to pause", t.game.screen == Screen::Pause);

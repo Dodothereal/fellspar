@@ -173,7 +173,19 @@ fn build() -> Vec<Recipe> {
         add(Building, Bench, glass, 4, &[(&[id::GLASS], 4), (&[dye], 1)]);
     }
 
+    // Keep a crest for display or work it into its keeper's signature gear.
+    add(Tools, Bench, it::BRIAR_CLEAVER, 1, &[(&[id::THORN_CREST], 1), (&[it::HAFT], 2), (&[it::CORD], 1)]);
+    add(Tools, Bench, it::PRISM_BOW, 1, &[(&[id::GLASS_CREST], 1), (&[it::HAFT], 3), (&[it::CORD], 2)]);
+    add(Tools, Bench, it::CHIME_MAUL, 1, &[(&[id::CHIME_CREST], 1), (&[it::HAFT], 2), (&[it::COPPER_BAR], 2)]);
+    add(Tools, Anvil, it::BLOOM_REAPER, 1, &[(&[id::BLOOM_CREST], 1), (&[it::HAFT], 3), (&[it::FELLSPAR], 2)]);
+    add(Tools, Anvil, it::SOLAR_LANCE, 1, &[(&[id::SUN_CREST], 1), (&[it::HAFT], 3), (&[it::SUNMETAL_BAR], 2)]);
+    add(Tools, Anvil, it::EMBER_DRILL, 1, &[(&[id::KILN_CREST], 1), (&[it::IRON_BAR], 5), (&[it::EMBER_HEART], 2)]);
+    add(Gear, Anvil, it::STAR_MANTLE, 1, &[(&[id::MOON_CREST], 1), (&[it::DOWN], 6), (&[it::STARSTEEL_BAR], 3)]);
+    add(Gear, Anvil, it::GALE_BOOTS, 1, &[(&[id::STORM_CREST], 1), (&[it::DOWN], 4), (&[it::IRON_BAR], 2)]);
+    add(Home, Bench, id::VIGIL_BELL, 1, &[(&[it::COPPER_BAR], 4), (&[id::FELL_BRICK], 1), (&[it::LUMEN_DUST], 1)]);
+
     // Home comforts
+    add(Home, Bench, id::GRAMOPHONE, 1, &[(&[id::CHIME], 1), (&[it::COPPER_BAR], 3), (PLANKS, 2)]);
     add(Home, Bench, id::KILN, 1, &[(&[id::RUBBLE, id::OCHRESTONE], 8), (&[id::CLAY, id::MUD], 2)]);
     add(Home, Bench, id::LOOM, 1, &[(PLANKS, 6), (&[it::CORD], 4)]);
     add(Home, Bench, id::ANVIL, 1, &[(&[it::COPPER_BAR, it::IRON_BAR], 8), (&[id::FELL_BRICK], 2)]);
@@ -277,6 +289,13 @@ mod tests {
         ];
         // Creature spoils are the only non-block inputs.
         let mut have: HashSet<ItemId> = [it::HIDE, it::DOWN, it::RAW_HAUNCH, it::RAW_FIN].into();
+        // Bell encounters are repeatable. Take the actual guaranteed drops
+        // so an unimplemented reward cannot silently pass this reachability test.
+        for kind in crate::creature::Kind::LIVING.into_iter().filter(|k| k.keeper()) {
+            let mut keeper = crate::creature::Creature::new(kind, glam::DVec3::ZERO, 5);
+            keeper.vigil.as_mut().unwrap().bound = true;
+            have.extend(keeper.spoils().into_iter().filter(|s| !s.is_empty()).map(|s| s.id));
+        }
         let reachable = |r: &Recipe, have: &HashSet<ItemId>| {
             r.at.block().is_none_or(|b| have.contains(&b))
                 && r.needs.iter().all(|n| n.any.iter().any(|i| have.contains(i)))
@@ -312,6 +331,24 @@ mod tests {
             assert!(reachable(r, &have), "{} can never be made", item(r.out.id).name);
         }
         assert!(have.contains(&it::STARSTEEL_PICK) && have.contains(&id::WAYSTONE));
+    }
+
+    #[test]
+    fn gramophone_needs_a_bench_chime_three_bars_and_two_mixed_planks() {
+        let r = RECIPES.iter().find(|r| r.out.id == id::GRAMOPHONE).unwrap();
+        assert_eq!((r.group, r.at, r.out.n), (Group::Home, Station::Bench, 1));
+        let mut inv = Inventory::default();
+        inv.add(Stack::new(id::CHIME, 1));
+        inv.add(Stack::new(it::COPPER_BAR, 2));
+        inv.add(Stack::new(id::DUSK_PLANK, 1));
+        inv.add(Stack::new(id::RIME_PLANK, 1));
+        assert!(!r.craft(&mut inv));
+        inv.add(Stack::new(it::COPPER_BAR, 1));
+        assert_eq!(Crafting::new(&inv, &[Station::Hand]).status(r), CraftStatus::Away);
+        assert_eq!(Crafting::new(&inv, &[Station::Bench]).status(r), CraftStatus::Ready);
+        assert!(r.craft(&mut inv));
+        assert_eq!(inv.count(id::GRAMOPHONE), 1);
+        assert_eq!(inv.count(id::CHIME) + inv.count(it::COPPER_BAR) + inv.count(id::DUSK_PLANK) + inv.count(id::RIME_PLANK), 0);
     }
 
     #[test]

@@ -20,7 +20,12 @@ impl Creature {
             }
             let time = distance / 17.0;
             self.attack_age = 0.0;
-            deeds.push(Deed::Throw { from, vel: aim / time.max(0.05) + DVec3::Y * 7.0 * time });
+            let vel = aim / time.max(0.05) + DVec3::Y * 7.0 * time;
+            deeds.push(if self.raider {
+                Deed::Volley { kind: Kind::Kilnheart, from, vel }
+            } else {
+                Deed::Throw { from, vel }
+            });
             self.cooldown = 1.7 + self.roll();
         }
         if dist2 < 6.0 * 6.0 {

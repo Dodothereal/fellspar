@@ -71,4 +71,9 @@ textures! {
     BlossomLeaf, GoldLeaf, WillowLeaf, SilverLeaf, PlumLeaf,
     Heather, Fireweed, CottonGrass, Starflower, Agave,
     AzureTile, RoseBrick,
+    Bell, Reliquary, ThornCrest, GlassCrest, ChimeCrest, BloomCrest, SunCrest, StormCrest,
+    NoteAmber, NoteCyan, NoteRose, NoteGreen, StarDark, StarLit, MoonCrest, KilnCrest,
+    GramophoneCase, GramophoneFront, GramophoneDeck, GramophoneBrass, GramophoneMouth,
+    GramophoneEdge, GramophoneDisc, GramophoneDiscEast, GramophoneDiscNorth, GramophoneDiscWest,
+    GramophoneArm, GramophonePickup, GramophoneGrip, GramophoneFlute,
 }

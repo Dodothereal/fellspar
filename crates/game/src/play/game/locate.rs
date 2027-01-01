@@ -18,13 +18,21 @@ pub(super) fn pin(
     z: i32,
     query: &str,
 ) -> Result<(&'static str, i32, i32), &'static str> {
+    let q = key(query);
+    if matches!(q.as_str(), "moonwake" | "starfall" | "starfallpalace") {
+        return g.starfall().map(|s| (s.kind.name(), s.x, s.z))
+            .ok_or("Look for Starfall Palace in Skyreach in a new world.");
+    }
+    if matches!(q.as_str(), "ironworks" | "kilnheart" | "embersiege") {
+        return g.ironworks().map(|s| (s.kind.name(), s.x, s.z))
+            .ok_or("Look for the Ironworks in Cinderdeep in a new world.");
+    }
     if g.dimension != Dimension::Surface {
         return Err("Return to the Surface to locate a region.");
     }
-    let q = key(query);
     let result = if let Some(k) = Ruin::ALL
         .into_iter()
-        .find(|k| key(k.name()) == q || key(&format!("{k:?}")) == q)
+        .find(|k| key(k.name()) == q || key(&format!("{k:?}")) == q || k.keeper().is_some_and(|foe| key(foe.traits().name) == q))
     {
         nearest(g, k, x, z).map(|s| (k.name(), s.x, s.z))
     } else if let Some(b) = Biome::ALL

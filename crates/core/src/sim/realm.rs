@@ -18,8 +18,8 @@ struct ReturnPoint {
     flying: bool,
 }
 
-/// Save tangible entities, including drops scattered on death. A projectile
-/// already in flight ends at the crossing.
+/// Ordinary arrows end at a crossing. Keeper shots belong to a timed
+/// pattern and must resume at the same instant as the keeper.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Resident {
     kind: Kind,
@@ -38,6 +38,10 @@ struct Resident {
     summoned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     behavior: Option<Behavior>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volley: Option<Kind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    raider: bool,
 }
 
 /// Only living residents have a gait and decisions in progress. Contact
@@ -56,6 +60,8 @@ struct Behavior {
     wall: bool,
     ceiling: bool,
     in_fluid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vigil: Option<Box<crate::creature::vigil::Duel>>,
 }
 
 impl Resident {
@@ -65,7 +71,7 @@ impl Resident {
         let mut c = Creature {
             seed: self.seed, vel: self.velocity, yaw: self.yaw, age: self.age,
             last_yaw: self.yaw, last_vel: self.velocity.as_vec3(),
-            health: self.health, item: self.item, lost: self.lost,
+            health: self.health, item: self.item, lost: self.lost, volley: self.volley, raider: self.raider,
             appearance: self.appearance.unwrap_or(self.seed), summoned: self.summoned,
             ..Creature::new(self.kind, self.pos, self.seed)
         };
@@ -80,6 +86,9 @@ impl Resident {
             c.attack_age = b.attack_age;
             c.contact = physics::Contact { floor: b.floor, wall: b.wall, ceiling: b.ceiling };
             c.in_fluid = b.in_fluid;
+            if c.vigil.is_some() && b.vigil.is_some() {
+                c.vigil = b.vigil;
+            }
         } else if let Mood::Roam { heading } = &mut c.mood {
             // Older saves only recorded facing. Fly or swim along that
             // bearing instead of turning toward the constructor's random yaw.
@@ -96,6 +105,13 @@ pub struct Realm {
     /// Missing in older saves, whose unedited terrain must regenerate as before.
     #[serde(default)]
     pub expanded: bool,
+    /// Pre-court worlds retain both their landmarks and their old terrain.
+    #[serde(default)]
+    pub vigils: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trial: Option<courts::Trial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    siege: Option<courts::Siege>,
     pub days: f64,
     tick: u64,
     #[serde(default)]
@@ -123,9 +139,11 @@ pub struct Realm {
 }
 
 // Set the terrain version before sampling even the arrival position.
-fn realm_world(seed: u64, dimension: Dimension, expanded: bool) -> World {
+fn realm_world(seed: u64, dimension: Dimension, expanded: bool, vigils: bool) -> World {
     let mut world = World::in_dimension(seed, dimension);
-    Arc::make_mut(&mut world.generator).expanded = expanded;
+    let generator = Arc::make_mut(&mut world.generator);
+    generator.expanded = expanded;
+    generator.vigils = expanded && vigils;
     world
 }
 
@@ -135,6 +153,9 @@ impl Realm {
         Self {
             dimension: s.dimension(),
             expanded: s.world.generator.expanded,
+            vigils: s.world.generator.has_vigils(),
+            trial: if p.dead { None } else { s.trial.clone() },
+            siege: if p.dead { None } else { s.siege },
             days: s.days,
             tick: s.tick,
             random_state: Some(s.seed),
@@ -142,16 +163,21 @@ impl Realm {
             fleet: s.fleet.snapshot(),
             machines: s.machines.iter().map(|(p, m)| (*p, m.clone())).collect(),
             residents: s.creatures.iter()
-                .filter(|c| !c.dead && !matches!(c.kind, Kind::Arrow | Kind::Barb))
+                .filter(|c| !c.dead && match c.kind {
+                    Kind::Arrow => false,
+                    Kind::Barb => !p.dead && c.volley.is_some(),
+                    _ => !(p.dead && (c.raider || c.vigil.as_ref().is_some_and(|d| d.bound))),
+                })
                 .map(|c| Resident {
                     kind: c.kind, pos: c.pos, velocity: c.vel, yaw: c.yaw, age: c.age,
                     health: c.health, item: c.item, lost: c.lost, seed: c.seed, appearance: Some(c.appearance),
-                    summoned: c.summoned,
+                    summoned: c.summoned, volley: c.volley, raider: c.raider,
                     behavior: c.kind.is_living().then_some(Behavior {
                         mood: c.mood, mull: c.mull, alert: c.alert, attention: c.attention,
                         stride: c.stride, hurt: c.hurt, cooldown: c.cooldown, attack_age: c.attack_age,
                         floor: c.contact.floor, wall: c.contact.wall, ceiling: c.contact.ceiling,
                         in_fluid: c.in_fluid,
+                        vigil: c.vigil.clone(),
                     }),
                 }).collect(),
             chart: s.chart_seen.clone(),
@@ -188,7 +214,8 @@ impl Realm {
         for r in &mut self.residents {
             fix(&mut r.item);
         }
-        self.residents.retain(|r| r.kind.is_living() || !r.item.is_empty());
+        self.residents.retain(|r| r.kind.is_living() || !r.item.is_empty()
+            || (r.kind == Kind::Barb && r.volley.is_some_and(Kind::keeper)));
     }
 
     pub(crate) fn resume(self, seed: u64, mut player: Player) -> Sim {
@@ -199,7 +226,7 @@ impl Realm {
             player.pitch = point.pitch;
             player.flying = point.flying && player.mode == Mode::Shape;
         }
-        let mut sim = Sim::new(realm_world(seed, self.dimension, self.expanded), player);
+        let mut sim = Sim::new(realm_world(seed, self.dimension, self.expanded, self.vigils), player);
         sim.days = self.days;
         sim.tick = self.tick;
         if let Some(state) = self.random_state { sim.seed = state; }
@@ -209,6 +236,8 @@ impl Realm {
         sim.machines.extend(self.machines);
         sim.chart_seen = self.chart;
         sim.pin = self.pin;
+        sim.trial = self.trial;
+        sim.siege = self.siege;
         sim.landing = self.landing;
         sim.check_landing = self.check_landing;
         sim.world.changed = self.changed;
@@ -241,7 +270,7 @@ impl Sim {
         let mut next = if let Some(realm) = self.away.iter().find(|r| r.dimension == dimension) {
             realm.clone().resume(seed, player)
         } else {
-            let world = realm_world(seed, dimension, self.world.generator.expanded);
+            let world = realm_world(seed, dimension, self.world.generator.expanded, self.world.generator.vigils);
             let start = world.generator.arrival();
             player.spawn = start;
             player.relocate(start);

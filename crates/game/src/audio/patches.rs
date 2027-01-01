@@ -68,6 +68,8 @@ fn patch(c: Cue) -> Option<Patch> {
             Fluid => ("splash", 0.63, 0.28, 0.58),
             _ => ("settle", 0.72, 0.40, 0.54),
         },
+        // The adventure bank has its own decoder entry points, timing and mix.
+        Cue::Adventure(_) => return None,
         Cue::Voice(k) => {
             let name = match k {
                 Kind::Mossback => "mossback",
@@ -84,6 +86,8 @@ fn patch(c: Cue) -> Option<Patch> {
                 Kind::Frostfox => "frostfox",
                 Kind::Sailwing => "sailwing",
                 Kind::Ribbonray => "ribbonray",
+                Kind::Thornback | Kind::Glasswing | Kind::Bellkeeper | Kind::Elderbloom | Kind::Sunspindle
+                | Kind::Stormcrown | Kind::Moonwake | Kind::Kilnheart => return None,
                 Kind::Drop | Kind::Arrow | Kind::Barb | Kind::Falling => return None,
             };
             // A great deal of scale comes from the balance of close
@@ -203,10 +207,14 @@ mod tests {
     fn species_have_their_own_calls_and_keep_timed_combat_responses() {
         for kind in Kind::LIVING {
             let cue = Cue::Voice(kind);
-            let p = patch(cue).unwrap();
-            assert_eq!(p.name, format!("{kind:?}").to_lowercase());
             assert!(patch(Cue::Wound(kind)).is_none());
             assert!(patch(Cue::Slain(kind)).is_none());
+            if synth::ENCOUNTERS.contains(&kind) {
+                assert!(patch(cue).is_none());
+                continue;
+            }
+            let p = patch(cue).unwrap();
+            assert_eq!(p.name, format!("{kind:?}").to_lowercase());
             let count = foley::count(p.name);
             for i in 0..synth::takes(cue) {
                 let wave = synth::render(cue, i, 48_000.0);

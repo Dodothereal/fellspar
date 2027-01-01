@@ -11,6 +11,13 @@ pub enum Skin {
     Shell,
     Smoke,
     Chitin,
+    /// Framed surfaces for the keepers: bolted armour, horn, live coals,
+    /// guard hair and feathers.
+    Plate,
+    Husk,
+    Ember,
+    Coat,
+    Plume,
     Wing,
     Scales,
     Feather,
@@ -40,6 +47,11 @@ impl Skin {
         Skin::Shell,
         Skin::Smoke,
         Skin::Chitin,
+        Skin::Plate,
+        Skin::Husk,
+        Skin::Ember,
+        Skin::Coat,
+        Skin::Plume,
         Skin::Wing,
         Skin::Scales,
         Skin::Feather,
@@ -63,6 +75,8 @@ impl Skin {
 }
 
 use super::*;
+
+mod keeper;
 
 // Body parts sample small, offset windows of a tile. Keep motifs compact
 // enough for the few pixels across a leg, ear, fin or claw.
@@ -156,6 +170,7 @@ pub fn paint_skin(s: Skin) -> Art {
             b"33334543",
             b"24432222",
         ]),
+        Skin::Plate | Skin::Husk | Skin::Ember | Skin::Coat | Skin::Plume => keeper::paint(s),
         // The wing uses the whole card. Its left edge meets the hinge.
         Skin::Wing => tile(&[STAR.finish(0.27, 0.06), GOLD.finish(0.3, 0.65), SPAR], &[
             b"...........0000.",

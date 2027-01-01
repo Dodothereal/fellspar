@@ -240,3 +240,36 @@ fn surface_keeps_its_seed_and_all_entrances_are_grounded() {
         }
     }
 }
+
+#[test]
+fn the_palace_reaches_every_bridge_in_skyreach_without_changing_old_worlds() {
+    use ruins::Ruin;
+    for seed in 0..64 {
+        let mut g = Generator::in_dimension(seed, Dimension::Aether);
+        let s = g.starfall().unwrap();
+        assert_eq!(s.kind, Ruin::StarfallPalace);
+        let mut map = Vec::new();
+        g.landmarks(s.x, s.z, 0, |x, z, name| map.push((x, z, name)));
+        assert_eq!(map, [(s.x, s.z, s.kind.name())]);
+        assert_eq!(ruins::nearest(&g, s.kind, 0, 0), Some(s));
+        for x in -18..=18 {
+            for z in -18..=18 {
+                let p = sample(&g, s.x + x, s.z + z);
+                assert!(p.bottom <= s.y - 3 && p.top == s.y && p.bridge.is_none());
+            }
+        }
+        let mut h = s.y;
+        for x in s.x..=0 {
+            let path = sample(&g, x, s.z).height();
+            assert!((h - path).abs() <= 1, "seed {seed} step at {x} from {h} to {path}");
+            h = path;
+        }
+        g.vigils = false;
+        assert_eq!(g.starfall(), None);
+        assert!(ruins::nearest(&g, s.kind, 0, 0).is_none());
+        let mut names = Vec::new();
+        g.landmarks(s.x, s.z, 0, |_, _, name| names.push(name));
+        assert_eq!(names.len(), usize::from(aether::site(g.seed, -1, 0).is_some()));
+        assert!(!names.contains(&s.kind.name()));
+    }
+}
