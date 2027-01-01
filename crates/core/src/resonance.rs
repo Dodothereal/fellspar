@@ -63,6 +63,11 @@ fn line_neighbours(w: &World, p: Pos, mut f: impl FnMut(Pos)) {
 
 /// Re-evaluate everything affected by a change at `p`.
 pub fn update(w: &mut World, p: Pos, fx: &mut Vec<Effect>) {
+    update_around(w, p, fx, |_, _| false);
+}
+
+/// Immediate reactions, like delayed pusher strokes, can change solid geometry.
+pub(crate) fn update_around(w: &mut World, p: Pos, fx: &mut Vec<Effect>, occupied: impl Fn(Pos, State) -> bool) {
     let mut seen: FxHashSet<Pos> = FxHashSet::default();
     let mut wires = Vec::new();
     let mut devices = Vec::new();
@@ -133,12 +138,12 @@ pub fn update(w: &mut World, p: Pos, fx: &mut Vec<Effect>) {
     devices.sort_unstable();
     devices.dedup();
     for d in devices {
-        react(w, d, fx);
+        react(w, d, fx, &occupied);
     }
 }
 
 /// A device looks at its inputs and decides what to do.
-fn react(w: &mut World, p: Pos, fx: &mut Vec<Effect>) {
+fn react(w: &mut World, p: Pos, fx: &mut Vec<Effect>, occupied: &impl Fn(Pos, State) -> bool) {
     if !w.ready(p.0, p.2) {
         w.changed.push(p);
         return;
@@ -154,18 +159,7 @@ fn react(w: &mut World, p: Pos, fx: &mut Vec<Effect>) {
             }
         }
         id::DOOR_IRON => {
-            let base = if m & 8 != 0 { (p.0, p.1 - 1, p.2) } else { p };
-            let head = (base.0, base.1 + 1, base.2);
-            let open = (0..6).any(|f| arriving(w, base, f) || arriving(w, head, f));
-            if (m & 4 != 0) != open {
-                for q in [base, head] {
-                    let t = at(w, q);
-                    if id_of(t) == id::DOOR_IRON {
-                        w.set(q.0, q.1, q.2, with_meta(id::DOOR_IRON, meta_of(t) & !4 | (open as u16) << 2));
-                    }
-                }
-                fx.push(Effect::Click(p));
-            }
+            iron_door(w, p, m, fx, occupied);
         }
         id::CHIME => {
             let now = any(w);
@@ -190,6 +184,40 @@ fn react(w: &mut World, p: Pos, fx: &mut Vec<Effect>) {
         id::PUSHER if pusher_wants(w, p, m) != (m & 8 != 0) => fx.push(Effect::Later(p, 2)),
         _ => {}
     }
+}
+
+/// Retry at the base so either half's notifications share one saved tick.
+/// Recheck the live circuit each time: a short pulse may have ended by now.
+fn iron_door(w: &mut World, p: Pos, m: u16, fx: &mut Vec<Effect>, occupied: &impl Fn(Pos, State) -> bool) -> bool {
+    let base = if m & 8 != 0 { (p.0, p.1 - 1, p.2) } else { p };
+    let head = (base.0, base.1 + 1, base.2);
+    let open = (0..6).any(|f| arriving(w, base, f) || arriving(w, head, f));
+    // A feed across a column boundary can still be streaming after a load.
+    // Absence of terrain isn't evidence that the circuit has gone silent.
+    if !open && [0, 1, 4, 5].into_iter().any(|f| {
+        let q = step(base, f);
+        w.column(q.0, q.2).is_none()
+    }) {
+        fx.push(Effect::Later(base, 10));
+        return false;
+    }
+    if (m & 4 != 0) == open || !w.ready(base.0, base.2) {
+        return false;
+    }
+    let halves = [(base, m & !8), (head, m | 8)];
+    if halves.iter().any(|&(q, bits)| at(w, q) != with_meta(id::DOOR_IRON, bits)) {
+        return false;
+    }
+    let next = halves.map(|(q, bits)| (q, with_meta(id::DOOR_IRON, bits ^ 4)));
+    if next.iter().any(|&(q, state)| occupied(q, state)) {
+        fx.push(Effect::Later(base, 4));
+        return false;
+    }
+    for (q, state) in next {
+        w.set(q.0, q.1, q.2, state);
+    }
+    fx.push(Effect::Click(p));
+    true
 }
 
 fn gate_wants(w: &World, p: Pos, s: State) -> bool {
@@ -232,6 +260,7 @@ pub(crate) fn tick_around(w: &mut World, p: Pos, fx: &mut Vec<Effect>, occupied:
                 return true;
             }
         }
+        id::DOOR_IRON => return iron_door(w, p, m, fx, &occupied),
         id::PUSHER => return push(w, p, s, fx, occupied),
         _ => {}
     }

@@ -38,6 +38,11 @@ pub enum Cue {
     Quench,
     Thunder,
     Warp,
+    Horn,
+    Lock,
+    Cannon,
+    Rocket,
+    Blast,
     Tap,
     Craft,
 }
@@ -82,6 +87,11 @@ pub fn every_cue() -> Vec<Cue> {
         Cue::Quench,
         Cue::Thunder,
         Cue::Warp,
+        Cue::Horn,
+        Cue::Lock,
+        Cue::Cannon,
+        Cue::Rocket,
+        Cue::Blast,
         Cue::Tap,
         Cue::Craft,
         Cue::Dive,
@@ -98,7 +108,7 @@ pub fn takes(c: Cue) -> u32 {
     let fallback = match c {
         Cue::Step(_) | Cue::Dig(_) | Cue::Swim => 5,
         Cue::Break(_) | Cue::Place(_) | Cue::Voice(_) | Cue::Equip | Cue::Draw | Cue::Dive | Cue::Surface => 3,
-        Cue::Chime(_) | Cue::Warp => 1,
+        Cue::Chime(_) | Cue::Warp | Cue::Lock => 1,
         _ => 2,
     };
     patches::takes(c, fallback)
@@ -351,6 +361,47 @@ fn procedural(c: Cue, take: u32, sr: f32) -> Vec<f32> {
         s.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
     };
     match c {
+        Cue::Lock => {
+            let mut t = Take::new(0.30, sr, seed);
+            for (at,hz) in [(0.0, 806.0), (0.078, 1260.0)] {
+                t.slide(at,0.096,0.31,hz * 0.99,hz,0.0,0.0,sine);
+                t.strike(at,0.13,hz * 2.0,&[(1.0, 0.7, 0.021)]);
+            }
+            t.done(0.34)
+        }
+        Cue::Horn => {
+            let mut t = Take::new(0.47, sr, seed);
+            t.puff(0.0, 0.13, 0.001, 0.009, 1100.0, 1.0, 1);
+            for f in [313.0, 392.0] {
+                let f = f * (0.996 + 0.002 * (take % 5) as f32);
+                t.slide(0.0, 0.33, 0.54, f * 0.985, f, 0.002, 7.0, soft_saw);
+                t.slide(0.008, 0.34, 0.17, f * 1.99, f * 2.0, 0.003, 5.0, sine);
+            }
+            t.done(0.55)
+        }
+        Cue::Cannon => {
+            let mut t = Take::new(0.32, sr, seed);
+            t.puff(0.0, 1.0, 0.0007, 0.019, 3150.0, 1.3, 1);
+            t.puff(0.002, 1.4, 0.001, 0.047, 600.0, 1.2, 0);
+            t.slide(0.0, 0.082, 0.52, 195.0, 61.0, 0.0, 0.0, sine);
+            t.strike(0.036, 0.22, 773.0, &[(1.0, 0.73, 0.025), (1.52, 0.48, 0.014)]);
+            t.done(0.71)
+        }
+        Cue::Rocket => {
+            let mut t = Take::new(0.96, sr, seed);
+            t.puff(0.0, 1.6, 0.002, 0.068, 276.0, 1.3, 0);
+            t.puff(0.013, 0.7, 0.038, 0.15, 1980.0, 0.92, 1);
+            t.slide(0.0, 0.42, 0.21, 645.0, 93.0, 0.009, 27.0, sine);
+            t.done(0.71)
+        }
+        Cue::Blast => {
+            let mut t = Take::new(1.70, sr, seed);
+            t.puff(0.0, 0.87, 0.001, 0.067, 2476.0, 0.85, 1);
+            t.puff(0.003, 2.3, 0.006, 0.21, 243.0, 1.46, 0);
+            t.puff(0.073, 1.8, 0.015, 0.25, 122.0, 1.23, 0);
+            t.slide(0.0, 0.28, 0.67, 108.0, 42.0, 0.07, 15.0, sine);
+            t.done(0.82)
+        }
         Cue::Break(s) => {
             let mut t = Take::new(0.75, sr, seed);
             contact(&mut t, 0.0, s, 1.0);

@@ -65,7 +65,7 @@ pub fn joins(w: &World, x: i32, y: i32, z: i32, s: State) -> u8 {
     j
 }
 
-fn visit_solids(w: &World, lo: DVec3, hi: DVec3, mut visit: impl FnMut(DVec3, DVec3)) {
+pub(crate) fn visit_solids(w: &World, lo: DVec3, hi: DVec3, mut visit: impl FnMut(DVec3, DVec3)) {
     let (a, b) = (lo.floor().as_ivec3(), hi.floor().as_ivec3());
     let r = reg();
     let mut at = ColPos::new(i32::MIN, 0);
@@ -147,9 +147,16 @@ pub fn raycast(w: &World, from: DVec3, dir: DVec3, reach: f64, fluids: bool) -> 
     cast(w, from, dir, reach, Ray::Pick { fluids })
 }
 
+/// Boom cameras, vehicle placement and weapons stop at physical obstacles,
+/// including glass, but can pass through grass and other cutout plants.
+pub fn solid_ray(w: &World, from: DVec3, dir: DVec3, reach: f64) -> Option<Hit> {
+    cast(w, from, dir, reach, Ray::Solid)
+}
+
 #[derive(Clone, Copy)]
 enum Ray {
     Pick { fluids: bool },
+    Solid,
     Sight,
     PlayerSight { underwater: bool },
 }
@@ -210,15 +217,29 @@ fn cast(w: &World, from: DVec3, dir: DVec3, reach: f64, ray: Ray) -> Option<Hit>
             // or a neighbour touched only at a grid corner.
             let d = near.max(0.0);
             if d < far && d <= reach && best.is_none_or(|b| d < b.distance) {
-                best = Some(Hit { block: c.to_array(), face, point: from + dir * d, distance: d });
+                let mut block = c.to_array();
+                if matches!(ray, Ray::Solid) && lo.y < base.y { block[1] -= 1; }
+                best = Some(Hit { block, face, point: from + dir * d, distance: d });
             }
         };
+        // A fence projects half a block into the cell above. Test that
+        // extension even when the ray never crosses the fence's own cell.
+        if matches!(ray, Ray::Solid) && let Some(v) = col {
+            let y = c.y.saturating_sub(1);
+            let below = v.col.get((c.x & 31) as usize, y, (c.z & 31) as usize);
+            if r.def(below).shape == Shape::Fence {
+                state_boxes(w, c.x, y, c.z, below, &mut test);
+            }
+        }
         match shape {
             Shape::Air => {}
+            _ if matches!(ray, Ray::Solid) => {
+                state_boxes(w, c.x, c.y, c.z, s, &mut test);
+            }
             Shape::Fluid => {
                 let blocks = match ray {
                     Ray::Pick { fluids } => fluids && meta_of(s) == 0,
-                    Ray::Sight => false,
+                    Ray::Solid | Ray::Sight => false,
                     Ray::PlayerSight { underwater } => !underwater || id_of(s) != id::WATER,
                 };
                 if blocks {

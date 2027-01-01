@@ -1,6 +1,7 @@
 //! Debris, dust, sparks, leaves and weather.
 
 mod air;
+mod blast;
 mod draw;
 
 use crate::paint::{items::Skin, skin_layer};
@@ -17,6 +18,8 @@ enum Form {
     Chip { layer: u32, u: f32, v: f32 },
     Leaf { layer: u32, u: f32, v: f32 },
     Dust,
+    Plume,
+    Fire,
     Spark,
     Shard,
     Drop,

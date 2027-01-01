@@ -123,6 +123,7 @@ fn patch(c: Cue) -> Option<Patch> {
         Cue::Land => ("land", 0.96, 0.58, 0.72),
         Cue::Slam => ("slam", 1.24, 0.61, 2.20),
         Cue::Tap => ("tap", 0.34, 0.54, 0.17),
+        Cue::Horn | Cue::Lock | Cue::Cannon | Cue::Rocket | Cue::Blast => return None,
         // Hit and death responses have their own timing and pitch contours.
         Cue::Wound(_) | Cue::Slain(_) | Cue::Chime(_) | Cue::Warp | Cue::Hurt | Cue::Fall | Cue::Fade => return None,
     };

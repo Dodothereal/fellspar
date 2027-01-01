@@ -137,6 +137,28 @@ Drag the atlas to pan, scroll to zoom and right-click to place or clear a compas
 | Hide interface, diagnostics, full screen | F1, F3, F11 |
 | Pause and settings | Esc |
 
+### Drive and fly in Shape
+
+<p>
+  <img src="docs/images/shape-fleet.png" width="49%" alt="The Shape inventory with a Roadster, Rover, Falcon and Kestrel">
+  <img src="docs/images/falcon-flight.png" width="49%" alt="Banking the Falcon over the autumn woods">
+</p>
+
+Press **E** in **Shape** and select **Vehicles**, or type a model name in the catalogue. Choose a vehicle and point at open ground. **Q** or the wheel rotates the preview in 45° steps. **Left-click** to park it, **right-click** to take the controls, or press **Esc** to cancel. To start an aircraft in midair, fly up with **F** and **Space** until the ground is well below you, face the horizon and right-click.
+
+| Vehicle | Controls | Rockets per rack |
+| --- | --- | --- |
+| Roadster | W to accelerate, S to brake and reverse, A/D to steer, Space to drift | 2 |
+| Rover | Same controls, with more grip and clearance on rocky slopes | 4 |
+| Falcon | W to build speed, Space to lift off at 15 m/s, mouse to pitch and turn, A/D to bank. Release W to cruise. Shift to descend, S to slow down and land | 6 |
+| Kestrel | Space to rise, Shift to descend, mouse to turn and aim, WASD to fly and strafe. Release the controls to hover | 4 |
+
+Hold **W** with **R** or **Ctrl** to boost. **C** switches between chase and nose views, **X** centres the view or levels the jet, and **Z** zooms in. Use the mouse to look around a car and **B** to sound its horn.
+
+**Weapons damage buildings and terrain.** Hold **left mouse** for the cannon and watch the heat gauge. **Right mouse** launches a rocket. Keep the sight near a visible creature or parked vehicle until the brackets turn red and you hear the lock tone. A locked rocket follows a moving target. Fire before lock or press **G** for direct fire to aim at the ground. Rockets can destroy parked vehicles and leave craters up to about 15 blocks across. An empty rack reloads in 3.2 seconds.
+
+Press **V** to get out, then look at a vehicle and press **V** or **right-click** to board again. On foot in Shape, **Shift+V** removes the vehicle under the crosshair. Only the Shape catalogue can create vehicles. In Wander, you can board existing vehicles and must slow down and land to get out. The atlas marks parked vehicles in the current dimension. Each dimension saves its own fleet, including your seat if you quit while driving or flying.
+
 ### Tune performance, motion and sound
 
 Press **Esc** and open **Settings**. The top-left FPS counter is on by default. **F3** shows more detail.
@@ -195,6 +217,8 @@ cargo test --profile fast --locked -p fellspar playtest::walkthrough -- --ignore
 ```
 
 Replace `playtest::walkthrough` with `through_the_shallows` for a 29-second route. Mine a seam, swing a blade, draw a bow and dive through a staged shoal of fish before surfacing at the boathouse. Use `along_the_tide` for the longer coastal route. It begins with a natural herd on seed `2026`, then stages encounters with the other animals and builds a boathouse in a temporary world. The game runs each animal's movement, animation and sound. Use `FELLSPAR_STILLS` instead of `FELLSPAR_CAPTURE` for stills without FFmpeg.
+
+Use `playtest::vehicles::` with `FELLSPAR_STILLS` to capture the Shape catalogue, a runway flight, a guided attack on a workshop and the saved crater. Use `fleet_showcase` with `FELLSPAR_CAPTURE` for a video of the four vehicles with engine and weapon audio. These tests use disposable worlds.
 
 Run the rendering, input and audio tests on a machine with a supported GPU using `cargo test --workspace --locked --profile fast -- --ignored --test-threads=1`. Rebuild the artwork in this guide with `fellspar icon assets/logo.png --size 512` and `fellspar icon assets/wordmark.png --wordmark --size 1152`.
 

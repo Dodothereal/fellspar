@@ -63,7 +63,7 @@ fn search(ui: &mut Ui, gpu: &Gpu, r: Rect, bag: &mut Bag, shape: bool) {
     }
     let field = Rect::new(r.x + 40.0, r.y + 4.0, r.w - 80.0, r.h - 8.0);
     if bag.search.is_empty() && !bag.search_focused {
-        label(ui, gpu, field, 20.0, ink::NOTE, if shape { "Search items" } else { "Search recipes" });
+        label(ui, gpu, field, 20.0, ink::NOTE, if shape { "Search items or vehicles" } else { "Search recipes" });
     } else {
         let w = ui.width(Face::Body, 19.0, &bag.search);
         let x = field.x + (field.w - w - 5.0).min(0.0);
@@ -121,7 +121,7 @@ pub(super) fn controls(ui: &mut Ui, gpu: &Gpu, l: BagLayout, bag: &mut Bag, shap
     rule(ui, r, first.y + first.h);
     for (i, (text, icon)) in tabs.into_iter().enumerate() {
         let b = if shape || i == 0 { l.category(i) } else { l.tab(Group::ALL[i - 1]) };
-        let on = i == current;
+        let on = i == current && !(shape && bag.vehicle.is_some());
         let hot = ui.hover(b) && !ui.captured;
         if on || hot {
             let paper = if on { ink::PAPER } else { ink::BASE.mix(ink::PAPER, 0.5) };
@@ -304,6 +304,11 @@ pub(super) struct CatalogueList {
 }
 
 impl CatalogueList {
+    pub(super) fn has_items(&mut self, query: &str, group: usize) -> bool {
+        self.update(query, group);
+        !self.entries.is_empty()
+    }
+
     fn update(&mut self, query: &str, group: usize) {
         if self.key.as_ref().is_some_and(|(g, q)| *g == group && q.eq_ignore_ascii_case(query)) { return; }
         let q = query.to_ascii_lowercase();
@@ -324,7 +329,7 @@ pub(super) fn catalogue(ui: &mut Ui, gpu: &Gpu, l: BagLayout, s: &mut Session, b
     listing.update(bag.search.trim(), bag.shape_group);
     let list = &listing.entries;
     let noun = if list.len() == 1 { "item" } else { "items" };
-    count(ui, gpu, l, &format!("{} {noun}", list.len()));
+    ui.text_right(gpu, Face::Bold, 19.0, vec2(l.close().x - 18.0, l.panel.y + 24.0), ink::NOTE, &format!("{} {noun}", list.len()));
     let off = scroll(ui, l, list.len(), bag);
     let clip = ui.push_clip(l.area());
     let mut preview = bag.preview.filter(|id| list.contains(id)).or_else(|| list.first().copied());

@@ -484,3 +484,53 @@ fn qa_saved_settlement_open() {
     println!("session_open realm={} open_ms={:.3} spawn_neighborhood_ready_ms={:.3} all_outlines_delivered_ms={:.3} all_terrain_settled_ms={:.3} outlines={}",
              dimension.name(),ms(opened),ms(arrival.unwrap()),ms(indexed.unwrap()),ms(complete),delivered.len());
 }
+
+#[test]
+fn returning_home_or_reviving_finds_a_safe_spot_beside_a_parked_rover() {
+    use fellspar_core::vehicle::{Placement, VehicleKind};
+    let mut world = empty_column(Dimension::Surface);
+    for x in 7..=25 {
+        for z in 7..=25 {
+            world.set(x, 9, z, id::MARBLE);
+        }
+    }
+    let home = DVec3::new(16.5, 10.0, 15.5);
+    let mut sim = Sim::new(world, Player::new(home, Mode::Shape));
+    sim.player.relocate(home + 6.0 * DVec3::Z);
+    sim.player.yaw = 0.0;
+    sim.player.pitch = 0.0;
+    sim.deploy_vehicle(Placement { kind: VehicleKind::Rover, turns: 0 }, false).unwrap();
+    let mut s = Session::assemble(sim, None, "Parked".into(), 2026, &settings(), false);
+    assert!(!s.sim.fleet.room_to_land(home));
+    for n in 0..3 {
+        match n {
+            0 => s.sim.player.relocate(home),
+            1 => s.sim.player.revive(),
+            _ => {
+                s.sim.player.flying = true;
+                s.sim.player.relocate(home + DVec3::Y);
+            }
+        }
+        s.check_arrival();
+        s.finish_landing();
+        let p = s.sim.player.pos;
+        assert!(s.sim.fleet.room_to_land(p) && safe_stance(&s.sim.world, p));
+        assert!(p.distance(home) < 3.0 && !s.sim.check_landing);
+        assert_eq!(s.sim.fleet.vehicles().len(), 1);
+    }
+}
+
+#[test]
+fn narrow_and_zoomed_sights_only_allow_visible_locks() {
+    let set = Settings { magnification: 8.0, fov: 50.0, ..settings() };
+    let p = Player::new(DVec3::ZERO, Mode::Shape);
+    let mut s = Session::assemble(Sim::new(World::new(2026), p), None, "Sight".into(), 2026, &set, false);
+    let size = vec2(1600.0, 900.0);
+    let above = 5.0_f64.to_radians().cos();
+    assert!(s.sight_limit(&set, size) < above);
+    s.zoom(true, 1.0, set.magnification);
+    let zoomed = s.sight_limit(&set, size);
+    assert!(zoomed > above);
+    assert!(s.sight_limit(&set, vec2(1280.0, 2300.0)) > zoomed);
+    assert!(zoomed < 2.0_f64.to_radians().cos());
+}

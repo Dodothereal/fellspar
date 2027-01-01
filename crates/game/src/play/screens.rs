@@ -155,11 +155,13 @@ pub fn travel(ui: &mut Ui, gpu: &Gpu, s: &Session, a: &mut Atlas, at: Option<Pos
         ui.text(gpu, Face::Body, 19.0, vec2(x, y + 6.0), ink::PAPER, desc);
         ui.text(gpu, Face::Bold, 17.0, vec2(x, y + 36.0), if d == current { ink::TIDE } else { ink::FAINT }, state);
     }
+    let riding = s.sim.fleet.current().is_some();
     let departure = l.cross();
     let y = departure.y - 136.0;
     ui.rect(Rect::new(left, y - 6.0, departure.w, 2.0), ink::WELL);
     let allowed = a.selected.is_some_and(|d| can_leave(s, d, at.is_some()));
     let (heading, details, hint) = match a.selected {
+        _ if riding => ("Park before crossing", "Press V to leave your vehicle.", "It will wait in this dimension."),
         Some(_) if !allowed => ("Return home to travel", "Stand within 8 blocks of your spawn", "or use any waystone."),
         Some(to) if s.sim.visited(to) => ("Return to your last position", "You keep your inventory and gear.", "Time pauses in the world you leave."),
         Some(Dimension::Aether) => ("Follow the golden bridge", "An updraft catches you if you fall.", "Use M to return to the Surface."),
@@ -172,7 +174,7 @@ pub fn travel(ui: &mut Ui, gpu: &Gpu, s: &Session, a: &mut Atlas, at: Option<Pos
     ui.text(gpu, Face::Body, 20.0, vec2(left, y + 49.0), ink::TYPE, details);
     ui.text(gpu, Face::Body, 20.0, vec2(left, y + 78.0), ink::TYPE, hint);
     let caption = a.selected.map_or_else(|| "Travel".into(), |to| format!("Travel to {}", to.name()));
-    if ui.button(gpu, departure, &caption, allowed) && let Some(to) = a.selected {
+    if ui.button(gpu, departure, &caption, allowed && !riding) && let Some(to) = a.selected {
         return Travel::Cross(to);
     }
     if ui.mouse.pressed && !ui.hover(l.left) && !ui.hover(r) && !ui.captured {

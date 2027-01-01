@@ -1,6 +1,7 @@
 //! Audio output: a voice mixer, ambience and music on one stream.
 
 mod ambience;
+mod engine;
 mod foley;
 pub mod music;
 mod patches;
@@ -106,6 +107,7 @@ pub struct Dials {
     volume: AtomicU32,
     music: AtomicU32,
     effects: AtomicU32,
+    motor: AtomicU32,
     ambience: AtomicU32,
     wind: AtomicU32,
     rain: AtomicU32,
@@ -294,6 +296,10 @@ impl Audio {
         self.levels(volume, music, hush);
     }
 
+    pub fn engine(&self, vehicle: Option<&fellspar_core::vehicle::Vehicle>) {
+        self.dials.motor.store(vehicle.map_or(0, engine::settings), Ordering::Relaxed);
+    }
+
     /// Safe to call every frame. Repeated values leave the fade and score alone.
     pub fn dimension(&self, dimension: Dimension) {
         let dial = &self.dials.dimension;
@@ -364,6 +370,7 @@ pub struct Mixer {
     voices: Vec<Voice>,
     composer: Composer,
     ambience: Ambience,
+    engine: engine::Motor,
     volume: f32,
     room: MixerRoom,
     music: Bus,
@@ -384,6 +391,7 @@ impl Mixer {
             voices: Vec::with_capacity(VOICES + TAILS),
             composer: Composer::new(sr, seed),
             ambience: Ambience::new(sr),
+            engine: engine::Motor::default(),
             volume: 0.0,
             room: MixerRoom::new(sr),
             music: Bus::new(),
@@ -458,6 +466,7 @@ impl Mixer {
     fn mix(&mut self, frames: &mut [[f32; 2]], air: &Air, dimension: Dimension, levels: [f32; 5]) {
         let fade_frames = (self.sr * 0.004) as u32;
         self.voices.retain_mut(|v| v.mix(frames, fade_frames));
+        self.engine.mix(frames, self.sr, self.dials.motor.load(Ordering::Relaxed));
         let dt = 1.0 / self.sr;
         let [volume, music, effects, ambience, duck] = levels;
         // Start at the saved balance under the master fade, even if a
